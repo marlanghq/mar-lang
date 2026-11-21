@@ -800,6 +800,8 @@ def =
     App.shared { init = init, update = update, subscriptions = subscriptions }
 ```
 
+`App.shared` is the whole body of a top-level definition and appears nowhere else: inside a function or a `Page.withShared` builder it would make a new store every time it ran, so the checker refuses it there.
+
 A page **reads** it by wrapping any of the six page constructors, and the value reaches `init` / `update` / `view` by ordinary partial application:
 
 ```elm

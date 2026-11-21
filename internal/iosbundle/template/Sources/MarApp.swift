@@ -44,7 +44,13 @@ struct MarPageHost: View {
 
     var body: some View {
         Group {
-            if let view = runtime.currentView() {
+            // A page that failed to draw takes no messages (ADR 0028), so its
+            // failure stays the screen even when something it is drawn with
+            // works again (a store's model): drawing it would show a screen
+            // that does nothing.
+            if runtime.halted, let err = runtime.lastError {
+                failure(err)
+            } else if let view = runtime.currentView() {
                 if Self.isNativeContainer(view) {
                     // The root view is a `navigationStack`, `form`,
                     // `list`, or `centered`: each renders to a
@@ -71,15 +77,7 @@ struct MarPageHost: View {
                     }
                 }
             } else if let err = runtime.lastError {
-                // No view to draw, so the message IS the screen (ADR 0020).
-                // Back is offered only when the stack has something under
-                // this page: a cold launch has nothing to return to, and
-                // relaunching re-runs the `init` that just failed.
-                MarFailureView(
-                    kind: AppContext.shared.navPath.isEmpty ? .stuck : .page,
-                    detail: err
-                )
-                .padding(16)
+                failure(err)
             } else {
                 EmptyView()
             }
@@ -98,6 +96,18 @@ struct MarPageHost: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { runtime.mount() }
         .onDisappear { runtime.unmount() }
+    }
+
+    /// No view to draw, so the message IS the screen (ADR 0020). Back is
+    /// offered only when the stack has something under this page: a cold
+    /// launch has nothing to return to, and relaunching re-runs the `init`
+    /// that just failed.
+    private func failure(_ err: String) -> some View {
+        MarFailureView(
+            kind: AppContext.shared.navPath.isEmpty ? .stuck : .page,
+            detail: err
+        )
+        .padding(16)
     }
 
     /// Whether the top-level view tag renders to a SwiftUI primitive

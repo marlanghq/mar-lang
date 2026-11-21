@@ -222,6 +222,11 @@ func CheckModuleWith(
 	if err := checkDuplicateDecls(mod); err != nil {
 		return nil, err
 	}
+	// A store is a top-level definition of its own (ADR 0026). See
+	// shared_defs.go.
+	if err := checkSharedDefs(mod); err != nil {
+		return nil, err
+	}
 
 	// Claim every name this module declares BEFORE any body is converted.
 	// Dependency order handles the common case, but mutually recursive types

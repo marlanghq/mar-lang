@@ -2680,13 +2680,12 @@
   // function rejects the old shape.
   let preservedModel = null;
   let preservedScreenModels = {};
-  // Same idea for shared stores, keyed by the order in which their defs were
-  // built. A def is a top-level binding, so the Nth App.shared call is the
-  // same def on every reload; adding or removing one shifts the keys and
-  // resets the stores, which is the same discipline a page model already has
-  // when its shape changes.
-  let preservedSharedModels = {};
+  // Shared stores carry their models across a reload themselves (see
+  // sharedStores). Each App.shared def gets a key in the order the program's
+  // top level builds them, and a program load (the first, or a hot reload)
+  // counts from zero again. `sharedProgram` says which load built a def.
   let sharedDefSeq = 0;
+  let sharedProgram = 0;
 
   // Time-travel state survives marReload too. After hot-reload, frames are
   // validated against the new view functions: any frame whose nextModel
@@ -2805,13 +2804,21 @@
   // `App.shared` def, alive from the first page that names it until the tab
   // closes.
   //
-  // Keyed by the def VALUE, not by a name. `def` is a top-level binding, so
-  // it evaluates once per module load and every use site: the page that
-  // reads it, the page that writes to it, the Main that never mentions it:
-  // holds the same object. That identity is the whole registration story:
-  // there is no `shared` field on the App config to keep in sync, and two
-  // different defs are simply two stores rather than a conflict to report.
-  const sharedStores = new Map();
+  // No name and no registration: `def` is a top-level binding, so it
+  // evaluates once per program load and every use site (the page that reads
+  // it, the page that writes to it, the Main that never mentions it) holds the
+  // same def. There is no `shared` field on the App config to keep in sync,
+  // and two different defs are simply two stores rather than a conflict to
+  // report.
+  //
+  // Stores are kept by the def's key (`shared:0`, `shared:1`, in declaration
+  // order), which a hot reload gives the same declaration again while the def
+  // OBJECT is new. The store under a key carries its model into the program
+  // that replaces the one that made it (sharedStoreFor), and anything still
+  // holding an old def (a reply in flight across the reload, a source the old
+  // program started) reaches the store that holds its key now, as on the
+  // iPhone.
+  const sharedStores = new Map(); // def key -> { def, model, update, subscriptions }
 
   // Set by mountPages. A shared model change has to repaint the current page
   // (its builder is re-applied with the new value), and only mountPages knows
@@ -2830,31 +2837,35 @@
   let sharedDefs = [];
   let sharedDefsOpen = true;
 
+  // The store for a def, made the first time the running program asks for
+  // it. A hot reload hands a def the store under its key with the model it
+  // has, for the same reason it keeps a page model: a save should not sign you
+  // out or refetch your profile. Only a model with the shape the new init
+  // produces is kept, as for a page model (sameShape): adding or removing an
+  // App.shared moves the keys after it, and a model of another shape gives way
+  // to the new init, whose Cmd runs. Two stores of the same shape can still
+  // trade models that way; a reload of the page starts every store afresh.
+  //
+  // A def of a program a reload replaced never makes a store: it reaches the
+  // store that holds its key now, or nothing once its declaration is gone.
   function sharedStoreFor(def) {
-    let store = sharedStores.get(def);
-    if (store) return store;
-    // Preserved across `mar dev`'s hot reload for the same reason page models
-    // are: a save should not sign you out or refetch your profile. The key is
-    // the def's declaration site, which survives the reload that the def
-    // OBJECT does not.
-    const preserved = preservedSharedModels[def.__originKey];
+    const key = def.__originKey;
+    const store = sharedStores.get(key);
+    const current = def.__program === sharedProgram;
+    if (store && (store.def === def || !current)) return store;
+    if (!current) return null;
     const initTuple = def.args[0];
-    store = {
-      def,
-      model: preserved !== undefined ? preserved : initTuple.xs[0],
-      update: def.args[1],
-      subscriptions: def.args[2],
-    };
-    sharedStores.set(def, store);
-    if (preserved === undefined) {
-      preservedSharedModels[def.__originKey] = store.model;
-      pendingSharedCmds.push({ def, cmd: initTuple.xs[1] });
-    }
-    return store;
+    const initial = initTuple.xs[0];
+    const kept = store !== undefined && sameShape(store.model, initial);
+    const made = { def, model: kept ? store.model : initial, update: def.args[1], subscriptions: def.args[2] };
+    sharedStores.set(key, made);
+    if (!kept) pendingSharedCmds.push({ def, cmd: initTuple.xs[1] });
+    return made;
   }
 
   function sharedDispatch(def, msg) {
     const store = sharedStoreFor(def);
+    if (!store) return;
     let out;
     try {
       out = unwrapModelTuple(apply(apply(store.update, msg), store.model));
@@ -2866,8 +2877,7 @@
       return;
     }
     store.model = out.model;
-    preservedSharedModels[def.__originKey] = out.model;
-    runEffectAs({ shared: def }, out.effect);
+    runEffectAs({ shared: store.def }, out.effect);
     // Repaint: pages read shared through their builder, so a change to the
     // model is a change to the view even though no page model moved.
     if (sharedRerender) sharedRerender();
@@ -3015,10 +3025,18 @@
     const prefix = pageKey + '\u0000';
     for (const k of [...pageStateSeen.keys()]) if (k.startsWith(prefix)) pageStateSeen.delete(k);
   }
+  // The same for each store, which keeps its model for as long as the app
+  // runs: a store that starts listening again (its sources stopped while a
+  // page that failed to draw was on top, or its own subscriptions asked for
+  // the source again) is handed the state only if it changed meanwhile.
+  const storeStateSeen = new Map(); // store owner + '\u0000' + sourceKey -> value
   // Every delivery of a state source goes through here: a change to every
   // subscriber, or a seed to the ones that joined.
   function deliverState(rec, taggers, owners, value) {
-    if (owners.some(isPageOwner)) pageStateSeen.set(subPageKey + '\u0000' + rec.key, value);
+    for (const o of owners) {
+      if (isPageOwner(o)) pageStateSeen.set(subPageKey + '\u0000' + rec.key, value);
+      else storeStateSeen.set(o + '\u0000' + rec.key, value);
+    }
     for (const tg of taggers) deliverSub(tg, value);
   }
   // ---- Keyboard subs (Keyboard.watch) ----
@@ -4291,16 +4309,27 @@
   function timeTravelPanelOpen() {
     return timeTravelPanelIsOpen;
   }
-  function teardownAllSubs() {
+  // Stops every source and forgets nothing: the subscribers that listen again
+  // later (leaving a page that failed to draw) are handed only what changed.
+  function stopAllSubs() {
     for (const rec of activeSubs.values()) subSources[rec.src].stop(rec);
     activeSubs.clear();
-    // Every source starts again, so every subscriber is handed its state again
-    // (a hot reload runs the new update on the state as it is).
+  }
+  // A program mounts: every source starts again, and every subscriber is
+  // handed its state again (a hot reload runs the new update on the state as
+  // it is).
+  function teardownAllSubs() {
+    stopAllSubs();
     pageStateSeen.clear();
+    storeStateSeen.clear();
   }
   function reconcileSubs(subValue) {
     const desired = new Map(); // key -> { src, intervalMs, sound, taggers: [], owners: [] }
     const items = (subValue && subValue.k === 'SUB' && subValue.items) ? subValue.items : [];
+    // The first item of a key gives the source its payload: two subscribers
+    // holding the same Sound.voice or Sound.glide share one node, which plays
+    // the page's levels and pitch before a store's, and the stores' in the
+    // order they are declared (the iPhone's reconcileSubs keeps the first too).
     for (const it of items) {
       let g = desired.get(it.key);
       if (!g) { g = { src: it.src, intervalMs: it.intervalMs, sound: it.sound, taggers: [], owners: [] }; desired.set(it.key, g); }
@@ -4340,8 +4369,9 @@
   // delivered, not when it was asked for: a subscriber that left in between
   // gets nothing (the page navigated away before the microtask ran), and the
   // one that replaced it gets its own, so nobody receives a seed twice or a
-  // seed meant for another page. A page shown again with the model it had is
-  // handed the state only if it changed (see pageStateSeen).
+  // seed meant for another page. A page shown again with the model it had, and
+  // a store, are handed the state only if it changed since they were last
+  // handed it (see pageStateSeen, storeStateSeen).
   //
   // A subscriber is the page or the store, not each tagger: a page that adds a
   // second tagger for a source it already listens to is handed the state on
@@ -4355,12 +4385,16 @@
         rec.seedFor = null;
         if (activeSubs.get(rec.key) !== rec) return;
         const value = subSources[rec.src].read();
-        const seen = pageStateSeen.get(subPageKey + '\u0000' + rec.key);
-        const unchanged = seen !== undefined && eqValues(seen, value);
+        const unchanged = (o) => {
+          const seen = isPageOwner(o)
+            ? pageStateSeen.get(subPageKey + '\u0000' + rec.key)
+            : storeStateSeen.get(o + '\u0000' + rec.key);
+          return seen !== undefined && eqValues(seen, value);
+        };
         const taggers = [], owners = [];
         rec.taggers.forEach((tg, i) => {
           const o = rec.owners[i];
-          if (!pending.has(o) || (isPageOwner(o) && unchanged)) return;
+          if (!pending.has(o) || unchanged(o)) return;
           taggers.push(tg);
           owners.push(o);
         });
@@ -6699,10 +6733,10 @@
 
     // App.shared : { init, update, subscriptions } -> App.Shared model msg
     //
-    // Builds the DEF, not the store. The store is created on first use (see
-    // sharedStoreFor) and keyed by this value's identity, which is why the
-    // def has to be a top-level binding: it must evaluate once so every use
-    // site holds the same object.
+    // Builds the DEF, not the store. The store is made when the program's
+    // pages mount (see sharedStoreFor), one per def, which is why the def has
+    // to be a top-level binding: it must evaluate once so every use site holds
+    // the same def.
     //
     // __originKey is the hot-reload identity: the def OBJECT dies on reload,
     // the declaration order doesn't.
@@ -6710,6 +6744,7 @@
       const f = rec.fields;
       const d = VCtor('__Shared', [f.init, f.update, f.subscriptions]);
       d.__originKey = 'shared:' + (sharedDefSeq++);
+      d.__program = sharedProgram;
       if (sharedDefsOpen) sharedDefs.push(d);
       return d;
     });
@@ -13385,10 +13420,14 @@
     // reads it or only writes to it: its init Cmd runs after the first render
     // and its subscriptions join every render (see render).
     for (const d of sharedDefs) sharedStoreFor(d);
+    // A store whose declaration the reloaded program no longer has is gone.
+    for (const [key, store] of [...sharedStores]) {
+      if (store.def.__program !== sharedProgram) sharedStores.delete(key);
+    }
     sharedDefsOpen = false;
-    // `halted` needs no reset here: it is declared inside this function, so a
-    // hot reload re-enters mountPages and gets a fresh binding that starts
-    // false. That is the developer saying "try again", and it costs nothing.
+    // `haltedEntry` needs no reset here: it is declared inside this function,
+    // so a hot reload re-enters mountPages and gets a fresh binding that starts
+    // null. That is the developer saying "try again", and it costs nothing.
     const pages = {};
     let firstPath = null;
 
@@ -13756,7 +13795,8 @@
     // further down would be in its temporal dead zone.
     let dispatchErrorBanner = null;  // the banner over a still-usable screen
     let pageFailure = null;          // signature of the failure currently painted
-    let halted = false;              // a view failed; the program is stopped (ADR 0028)
+    let haltedEntry = null;          // the entry whose page failed to draw (ADR 0028)
+    let haltedFailure = null;        // and what it failed with
     // A presented route (Page.sheet) paints into an overlay while the
     // page it was reached from stays untouched in #mar-root.
     let coveredKey = null;     // page left painted UNDERNEATH the presentation
@@ -14017,6 +14057,38 @@
     // scope) can tell "close the sheet" from "step back one screen".
     globalThis.__marPresentedActive = () => presentedKey !== null;
 
+    // What the page on screen and every store ask for now, each item stamped
+    // with its subscriber.
+    function desiredSubsFor(pg) {
+      let desiredSub = pg.subscriptions ? apply(applyExtras(pg, pg.subscriptions), pg.model) : null;
+      // Stamp the page's items with this showing of the page (pageSubOwner).
+      // Copies, never in place: a top-level `subs = Device.watch Got` is one
+      // value that every page using it returns.
+      const pageOwner = pageSubOwner(pg.activeKey);
+      if (desiredSub && desiredSub.items && desiredSub.items.length) {
+        desiredSub = { k: 'SUB', items: desiredSub.items.map((it) => Object.assign({}, it, { owner: pageOwner })) };
+      }
+      // Shared subs belong to the STORE, not the screen, so they join every
+      // render's desired set instead of starting and stopping with the page.
+      // A `Time.every 1000` here is an app-wide heartbeat.
+      //
+      // The reconciler merges by key, so a shared Time.every 1000 and a
+      // page's own are one timer with two taggers, and each tagger knows
+      // which update loop it feeds (see deliverSub).
+      if (sharedStores.size > 0) {
+        let sharedItems = [];
+        for (const store of sharedStores.values()) sharedItems = sharedItems.concat(sharedSubItems(store));
+        if (sharedItems.length) {
+          const own = (desiredSub && desiredSub.items) ? desiredSub.items : [];
+          desiredSub = { k: 'SUB', items: own.concat(sharedItems) };
+        }
+      }
+      // Freeze the world's clock sources whenever the time-travel panel is OPEN
+      // (so opening it pauses at the present) or you've jumped to a past frame.
+      if (preservedTimeTravel && (preservedTimeTravel.traveling || timeTravelPanelOpen())) desiredSub = stripClockSubs(desiredSub);
+      return desiredSub;
+    }
+
     // The page-level error boundary (ADR 0020). Everything drawing a screen
     // goes through here: `init`, `subscriptions`, `view` and the DOM builder.
     // A throw from any of them means the same thing to the person looking at
@@ -14228,33 +14300,19 @@
       // Subscriptions reconcile against the LIVE model. While the dev panel is
       // inspecting a past frame (traveling), strip the clock sources so the
       // world's autonomous timers freeze: non-clock subs keep running.
-      let desiredSub = pg.subscriptions ? apply(applyExtras(pg, pg.subscriptions), pg.model) : null;
-      // Stamp the page's items with this showing of the page (pageSubOwner).
-      // Copies, never in place: a top-level `subs = Device.watch Got` is one
-      // value that every page using it returns.
-      const pageOwner = pageSubOwner(pg.activeKey);
-      if (desiredSub && desiredSub.items && desiredSub.items.length) {
-        desiredSub = { k: 'SUB', items: desiredSub.items.map((it) => Object.assign({}, it, { owner: pageOwner })) };
-      }
-      // Shared subs belong to the STORE, not the screen, so they join every
-      // render's desired set instead of starting and stopping with the page.
-      // A `Time.every 1000` here is an app-wide heartbeat.
       //
-      // The reconciler merges by key, so a shared Time.every 1000 and a
-      // page's own are one timer with two taggers, and each tagger knows
-      // which update loop it feeds (see deliverSub).
-      if (sharedStores.size > 0) {
-        let sharedItems = [];
-        for (const store of sharedStores.values()) sharedItems = sharedItems.concat(sharedSubItems(store));
-        if (sharedItems.length) {
-          const own = (desiredSub && desiredSub.items) ? desiredSub.items : [];
-          desiredSub = { k: 'SUB', items: own.concat(sharedItems) };
-        }
+      // While the page that failed to draw is on screen nothing runs, the
+      // stores included (ADR 0028), whatever draws the screen again: a store
+      // that took a message, a store's init Cmd after the first render. And
+      // its failure stays on screen: the page takes no messages, so drawing
+      // it would show a screen that does nothing. Time travel still draws the
+      // frames before the failure.
+      if (isHalted()) {
+        reconcileSubs(null);
+        if (!(preservedTimeTravel && preservedTimeTravel.traveling)) throw haltedFailure;
+      } else {
+        reconcileSubs(desiredSubsFor(pg));
       }
-      // Freeze the world's clock sources whenever the time-travel panel is OPEN
-      // (so opening it pauses at the present) or you've jumped to a past frame.
-      if (preservedTimeTravel && (preservedTimeTravel.traveling || timeTravelPanelOpen())) desiredSub = stripClockSubs(desiredSub);
-      reconcileSubs(desiredSub);
       // A failure this page's update had while it was covered shows now that
       // the page is on screen (see pendingPageErrors).
       if (pendingPageErrors.has(pg.activeKey)) {
@@ -15222,7 +15280,7 @@
       // link or a reload starts at depth 0 with an empty stack behind it.
       const kind = currentNavDepth() > 0 ? 'page' : 'stuck';
       const signature = kind + ' ' + message;
-      if (pageFailure === signature) return;
+      if (pageFailure === signature) { halt(err); return; }
       pageFailure = signature;
       clearDispatchError();
       const root = document.getElementById('mar-root');
@@ -15247,16 +15305,29 @@
       // person debugging it. The dev dock keeps its history, so time travel
       // still scrubs back to the frame before the failure, and a hot reload
       // remounts and clears the halt.
-      halted = true;
-      teardownAllSubs();
+      halt(err);
+    }
+
+    // The page on screen failed to draw: while it is on screen the program is
+    // stopped (ADR 0028). Going back leaves it, and the program runs again from
+    // the page underneath, the app's last consistent state (ADR 0020); a
+    // subscriber listening again is handed only the state that changed.
+    function halt(err) {
+      haltedEntry = curEntryId();
+      haltedFailure = err;
+      stopAllSubs();
+    }
+    function isHalted() {
+      return haltedEntry !== null && curEntryId() === haltedEntry;
     }
 
     currentDispatch = (msg) => {
-      // A halted program accepts no more messages. Subscriptions are already
-      // torn down; this catches the in-flight ones: an effect that resolves
-      // after the failure, a DOM handler on the dead screen, so the model
-      // cannot advance past the state the failure is being reported about.
-      if (halted) return;
+      // A page that failed to draw accepts no more messages. Subscriptions are
+      // already torn down; this catches the in-flight ones: an effect that
+      // resolves after the failure, a DOM handler on the dead screen, so the
+      // model cannot advance past the state the failure is being reported
+      // about.
+      if (isHalted()) return;
       const pg = currentPage();
       if (!pg) return;
 
@@ -15381,7 +15452,10 @@
       return !(top && top.activeKey === issuer.key);
     };
     pageDeliverHook = (issuer, msg) => {
-      if (halted) return;
+      // A result for the page that failed to draw is refused like any other
+      // message to it (currentDispatch); one for a page under it lands on the
+      // model its entry keeps.
+      if (haltedEntry !== null && issuer.entryId === haltedEntry) return;
       const live = liveEntries.get(issuer.entryId);
       if (!live || live.key !== issuer.key) {
         if (__MAR_DEV__ && global.__marDevMode && typeof console !== 'undefined' && console.warn) {
@@ -15764,12 +15838,10 @@
   // mountApp / mountScreens closures become unreachable garbage.
   global.marReload = function () {
     currentDispatch = null;
-    // The def objects die with the old program, so the stores keyed by them
-    // are dead too. Their MODELS live on in preservedSharedModels, which is
-    // keyed by declaration order rather than by object: a save should not
-    // sign you out or refetch your profile, exactly as it does not reset a
-    // page model.
-    sharedStores.clear();
+    // The stores stay, each under its key, until the new program mounts and
+    // hands each of its defs the store under that def's key (sharedStoreFor).
+    // Until then a message for a store reaches it with the update it has.
+    sharedProgram++;
     pendingPageErrors.clear();
     sharedRerender = null;
     pendingSharedCmds = [];

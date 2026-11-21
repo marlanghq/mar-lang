@@ -203,17 +203,24 @@ final class PageRuntime {
     /// Swallowing is never the right default. A subscription that cannot be
     /// built is still a broken program, and the person running it deserves to
     /// know which part broke.
-    private func report(_ site: String, _ error: Error) {
-        // Subscriptions and taggers: the model is untouched, so the screen
-        // behind the message is still a consistent one.
-        record(site, .dispatch, error.localizedDescription)
+    private func report(_ site: String, _ error: Error, _ where_: FailureSite = .dispatch) {
+        // A `dispatch` failure unless the caller says otherwise: subscriptions
+        // and taggers leave the model untouched, so the screen behind the
+        // message is still a consistent one.
+        record(site, where_, error.localizedDescription)
     }
 
-    /// A subscription of this page failed: building it, or a tagger. The
-    /// model is untouched, so the screen behind the message is still a
-    /// consistent one.
+    /// A tagger of this page failed. The model is untouched, so the screen
+    /// behind the message is still a consistent one.
     func reportSubscriptionFailure(_ site: String, _ error: Error) {
         report(site, error)
+    }
+
+    /// Something every screen is drawn with failed while this page is on top
+    /// (a store's subscriptions): this page cannot be shown, as when its own
+    /// view fails.
+    func reportFailedToDraw(_ site: String, _ error: Error) {
+        report(site, error, .page)
     }
 
     @ObservationIgnored private var initEffectFired = false
@@ -306,9 +313,16 @@ final class PageRuntime {
             initEffectFired = true
             runEffect(eff)
         }
-        // The stores' init Cmds run after the first page's own init (a no-op
-        // once they ran).
-        MarSharedRegistry.drainInitEffects()
+        // The stores' init Cmds run after the first screen: the first page
+        // whose own init leaves it on top. A page whose init sends the app on
+        // (a gate's Nav.replace) leaves them to the page it lands on, as the
+        // web runs them after its first render, redirect included. That
+        // navigation lands in a main-actor turn of its own (Nav.push,
+        // Nav.replace), so whether this page stayed on top is known a turn
+        // later. A no-op once they ran.
+        Task { @MainActor [weak self] in
+            if self?.isOnTop == true { MarSharedRegistry.drainInitEffects() }
+        }
         MarSubscriptions.shared.pageMounted(self)
     }
 
@@ -388,15 +402,17 @@ final class PageRuntime {
     // MARK: - Subscriptions
 
     /// What this page subscribes to now: `subscriptions` applied to the model.
-    /// MarSubscriptions runs these while the page is on top. A failure is
-    /// reported on this page and subscribes to nothing.
+    /// MarSubscriptions runs these while the page is on top. A failure means
+    /// this page cannot be shown, as when its view fails (ADR 0020): it is the
+    /// same function of the same model on every screen it draws, and the web
+    /// draws a screen only with its subscriptions. It subscribes to nothing.
     func subscriptionItems() -> [MarValue] {
         do {
             let applied = try PageRuntime.applyExtras(subscriptionsFn, user: user, params: params)
             if case .ctor("__Sub", let items) = try Eval.apply(applied, model) { return items }
             return []
         } catch {
-            report("subscriptions", error)
+            report("subscriptions", error, .page)
             return []
         }
     }
@@ -405,10 +421,26 @@ final class PageRuntime {
     /// while it was on top. A page shown again with the model it had is handed
     /// the state only if it changed while the page was covered, as if it had
     /// kept listening. Mirrors pageStateSeen in runtime.js.
+    /// A developer's reload forgets it (MarSubscriptions.restart), as the
+    /// web's hot reload does.
     @ObservationIgnored private var pageStateSeen: [String: MarValue] = [:]
+    @ObservationIgnored private var pageStateEpoch = 0
 
-    func stateSeen(_ key: String) -> MarValue? { pageStateSeen[key] }
-    func noteStateSeen(_ key: String, _ value: MarValue) { pageStateSeen[key] = value }
+    func stateSeen(_ key: String) -> MarValue? {
+        forgetStaleStates()
+        return pageStateSeen[key]
+    }
+    func noteStateSeen(_ key: String, _ value: MarValue) {
+        forgetStaleStates()
+        pageStateSeen[key] = value
+    }
+    private func forgetStaleStates() {
+        let epoch = MarSubscriptions.shared.epoch
+        if pageStateEpoch != epoch {
+            pageStateSeen = [:]
+            pageStateEpoch = epoch
+        }
+    }
 
     // MARK: - Helpers
 

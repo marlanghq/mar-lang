@@ -78,6 +78,20 @@ final class MarSubscriptions {
     private var pageItems: [(item: MarValue, owner: String)] = []
     private weak var pageItemsOwner: PageRuntime?
 
+    /// What each store was last handed by each state source, by owner and
+    /// source key. A store keeps its model for as long as the app runs, so a
+    /// store that starts listening again (its sources stopped while a page
+    /// that failed to draw was on top, or its own subscriptions asked for the
+    /// source again) is handed the state only if it changed meanwhile, as a
+    /// page shown again is (PageRuntime.stateSeen). Mirrors storeStateSeen in
+    /// runtime.js.
+    private var storeStateSeen: [String: MarValue] = [:]
+    private static func seenKey(_ owner: String, _ key: String) -> String { owner + "\u{0}" + key }
+
+    /// Moves on with every restart: the state a page was handed before it
+    /// belongs to the program the restart replaced (PageRuntime.stateSeen).
+    private(set) var epoch = 0
+
     private static let pageOwnerPrefix = "page:"
     static let storeOwnerPrefix = "shared:"
     private static func isPageOwner(_ owner: String) -> Bool { owner.hasPrefix(pageOwnerPrefix) }
@@ -105,6 +119,18 @@ final class MarSubscriptions {
         return mounted.last(where: { $0.page?.entry == nil })?.page
     }
 
+    /// A developer's reload: every source starts again, and every subscriber,
+    /// page or store, is handed its state again, so the new update runs on
+    /// the state as it is. The web's hot reload does the same
+    /// (teardownAllSubs in runtime.js).
+    func restart() {
+        for live in activeSubs.values { live.stop() }
+        activeSubs = [:]
+        storeStateSeen = [:]
+        epoch += 1
+        refresh()
+    }
+
     /// Brings the sources up to what the page on top and every store ask for
     /// right now. Called whenever one of those can have changed: a page
     /// mounts or unmounts, the top of the stack moves, the page on top or a
@@ -115,8 +141,10 @@ final class MarSubscriptions {
         let onTop = pageOnTop()
         // ADR 0028: a page that failed to draw will fail the same way for the
         // same model, so while it is on screen the program is quiet, the
-        // stores included, as on the web (presentPageFailure tears every
-        // subscription down). A working page on top starts them again.
+        // stores included, as on the web (renderPage reconciles nothing while
+        // the page that failed is on top). A working page on top starts them
+        // again, and each subscriber is handed only the state that changed
+        // meanwhile (stateSeen, storeStateSeen).
         if let onTop, onTop.halted {
             pageItems = []
             reconcileSubs([])
@@ -128,7 +156,11 @@ final class MarSubscriptions {
                 subPageShowing += 1
             }
             let owner = Self.pageOwnerPrefix + String(subPageShowing)
-            pageItems = page.subscriptionItems().map { ($0, owner) }
+            let pageSubs = page.subscriptionItems()
+            // Its subscriptions failing is its failure to draw, whose record
+            // has already quieted the program.
+            if page.halted { return }
+            pageItems = pageSubs.map { ($0, owner) }
             pageItemsOwner = page
         } else {
             // The page that was on top is not any more, so when it is again
@@ -140,8 +172,23 @@ final class MarSubscriptions {
         }
         items += pageItems
         for key in MarSharedRegistry.keys {
-            guard let store = MarSharedRegistry.lookup(key),
-                  case .ctor("__Sub", let storeItems) = store.subscriptions() else { continue }
+            guard let store = MarSharedRegistry.lookup(key) else { continue }
+            let storeSub: MarValue
+            do {
+                storeSub = try store.subscriptions()
+            } catch {
+                // Every screen is drawn with every store's subscriptions, and
+                // they fail the same way for the same store model: the page
+                // on top could not be shown (ADR 0020), and the program stops
+                // while it is on top (ADR 0028), as on the web, where the
+                // throw ends the render. Its failure refreshes this, quietly.
+                if let onTop {
+                    onTop.reportFailedToDraw("subscriptions of a shared store", error)
+                    return
+                }
+                continue
+            }
+            guard case .ctor("__Sub", let storeItems) = storeSub else { continue }
             items += storeItems.map { ($0, Self.storeOwnerPrefix + key) }
         }
         reconcileSubs(items)
@@ -192,11 +239,18 @@ final class MarSubscriptions {
                     // clicked AND, at 60 renders/sec, stalled the frame rate.
                     // loop / once keep the full content key so a genuine
                     // change swaps the track.
+                    //
+                    // Two subscribers holding the same key share one node,
+                    // and the first item's levels and pitch are the ones it
+                    // plays: the page on top before the stores, the stores in
+                    // the order they are declared. It starts with them
+                    // (makers) and glides to them; the web keeps the first
+                    // item of a key the same way (reconcileSubs).
                     let held = mode == "voice" || mode == "glide"
                     let key = held
                         ? "sound:\(mode):\(MarSound.heldKey(snd, withFreq: mode == "voice"))"
                         : "sound:\(mode):\(MarSound.contentKey(snd))"
-                    if held { payloads[key] = snd }
+                    if held && payloads[key] == nil { payloads[key] = snd }
                     want(key, nil, owner) { [weak self] in self?.makeSound(mode, snd) ?? LiveSub(taggers: []) {} }
                 default:
                     continue
@@ -284,6 +338,7 @@ final class MarSubscriptions {
         if owners.contains(where: Self.isPageOwner), let page = subPageRuntime, page.isOnTop {
             page.noteStateSeen(key, value)
         }
+        for o in owners where !Self.isPageOwner(o) { storeStateSeen[Self.seenKey(o, key)] = value }
         let site = "a \(key) subscription"
         for (t, o) in zip(taggers, owners) { deliver(t, owner: o, value, site) }
     }
@@ -304,13 +359,16 @@ final class MarSubscriptions {
                 let pending = live.seedFor ?? []
                 live.seedFor = nil
                 guard self.activeSubs[key] === live, let value = self.readState(key) else { return }
-                let unchanged = self.subPageRuntime?.stateSeen(key).map { $0.equalsMar(value) } ?? false
                 var taggers: [MarValue] = []
                 var who: [String] = []
                 for (t, o) in zip(live.taggers, live.owners) where pending.contains(o) {
-                    // A page shown again already has this state: it is not
-                    // handed it, and for the device it counts as handed.
-                    if Self.isPageOwner(o) && unchanged {
+                    // A page shown again, or a store, that already has this
+                    // state is not handed it, and for the device it counts
+                    // as handed.
+                    let seen = Self.isPageOwner(o)
+                        ? self.subPageRuntime?.stateSeen(key)
+                        : self.storeStateSeen[Self.seenKey(o, key)]
+                    if seen?.equalsMar(value) ?? false {
                         if key == "device" { live.handed[o] = value }
                         continue
                     }

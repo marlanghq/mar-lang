@@ -2,6 +2,9 @@ package jsserve
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"mar/internal/parity"
@@ -424,5 +427,253 @@ process.exit(0);
 	if got != want {
 		t.Fatalf("a store or a covered page lives differently than it should.\n got: %s\nwant: %s\n\n"+
 			"C=100 → the store a page only writes to never ran its init Cmd.", got, want)
+	}
+}
+
+// reloadStoreSource is a store that ticks and asks a slow server for
+// something, under a page that shows both. The {{SUBS}} and {{EXTRA}} holes
+// make the program a hot reload brings in: the same store with other
+// subscriptions, and another App.shared ahead of it.
+const reloadStoreSource = `module Main exposing (main)
+
+
+import UI exposing (vstack, text)
+
+
+type alias Count =
+    { ticks : Int, got : Int }
+
+
+type CountMsg
+    = Tick Time
+    | Fetch
+    | Got (Result String String)
+
+
+counterUpdate : CountMsg -> Count -> ( Count, Cmd CountMsg )
+counterUpdate msg count =
+    case msg of
+        Tick _ -> ( { count | ticks = count.ticks + 1 }, Cmd.none )
+        Fetch -> ( count, Http.get "/slow" Got )
+        Got _ -> ( { count | got = count.got + 1 }, Cmd.none )
+{{EXTRA}}
+
+counter : App.Shared Count CountMsg
+counter =
+    App.shared
+        { init = ( { ticks = 0, got = 0 }, Cmd.none )
+        , update = counterUpdate
+        , subscriptions = {{SUBS}}
+        }
+
+
+type alias Model =
+    { n : Int }
+
+
+shows : Count -> String -> Page
+shows count extraText =
+    Page.create
+        { path = "/"
+        , title = "N"
+        , init = ( { n = 0 }, Cmd.toShared counter Fetch )
+        , update = \_ model -> ( model, Cmd.none )
+        , view = \_ -> vstack [] [ text [] ("T=" ++ String.fromInt count.ticks ++ " G=" ++ String.fromInt count.got ++ extraText) ]
+        , subscriptions = always Sub.none
+        }
+
+
+pageN : Page
+pageN =
+    {{PAGE}}
+
+
+main : Cmd ()
+main =
+    App.frontend [ pageN ]
+`
+
+func reloadStoreProgram(t *testing.T, subs string, extra bool) []byte {
+	t.Helper()
+	src := strings.Replace(reloadStoreSource, "{{SUBS}}", subs, 1)
+	if extra {
+		src = strings.Replace(src, "{{EXTRA}}", `
+
+extra : App.Shared Int ()
+extra =
+    App.shared
+        { init = ( 7, Cmd.none )
+        , update = \_ n -> ( n, Cmd.none )
+        , subscriptions = always Sub.none
+        }
+`, 1)
+		src = strings.Replace(src, "{{PAGE}}",
+			`Page.withShared extra (\e -> Page.withShared counter (\count -> shows count (" E=" ++ String.fromInt e)))`, 1)
+	} else {
+		src = strings.Replace(src, "{{EXTRA}}", "", 1)
+		src = strings.Replace(src, "{{PAGE}}", `Page.withShared counter (\count -> shows count "")`, 1)
+	}
+	program, err := parity.Compile(src, SerializeModule)
+	if err != nil {
+		t.Fatalf("compiling the fixture: %v", err)
+	}
+	return program
+}
+
+// A hot reload hands the new program's store the model the old one had, under
+// the same key, and nothing of the old program lives on: a reply in flight
+// across the reload reaches the store that holds its key now, a source the old
+// program started never revives a store with the old subscriptions, and a
+// store moved to another key by an App.shared added ahead of it starts afresh
+// rather than taking a model of another shape.
+func TestAHotReloadHandsEachStoreItsOwnModel(t *testing.T) {
+	ticking := reloadStoreProgram(t, `\_ -> Time.every (Time.millis 100) Tick`, false)
+	quiet := reloadStoreProgram(t, `always Sub.none`, false)
+	added := reloadStoreProgram(t, `always Sub.none`, true)
+	dir := t.TempDir()
+	for name, p := range map[string][]byte{"quiet.json": quiet, "added.json": added} {
+		if err := os.WriteFile(filepath.Join(dir, name), p, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := parity.RunWeb(runtimeJS, ticking, `
+const fs = require('fs');
+(0, eval)(fs.readFileSync(process.argv[2], 'utf8'));
+const program = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const quiet = JSON.parse(fs.readFileSync(`+"`"+dir+`/quiet.json`+"`"+`, 'utf8'));
+const added = JSON.parse(fs.readFileSync(`+"`"+dir+`/added.json`+"`"+`, 'utf8'));
+let next = null;
+global.fetch = (url) => {
+  if (url === '/_mar/program.json') return new Promise((r) => setTimeout(() => r({ ok: true, json: () => Promise.resolve(next) }), 150));
+  if (url === '/slow') return new Promise((r) => setTimeout(() => r({ ok: true, status: 200, text: () => Promise.resolve('x') }), 600));
+  return Promise.reject(new Error('no network in this test'));
+};
+history.replaceState({ marDepth: 0, prevTitle: '' }, '', '/');
+window.marRun(program);
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const shown = () => (screenText().match(/T=\d+ G=\d+( E=\d+)?/) || ['-'])[0];
+const seen = [];
+(async () => {
+await wait(300);
+next = quiet; await window.marReload();
+await wait(450);
+const reloaded = shown();
+seen.push('reply:' + (reloaded.match(/G=\d+/) || ['-'])[0]);
+await wait(500);
+seen.push('old-subscriptions:' + (shown() === reloaded ? 'gone' : 'running'));
+next = quiet; await window.marReload(); await wait(50);
+seen.push('again:' + (shown() === reloaded ? 'same' : 'moved ' + reloaded + ' -> ' + shown()));
+next = added; await window.marReload(); await wait(50);
+seen.push('added:' + shown());
+process.stdout.write(seen.join(' '));
+process.exit(0);
+})().catch((e) => process.stdout.write('THREW ' + e.stack));
+`)
+	if errors.Is(err, parity.ErrNoNode) {
+		t.Skip("node not installed")
+	}
+	if err != nil {
+		t.Fatalf("node run: %v", err)
+	}
+	want := "reply:G=1 old-subscriptions:gone again:same added:T=0 G=0 E=7"
+	if got != want {
+		t.Fatalf("a hot reload handed a store something that was not its own.\n got: %s\nwant: %s\n\n"+
+			"reply:G=0              → the reply in flight landed on a store of the old program.\n"+
+			"again:moved            → a store of the old program wrote the model the next reload kept.\n"+
+			"added: a failure       → a store took the model of another shape that its key held.", got, want)
+	}
+}
+
+// parity.HeldSource, the same string as TestAHeldSoundOfTwoOwnersPlaysTheFirstOnIOS:
+// a page and a store holding the same Sound.glide share one node, which plays
+// the page's pitch, when it starts and after a render hands it both again.
+func TestAHeldSoundOfTwoOwnersPlaysTheFirst(t *testing.T) {
+	program, err := parity.Compile(parity.HeldSource, SerializeModule)
+	if err != nil {
+		t.Fatalf("compiling the fixture: %v", err)
+	}
+	got, err := parity.RunWeb(runtimeJS, program, `
+const fs = require('fs');
+// A WebAudio that remembers the pitch each oscillator was last sent to.
+const oscs = [];
+const param = (name) => ({ value: 0, setValueAtTime(v) { this.value = v; }, setTargetAtTime(v) { this.value = v; },
+  cancelScheduledValues() {}, cancelAndHoldAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} });
+const node = (extra) => Object.assign({ connect(d) { return d; }, disconnect() {}, start() {}, stop() { this.stopped = true; },
+  setPeriodicWave() {} }, extra);
+const ctx = {
+  currentTime: 0, sampleRate: 44100, state: 'running', resume() {},
+  destination: node({}),
+  createGain: () => node({ gain: param('gain') }),
+  createOscillator: () => { const o = node({ frequency: param('frequency'), detune: param('detune'), type: '' }); oscs.push(o); return o; },
+  createBufferSource: () => node({ playbackRate: param('playbackRate'), buffer: null, loop: false }),
+  createBiquadFilter: () => node({ frequency: param('frequency'), Q: param('Q'), type: '' }),
+  createBuffer: (ch, len) => ({ getChannelData: () => new Float32Array(len) }),
+  createPeriodicWave: () => ({}),
+  createWaveShaper: () => node({ curve: null, oversample: '' }),
+  createStereoPanner: () => node({ pan: param('pan') }),
+};
+(0, eval)(fs.readFileSync(process.argv[2], 'utf8'));
+window.AudioContext = function () { return ctx; };
+const program = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+history.replaceState({ marDepth: 0, prevTitle: '' }, '', '/');
+window.marRun(program);
+const flush = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setTimeout(r, 0)); };
+const pitch = () => oscs.filter((o) => !o.stopped).map((o) => o.frequency.value).join(',');
+function press(label, n) {
+  n = n || marRoot;
+  if (n.textContent === label && n._on && n._on.click) { n.click(); return true; }
+  for (const c of (n.children || [])) if (press(label, c)) return true;
+  return false;
+}
+const seen = [];
+(async () => {
+await flush(); seen.push('held:' + pitch());
+press('bump'); await flush(); seen.push('bumped:' + pitch());
+process.stdout.write(seen.join(' '));
+process.exit(0);
+})().catch((e) => process.stdout.write('THREW ' + e.stack));
+`)
+	if errors.Is(err, parity.ErrNoNode) {
+		t.Skip("node not installed")
+	}
+	if err != nil {
+		t.Fatalf("node run: %v", err)
+	}
+	want := "held:220 bumped:220"
+	if got != want {
+		t.Fatalf("a held sound of two owners plays another pitch than it should.\n got: %s\nwant: %s", got, want)
+	}
+}
+
+// parity.OrderSource, the same string as TestAStoreInitRunsAfterTheFirstScreenOnIOS:
+// the stores' init Cmds run after the first screen, and when the first page's
+// init sends the app on, the first screen is the page it lands on.
+func TestAStoreInitRunsAfterTheFirstScreen(t *testing.T) {
+	program, err := parity.Compile(parity.OrderSource, SerializeModule)
+	if err != nil {
+		t.Fatalf("compiling the fixture: %v", err)
+	}
+	got, err := parity.RunWeb(runtimeJS, program, `
+const fs = require('fs');
+(0, eval)(fs.readFileSync(process.argv[2], 'utf8'));
+const program = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+history.replaceState({ marDepth: 0, prevTitle: '' }, '', '/');
+window.marRun(program);
+const flush = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setTimeout(r, 0)); };
+(async () => {
+await flush();
+process.stdout.write((screenText().match(/order:[a-z-]*/) || ['-'])[0]);
+process.exit(0);
+})().catch((e) => process.stdout.write('THREW ' + e.stack));
+`)
+	if errors.Is(err, parity.ErrNoNode) {
+		t.Skip("node not installed")
+	}
+	if err != nil {
+		t.Fatalf("node run: %v", err)
+	}
+	want := "order:gate-b-store"
+	if got != want {
+		t.Fatalf("the stores' init Cmds ran at another point than they should.\n got: %s\nwant: %s", got, want)
 	}
 }

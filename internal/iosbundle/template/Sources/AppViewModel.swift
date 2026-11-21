@@ -329,8 +329,9 @@ final class AppViewModel {
         // fixture cannot silently start reporting "?" for it, which is how
         // the nested-sheet case first read as a runtime bug.
         let parity: Set<Character> = ["A", "B", "C", "S", "N", "P", "L", "K", "R", "T"]
+        // A page that failed to draw shows its failure (MarPageHost).
         func counter(_ runtime: PageRuntime?) -> String {
-            guard let runtime, let view = runtime.currentView() else { return "-" }
+            guard let runtime, !runtime.halted, let view = runtime.currentView() else { return "-" }
             for piece in visibleText(view).components(separatedBy: " ¦ ") {
                 let parts = piece.components(separatedBy: "=")
                 if parts.count == 2, let head = parts.first?.first,
@@ -583,6 +584,109 @@ final class AppViewModel {
             ctx.stack.removeLast()
             let after = ticks(onScreen())
             seen.append("t-under-sheet:" + (before >= 0 && after - before <= 1 ? "frozen" : "ticking"))
+
+        // parity.HaltSource: while H, which fails to draw, is on top nothing
+        // runs, the store's clock included; Back leaves it, and the program
+        // runs again from N, whose store is not handed the device it has.
+        case "halt":
+            func storeTicks() -> Int {
+                guard let runtime = onScreen(), let view = runtime.currentView() else { return -1 }
+                let piece = visibleText(view).components(separatedBy: " ¦ ").first { $0.hasPrefix("T=") }
+                return piece.flatMap { Int($0.dropFirst(2)) } ?? -1
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            seen.append("n:\(counter(onScreen()))")
+            let before = storeTicks()
+            ctx.navigate(path: "/h", replace: false)
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            seen.append("h:\(counter(onScreen()))")
+            ctx.stack.removeLast()
+            let after = storeTicks()
+            seen.append("behind-failure:" + (before >= 0 && after - before <= 1 ? "quiet" : "ticking"))
+            await settle()
+            seen.append("back:\(counter(onScreen()))")
+            press("bump")
+            await settle()
+            seen.append("bump:\(counter(onScreen()))")
+
+        // parity.DeviceSource: the system appearance turns dark while the app
+        // runs (the test switches it when asked), and the page watching the
+        // device is handed the new record once.
+        case "device-dark":
+            func shown() -> String {
+                guard let runtime = onScreen(), let view = runtime.currentView() else { return "-" }
+                let mode = visibleText(view).components(separatedBy: " ¦ ").first { $0.hasPrefix("M=") } ?? "-"
+                return "\(counter(runtime)) \(mode)"
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            seen.append("start:" + shown())
+            print("[mar] NAV ASK appearance dark")
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            seen.append("dark:" + shown())
+
+        // parity.OrderSource: the gate's init sends the app on to B, and the
+        // stores' init Cmds run after B's init, the first screen.
+        case "order":
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            let order = onScreen()?.currentView().flatMap { view in
+                visibleText(view).components(separatedBy: " ¦ ").first { $0.hasPrefix("order:") }
+            }
+            seen.append(order ?? "-")
+
+        // parity.ReloadSource: the program the test's server answers with,
+        // a while after launch, is the developer's reload; the page and the
+        // store are handed the device again.
+        case "reload":
+            func shown() -> String {
+                guard let runtime = onScreen(), let view = runtime.currentView() else { return "-" }
+                let pieces = visibleText(view).components(separatedBy: " ¦ ")
+                let page = pieces.first { $0.hasPrefix("N=") } ?? "-"
+                let store = pieces.first { $0.hasPrefix("C=") } ?? "-"
+                return "\(page) \(store)"
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            seen.append("mount:" + shown())
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            seen.append("reloaded:" + shown())
+
+        // parity.HeldSource: the page and the store hold the same glide at two
+        // pitches; the node they share plays the page's, at the start and
+        // after a render hands it both again.
+        case "held":
+            func pitch() -> String { MarSound.shared.heldPitches.map { String(Int($0)) }.joined(separator: ",") }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            seen.append("held:" + pitch())
+            press("bump")
+            await settle()
+            seen.append("bumped:" + pitch())
+
+        // parity.HaltSource's K: its own subscriptions fail once armed, so it
+        // cannot be shown, and Back leaves it for N, which can.
+        case "page-subs":
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            ctx.navigate(path: "/k", replace: false)
+            await settle()
+            seen.append("k:\(counter(onScreen()))")
+            press("arm")
+            await settle()
+            seen.append("armed:\(counter(onScreen()))")
+            ctx.stack.removeLast()
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            seen.append("back:\(counter(onScreen()))")
+
+        // parity.HaltSource's `broken` store: once its subscriptions fail, the
+        // page on top cannot be shown, and neither can the one Back reaches.
+        case "store-subs":
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            ctx.navigate(path: "/p", replace: false)
+            await settle()
+            seen.append("p:\(counter(onScreen()))")
+            press("arm")
+            await settle()
+            seen.append("armed:\(counter(onScreen()))")
+            ctx.stack.removeLast()
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            seen.append("back:\(counter(onScreen()))")
 
         // The presented entry changes in place: S comes off and N goes on in
         // one turn, so the sheet never closes. What it shows has to be N's
@@ -1319,12 +1423,23 @@ final class AppViewModel {
         // init Cmd once the app is past its first screen.
         MarSharedRegistry.endProgramLoad()
         // A new program on a running app: bring the subscriptions up to what
-        // it asks for. Sources it still asks for keep running (a loop keeps
-        // playing, a store is not handed its state again); at launch the
-        // first screen starts them, once there is a window for a state source
-        // to report on, as the web's first render does.
+        // it asks for. At launch the first screen starts them, once there is
+        // a window for a state source to report on, as the web's first render
+        // does.
+        //
+        // A DEBUG build's program comes from `mar dev`, so a new one is the
+        // developer's save: every source starts again and every subscriber is
+        // handed its state again, so the new update runs on the state as it
+        // is, as the web's hot reload does. A release build's new program is
+        // the refresh after a deploy: the sources it still asks for keep
+        // running (a loop keeps playing, a store is not handed its state
+        // again).
         if !isInitialLoad {
+            #if DEBUG
+            MarSubscriptions.shared.restart()
+            #else
             MarSubscriptions.shared.refresh()
+            #endif
         }
 
         let decoded = AppContext.shared.decodedPages()

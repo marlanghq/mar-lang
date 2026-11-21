@@ -62,7 +62,15 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// compares all three. The wire round trip (parityfixture.WireCases)
 	// compares them on the way in.
 	//
-	// `isPageOwner` (browser and phone) is the newest: whether a subscription
+	// `sameShape` (browser and phone) is the newest: whether a store model
+	// kept across a program load fits the model the new init produces, so a
+	// store whose key an added or removed App.shared moved starts afresh
+	// instead of taking a neighbour's model. The browser's is held by
+	// internal/jsserve TestAHotReloadHandsEachStoreItsOwnModel; the phone's has
+	// no reload harness yet, so its half is compared by reading: records by
+	// field set, anything else by kind, every constructor one kind.
+	//
+	// `isPageOwner` (browser and phone) came just before: whether a subscription
 	// belongs to a showing of the page on top rather than to a store. The two
 	// clients run one reconciler for the page on top and every store, and
 	// this is how each tells whose message it is and whose state seen to
@@ -135,8 +143,8 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// had it, left the name count unmoved and the test silent. Measured, not
 	// reasoned -- the sabotage was supposed to fail and did not.
 	const (
-		pairs           = 109
-		implementations = 259
+		pairs           = 110
+		implementations = 261
 	)
 
 	js := namesIn(t, []string{"../jsserve/runtime.js"},

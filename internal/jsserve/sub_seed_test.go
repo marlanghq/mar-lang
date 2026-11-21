@@ -738,3 +738,88 @@ globalThis.__marNav.push('/k'); await flush(); note('push-k');
 		t.Fatalf("K's init message did not reach K.\n got: %s\nwant: %s", got, want)
 	}
 }
+
+// parity.DeviceSource, the same string as TestDarkModeReachesADeviceWatcherOnIOS:
+// the appearance changing while the app runs hands the page a new record once.
+func TestDarkModeReachesADeviceWatcher(t *testing.T) {
+	program, err := parity.Compile(parity.DeviceSource, SerializeModule)
+	if err != nil {
+		t.Fatalf("compiling the fixture: %v", err)
+	}
+	got, err := parity.RunWeb(runtimeJS, program, `
+const fs = require('fs');
+(0, eval)(fs.readFileSync(process.argv[2], 'utf8'));
+const program = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+// A prefers-color-scheme the test can flip, as the system appearance would.
+let dark = false;
+const lists = [];
+window.matchMedia = (q) => {
+  const l = { media: q, listeners: [],
+    get matches() { return q === '(prefers-color-scheme: dark)' ? dark : false; },
+    addEventListener(_t, f) { this.listeners.push(f); },
+    removeEventListener(_t, f) { this.listeners = this.listeners.filter((x) => x !== f); } };
+  lists.push(l);
+  return l;
+};
+history.replaceState({ marDepth: 0, prevTitle: '' }, '', '/');
+window.marRun(program);
+const flush = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setTimeout(r, 0)); };
+const shown = () => (screenText().match(/N=\d+/) || ['-'])[0] + ' ' + (screenText().match(/M=\d/) || ['-'])[0];
+const seen = [];
+(async () => {
+await flush(); seen.push('start:' + shown());
+dark = true;
+for (const l of lists) if (l.media === '(prefers-color-scheme: dark)') l.listeners.forEach((f) => f({ matches: true }));
+await flush(); seen.push('dark:' + shown());
+process.stdout.write(seen.join(' '));
+process.exit(0);
+})().catch((e) => process.stdout.write('THREW ' + e.stack));
+`)
+	if errors.Is(err, parity.ErrNoNode) {
+		t.Skip("node not installed")
+	}
+	if err != nil {
+		t.Fatalf("node run: %v", err)
+	}
+	want := "start:N=1 M=0 dark:N=2 M=1"
+	if got != want {
+		t.Fatalf("dark mode reached a device watcher differently than it should.\n got: %s\nwant: %s", got, want)
+	}
+}
+
+// parity.ReloadSource, the same string as TestADevReloadHandsTheStateOnIOS: a
+// developer's reload starts every source again and hands the page and the
+// store the device again, once each.
+func TestADevReloadHandsThePageAndTheStoreTheirState(t *testing.T) {
+	program, err := parity.Compile(parity.ReloadSource, SerializeModule)
+	if err != nil {
+		t.Fatalf("compiling the fixture: %v", err)
+	}
+	got, err := parity.RunWeb(runtimeJS, program, `
+const fs = require('fs');
+(0, eval)(fs.readFileSync(process.argv[2], 'utf8'));
+const program = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+history.replaceState({ marDepth: 0, prevTitle: '' }, '', '/');
+window.marRun(program);
+const flush = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setTimeout(r, 0)); };
+const shown = () => (screenText().match(/N=\d+/) || ['-'])[0] + ' ' + (screenText().match(/C=\d+/) || ['-'])[0];
+const seen = [];
+(async () => {
+await flush(); seen.push('mount:' + shown());
+global.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve(program) });
+await window.marReload(); await flush(); seen.push('reloaded:' + shown());
+process.stdout.write(seen.join(' '));
+process.exit(0);
+})().catch((e) => process.stdout.write('THREW ' + e.stack));
+`)
+	if errors.Is(err, parity.ErrNoNode) {
+		t.Skip("node not installed")
+	}
+	if err != nil {
+		t.Fatalf("node run: %v", err)
+	}
+	want := "mount:N=1 C=1 reloaded:N=2 C=2"
+	if got != want {
+		t.Fatalf("a developer's reload handed the state differently than it should.\n got: %s\nwant: %s", got, want)
+	}
+}

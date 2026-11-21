@@ -2,6 +2,8 @@ package iosbundle
 
 import (
 	"encoding/json"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -252,6 +254,13 @@ func buildNavHost(t *testing.T) *navHost {
 // Fail is for everything the machine COULD have done and did not.
 func makeHost(t *testing.T, source, appName, bundleID string) (host *navHost, skip string, fail string) {
 	t.Helper()
+	return makeHostServedBy(t, source, appName, bundleID, "http://127.0.0.1:1")
+}
+
+// makeHostServedBy is makeHost for an app whose server is `baseURL`: the
+// program it fetches right after launch, and a different one, is the reload.
+func makeHostServedBy(t *testing.T, source, appName, bundleID, baseURL string) (host *navHost, skip string, fail string) {
+	t.Helper()
 	if _, err := exec.LookPath("xcrun"); err != nil {
 		return nil, "xcrun not found (needs Xcode)", ""
 	}
@@ -277,7 +286,7 @@ func makeHost(t *testing.T, source, appName, bundleID string) (host *navHost, sk
 		DisplayName:      appName,
 		MarketingVersion: "1.0.0",
 		BuildNumber:      "1",
-		DefaultBaseURL:   "http://127.0.0.1:1",
+		DefaultBaseURL:   baseURL,
 		EmbeddedProgram:  program,
 	}, dir)
 	if err != nil {
@@ -305,6 +314,14 @@ func makeHost(t *testing.T, source, appName, bundleID string) (host *navHost, sk
 // runNavScript installs the host, launches it with the script selected, and
 // returns the single line the in-app driver printed.
 func runNavScript(t *testing.T, host *navHost, script string) string {
+	t.Helper()
+	return runNavScriptAsking(t, host, script, nil)
+}
+
+// runNavScriptAsking is runNavScript for a script that needs something done to
+// the simulator from outside the app while it runs: each "[mar] NAV ASK <what>"
+// line the driver prints is handed to `ask`, in order, once.
+func runNavScriptAsking(t *testing.T, host *navHost, script string, ask func(what string)) string {
 	t.Helper()
 	_ = exec.Command("xcrun", "simctl", "terminate", host.udid, host.bundleID).Run()
 	if out, err := exec.Command("xcrun", "simctl", "install", host.udid, host.appPath).CombinedOutput(); err != nil {
@@ -340,12 +357,26 @@ func runNavScript(t *testing.T, host *navHost, script string) string {
 		var log strings.Builder
 		buf := make([]byte, 4096)
 		var line string
+		asked := 0
 		for {
 			n, err := stdout.Read(buf)
 			if n > 0 {
 				log.Write(buf[:n])
-				for _, l := range strings.Split(log.String(), "\n") {
+				// Whole lines only: the last piece may still be arriving.
+				lines := strings.Split(log.String(), "\n")
+				asks := 0
+				for _, l := range lines[:len(lines)-1] {
 					if after, ok := strings.CutPrefix(strings.TrimSpace(l), "[mar] NAV "); ok {
+						if what, isAsk := strings.CutPrefix(after, "ASK "); isAsk {
+							if asks == asked && ask != nil {
+								ask(what)
+							}
+							if asks == asked {
+								asked++
+							}
+							asks++
+							continue
+						}
 						if after != "DONE" && !strings.HasPrefix(after, "UNKNOWN") {
 							line = after
 						}
@@ -546,4 +577,191 @@ var buildLifeHostOnce struct {
 	host *navHost
 	skip string
 	fail string
+}
+
+// parity.HaltSource against the strings the web is held to, one app for both
+// scripts:
+//
+//   - halt (TestAPageThatFailedToDrawStopsTheProgram): while the page that
+//     failed to draw is on top nothing runs; Back leaves it, and the program
+//     runs again from the page underneath, whose store is not handed the device
+//     record it already has.
+//   - page-subs (TestAPageWhoseSubscriptionsFailCannotBeShown): a page whose
+//     own subscriptions fail cannot be shown, and Back leaves it for a page
+//     that can.
+//   - store-subs (TestAStoreWhoseSubscriptionsFailStopsEveryScreen): once a
+//     store's subscriptions fail, the page on top cannot be shown, and neither
+//     can the one Back reaches.
+func TestAPageThatFailedToDrawOnIOS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds an iOS app and drives a simulator")
+	}
+	host, skip, fail := makeHost(t, parity.HaltSource, "HaltCheck", "dev.marlang.haltcheck")
+	if fail != "" {
+		t.Fatal(fail)
+	}
+	if host == nil {
+		t.Skip(skip)
+	}
+	t.Run("StopsTheProgram", func(t *testing.T) {
+		got := runNavScript(t, host, "halt")
+		want := "n:N=100 h:- behind-failure:quiet back:N=100 bump:N=101"
+		if got != want {
+			t.Fatalf("a page that failed to draw stops the program differently from the web.\n got: %s\nwant: %s\n\n"+
+				"behind-failure:ticking → the subscriptions ran behind the failure screen.\n"+
+				"back:N=200             → leaving the page handed the store the device record it already had.\n"+
+				"bump:N=100             → the page underneath took no messages after Back.", got, want)
+		}
+	})
+	t.Run("APageWhoseSubscriptionsFailCannotBeShown", func(t *testing.T) {
+		got := runNavScript(t, host, "page-subs")
+		want := "k:K=0 armed:- back:N=100"
+		if got != want {
+			t.Fatalf("a page whose subscriptions fail is shown differently from the web.\n got: %s\nwant: %s\n\n"+
+				"armed:K=1 → the page went on behind a banner instead of failing to draw.", got, want)
+		}
+	})
+	t.Run("AStoreWhoseSubscriptionsFailStopsEveryScreen", func(t *testing.T) {
+		got := runNavScript(t, host, "store-subs")
+		want := "p:P=0 armed:- back:-"
+		if got != want {
+			t.Fatalf("a store whose subscriptions fail stops the screens differently from the web.\n got: %s\nwant: %s\n\n"+
+				"armed:P=1 → the failure was swallowed and the page went on as if nothing happened.", got, want)
+		}
+	})
+}
+
+// parity.HeldSource against the string TestAHeldSoundOfTwoOwnersPlaysTheFirst
+// holds the web to: a page and a store holding the same Sound.glide share one
+// node, which plays the page's pitch, when it starts and after a render hands
+// it both again.
+func TestAHeldSoundOfTwoOwnersPlaysTheFirstOnIOS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds an iOS app and drives a simulator")
+	}
+	host, skip, fail := makeHost(t, parity.HeldSource, "HeldCheck", "dev.marlang.heldcheck")
+	if fail != "" {
+		t.Fatal(fail)
+	}
+	if host == nil {
+		t.Skip(skip)
+	}
+	got := runNavScript(t, host, "held")
+	want := "held:220 bumped:220"
+	if got != want {
+		t.Fatalf("a held sound of two owners plays another pitch than on the web.\n got: %s\nwant: %s\n\n"+
+			"bumped:330 → the shared node glided to the last owner's pitch.", got, want)
+	}
+}
+
+// parity.DeviceSource against the string TestDarkModeReachesADeviceWatcher holds
+// the web to: the system appearance turning dark while the app runs hands the
+// page watching the device a new record once. The simulator starts light and
+// gets back the appearance it had.
+func TestDarkModeReachesADeviceWatcherOnIOS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds an iOS app and drives a simulator")
+	}
+	host, skip, fail := makeHost(t, parity.DeviceSource, "DeviceCheck", "dev.marlang.devicecheck")
+	if fail != "" {
+		t.Fatal(fail)
+	}
+	if host == nil {
+		t.Skip(skip)
+	}
+	// Errorf, not Fatalf: the switch the app asks for runs on the goroutine
+	// reading its output.
+	appearance := func(mode string) {
+		if out, err := exec.Command("xcrun", "simctl", "ui", host.udid, "appearance", mode).CombinedOutput(); err != nil {
+			t.Errorf("simctl ui appearance %s: %v\n%s", mode, err, out)
+		}
+	}
+	was, err := exec.Command("xcrun", "simctl", "ui", host.udid, "appearance").Output()
+	if err != nil {
+		t.Fatalf("simctl ui appearance: %v", err)
+	}
+	if prior := strings.TrimSpace(string(was)); prior == "light" || prior == "dark" {
+		defer appearance(prior)
+	}
+	appearance("light")
+	got := runNavScriptAsking(t, host, "device-dark", func(what string) {
+		if mode, ok := strings.CutPrefix(what, "appearance "); ok {
+			appearance(mode)
+		}
+	})
+	want := "start:N=1 M=0 dark:N=2 M=1"
+	if got != want {
+		t.Fatalf("dark mode reached a device watcher differently from the web.\n got: %s\nwant: %s\n\n"+
+			"dark:N=1 M=0 → the appearance changed and the device record was never handed again.", got, want)
+	}
+}
+
+// parity.OrderSource against the string TestAStoreInitRunsAfterTheFirstScreen
+// holds the web to: the stores' init Cmds run after the first screen, and when
+// the first page's init sends the app on, the first screen is the page it
+// lands on.
+func TestAStoreInitRunsAfterTheFirstScreenOnIOS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds an iOS app and drives a simulator")
+	}
+	host, skip, fail := makeHost(t, parity.OrderSource, "OrderCheck", "dev.marlang.ordercheck")
+	if fail != "" {
+		t.Fatal(fail)
+	}
+	if host == nil {
+		t.Skip(skip)
+	}
+	got := runNavScript(t, host, "order")
+	want := "order:gate-b-store"
+	if got != want {
+		t.Fatalf("the stores' init Cmds ran at another point than on the web.\n got: %s\nwant: %s\n\n"+
+			"order:gate-store-b → they ran after the gate's init, before the page it sent the app to.", got, want)
+	}
+}
+
+// parity.ReloadSource against the string
+// TestADevReloadHandsThePageAndTheStoreTheirState holds the web to: a
+// developer's reload starts every source again and hands the page and the
+// store the device again, once each. The app is a DEBUG build, whose program
+// comes from `mar dev`; the program a local server answers with, a while after
+// launch, differs from the one embedded in a trailing newline, and that is the
+// reload.
+func TestADevReloadHandsTheStateOnIOS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds an iOS app and drives a simulator")
+	}
+	program, err := parity.Compile(parity.ReloadSource, jsserve.SerializeModule)
+	if err != nil {
+		t.Fatalf("compiling the fixture: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening for the app: %v", err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_mar/program.json" {
+			http.NotFound(w, r)
+			return
+		}
+		time.Sleep(2 * time.Second)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(append(append([]byte{}, program...), '\n'))
+	})}
+	go func() { _ = server.Serve(ln) }()
+	defer server.Close()
+
+	host, skip, fail := makeHostServedBy(t, parity.ReloadSource, "ReloadCheck", "dev.marlang.reloadcheck",
+		"http://"+ln.Addr().String())
+	if fail != "" {
+		t.Fatal(fail)
+	}
+	if host == nil {
+		t.Skip(skip)
+	}
+	got := runNavScript(t, host, "reload")
+	want := "mount:N=1 C=1 reloaded:N=2 C=2"
+	if got != want {
+		t.Fatalf("a developer's reload handed the state differently from the web.\n got: %s\nwant: %s\n\n"+
+			"reloaded:N=1 C=1 → the reload kept every source running and handed nothing.", got, want)
+	}
 }

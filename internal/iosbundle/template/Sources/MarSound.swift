@@ -1035,6 +1035,17 @@ final class MarSound: @unchecked Sendable {
         lock.unlock()
     }
 
+    #if DEBUG
+    /// The pitch each held voice still sounding glides to, read off the beds
+    /// the audio thread plays. For the lifecycle harness
+    /// (AppViewModel.navLifecycle); compiled out of Release builds.
+    var heldPitches: [Double] {
+        lock.lock()
+        defer { lock.unlock() }
+        return beds.filter { !$0.fadingOut }.map(\.freqTarget)
+    }
+    #endif
+
     /// once: play through a single time; teardown cancels a still-sounding tail.
     func startOnce(_ snd: MarValue) -> Handle {
         let h = Handle()

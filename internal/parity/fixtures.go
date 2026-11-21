@@ -1023,3 +1023,415 @@ main : Cmd ()
 main =
     App.frontend [ pageN, pageP, pageC, pageT, pageB, pageS ]
 `
+
+// HaltSource is a page whose view fails (ADR 0028) over a page that works.
+//
+// `counter` watches the device and ticks every 100 ms, from the first screen
+// on. N shows how many device records it was handed (times 100, plus N's own
+// bumps) and how many ticks it took. H fails to draw on every model, and its
+// init sends the store a message, which draws the screen again after the
+// failure.
+//
+// While H is on top nothing runs: the store's clock stops where it was. Back
+// leaves H, and the program runs again from N: the clock goes on, N takes its
+// bumps, and the store is not handed the device record it already has.
+//
+// `broken` is a store whose subscriptions fail once P arms it. Every screen is
+// drawn with every store's subscriptions, so from then on no page can be
+// shown: P fails to draw, and so does N after Back.
+//
+// K's own subscriptions fail once it is armed: K cannot be shown, and Back
+// leaves it for N, which can.
+const HaltSource = `module Main exposing (main)
+
+
+import UI exposing (vstack, text, button, navigationStack, navigationTitle)
+
+
+type alias Count =
+    { seen : Int, ticks : Int, pokes : Int }
+
+
+type CountMsg
+    = Seen Device
+    | Tick Time
+    | Poke
+
+
+counterUpdate : CountMsg -> Count -> ( Count, Cmd CountMsg )
+counterUpdate msg count =
+    case msg of
+        Seen _ -> ( { count | seen = count.seen + 1 }, Cmd.none )
+        Tick _ -> ( { count | ticks = count.ticks + 1 }, Cmd.none )
+        Poke -> ( { count | pokes = count.pokes + 1 }, Cmd.none )
+
+
+counter : App.Shared Count CountMsg
+counter =
+    App.shared
+        { init = ( { seen = 0, ticks = 0, pokes = 0 }, Cmd.none )
+        , update = counterUpdate
+        , subscriptions = \_ -> Sub.batch [ Device.watch Seen, Time.every (Time.millis 100) Tick ]
+        }
+
+
+type alias Model =
+    { n : Int }
+
+
+type Msg
+    = Bump
+
+
+pageN : Page
+pageN =
+    Page.withShared counter
+        (\count ->
+            Page.create
+                { path = "/"
+                , title = "N"
+                , init = ( { n = 0 }, Cmd.none )
+                , update = \_ model -> ( { n = model.n + 1 }, Cmd.none )
+                , view =
+                    \model ->
+                        navigationStack [ navigationTitle "N" ]
+                            [ vstack []
+                                [ text [] ("N=" ++ String.fromInt (count.seen * 100 + model.n))
+                                , text [] ("T=" ++ String.fromInt count.ticks)
+                                , button [] Bump "bump"
+                                ]
+                            ]
+                , subscriptions = always Sub.none
+                }
+        )
+
+
+type BrokenMsg
+    = Arm
+
+
+-- The interval leaves the range of Int: armed, the subscriptions fail.
+broken : App.Shared Bool BrokenMsg
+broken =
+    App.shared
+        { init = ( False, Cmd.none )
+        , update = \_ _ -> ( True, Cmd.none )
+        , subscriptions =
+            \armed ->
+                if armed then
+                    Time.every (Time.millis (9007199254740991 + 1)) (\_ -> Arm)
+                else
+                    Sub.none
+        }
+
+
+pageP : Page
+pageP =
+    Page.create
+        { path = "/p"
+        , title = "P"
+        , init = ( { n = 0 }, Cmd.none )
+        , update = \_ model -> ( { n = model.n + 1 }, Cmd.toShared broken Arm )
+        , view =
+            \model ->
+                navigationStack [ navigationTitle "P" ]
+                    [ vstack [] [ text [] ("P=" ++ String.fromInt model.n), button [] Bump "arm" ] ]
+        , subscriptions = always Sub.none
+        }
+
+
+-- Armed, the interval leaves the range of Int.
+pageK : Page
+pageK =
+    Page.create
+        { path = "/k"
+        , title = "K"
+        , init = ( { n = 0 }, Cmd.none )
+        , update = \_ model -> ( { n = model.n + 1 }, Cmd.none )
+        , view =
+            \model ->
+                navigationStack [ navigationTitle "K" ]
+                    [ vstack [] [ text [] ("K=" ++ String.fromInt model.n), button [] Bump "arm" ] ]
+        , subscriptions =
+            \model ->
+                if model.n > 0 then
+                    Time.every (Time.millis (9007199254740991 + 1)) (\_ -> Bump)
+                else
+                    Sub.none
+        }
+
+
+-- The sum leaves the range of Int on every model: H never draws.
+pageH : Page
+pageH =
+    Page.create
+        { path = "/h"
+        , title = "H"
+        , init = ( { n = 0 }, Cmd.toShared counter Poke )
+        , update = \_ model -> ( model, Cmd.none )
+        , view =
+            \model ->
+                navigationStack [ navigationTitle "H" ]
+                    [ vstack [] [ text [] ("H=" ++ String.fromInt (model.n + 9007199254740991 + 1)) ] ]
+        , subscriptions = always Sub.none
+        }
+
+
+main : Cmd ()
+main =
+    App.frontend [ pageN, pageH, pageP, pageK ]
+`
+
+// HeldSource is a page and a store holding the same Sound.glide at two
+// pitches. A glide's key leaves the pitch out, so the two share one node, and
+// the first item of the key is the one it plays: the page's 220 Hz, before the
+// store's 330 Hz, when it starts and after every render that hands it both
+// again (a bump).
+const HeldSource = `module Main exposing (main)
+
+
+import UI exposing (vstack, text, button)
+
+
+hum : App.Shared Int ()
+hum =
+    App.shared
+        { init = ( 0, Cmd.none )
+        , update = \_ n -> ( n, Cmd.none )
+        , subscriptions = \_ -> Sound.glide (Sound.tone Sound.Square 330 1000)
+        }
+
+
+type alias Model =
+    { n : Int }
+
+
+type Msg
+    = Bump
+
+
+pageN : Page
+pageN =
+    Page.withShared hum
+        (\_ ->
+            Page.create
+                { path = "/"
+                , title = "N"
+                , init = ( { n = 0 }, Cmd.none )
+                , update = \_ model -> ( { n = model.n + 1 }, Cmd.none )
+                , view = \model -> vstack [] [ text [] ("N=" ++ String.fromInt model.n), button [] Bump "bump" ]
+                , subscriptions = \_ -> Sound.glide (Sound.tone Sound.Square 220 1000)
+                }
+        )
+
+
+-- A second page, so the app is a stack on the iPhone as on the web.
+pageB : Page
+pageB =
+    Page.create
+        { path = "/b"
+        , title = "B"
+        , init = ( { n = 0 }, Cmd.none )
+        , update = \_ model -> ( model, Cmd.none )
+        , view = \_ -> text [] "B"
+        , subscriptions = always Sub.none
+        }
+
+
+main : Cmd ()
+main =
+    App.frontend [ pageN, pageB ]
+`
+
+// DeviceSource is a page watching the device. It shows how many records it was
+// handed and whether the last one asked for dark mode: the appearance changing
+// while the app runs is a change of the record, handed to the page once.
+const DeviceSource = `module Main exposing (main)
+
+
+import UI exposing (vstack, text)
+
+
+type alias Model =
+    { n : Int, dark : Bool }
+
+
+type Msg
+    = Seen Device
+
+
+pageN : Page
+pageN =
+    Page.create
+        { path = "/"
+        , title = "N"
+        , init = ( { n = 0, dark = False }, Cmd.none )
+        , update =
+            \msg model ->
+                case msg of
+                    Seen device -> ( { n = model.n + 1, dark = device.prefersDark }, Cmd.none )
+        , view =
+            \model ->
+                vstack []
+                    [ text [] ("N=" ++ String.fromInt model.n)
+                    , text [] (if model.dark then "M=1" else "M=0")
+                    ]
+        , subscriptions = \_ -> Device.watch Seen
+        }
+
+
+-- A second page, so the app is a stack on the iPhone as on the web.
+pageB : Page
+pageB =
+    Page.create
+        { path = "/b"
+        , title = "B"
+        , init = ( { n = 0, dark = False }, Cmd.none )
+        , update = \_ model -> ( model, Cmd.none )
+        , view = \_ -> text [] "B"
+        , subscriptions = always Sub.none
+        }
+
+
+main : Cmd ()
+main =
+    App.frontend [ pageN, pageB ]
+`
+
+// OrderSource is a first page whose init sends the app on to another page,
+// and two stores: `log` writes down who ran first, and `boot` has an init Cmd
+// that tells it. The stores' init Cmds run after the first screen, and the
+// first screen is the page the app lands on: the gate's init, then B's, then
+// the stores'.
+const OrderSource = `module Main exposing (main)
+
+
+import UI exposing (vstack, text)
+
+
+type LogMsg
+    = Note String
+
+
+log : App.Shared (List String) LogMsg
+log =
+    App.shared
+        { init = ( [], Cmd.none )
+        , update = \msg notes -> case msg of
+            Note who -> ( notes ++ [ who ], Cmd.none )
+        , subscriptions = always Sub.none
+        }
+
+
+type BootMsg
+    = Booted
+
+
+boot : App.Shared Int BootMsg
+boot =
+    App.shared
+        { init = ( 0, Cmd.toShared log (Note "store") )
+        , update = \_ n -> ( n, Cmd.none )
+        , subscriptions = always Sub.none
+        }
+
+
+type alias Model =
+    { n : Int }
+
+
+gate : Page
+gate =
+    Page.create
+        { path = "/"
+        , title = "Gate"
+        , init = ( { n = 0 }, Cmd.batch [ Cmd.toShared log (Note "gate"), Cmd.toShared boot Booted, Nav.replace "/b" ] )
+        , update = \_ model -> ( model, Cmd.none )
+        , view = \_ -> text [] "gate"
+        , subscriptions = always Sub.none
+        }
+
+
+pageB : Page
+pageB =
+    Page.withShared log
+        (\notes ->
+            Page.create
+                { path = "/b"
+                , title = "B"
+                , init = ( { n = 0 }, Cmd.toShared log (Note "b") )
+                , update = \_ model -> ( model, Cmd.none )
+                , view = \_ -> vstack [] [ text [] ("order:" ++ String.join "-" notes) ]
+                , subscriptions = always Sub.none
+                }
+        )
+
+
+main : Cmd ()
+main =
+    App.frontend [ gate, pageB ]
+`
+
+// ReloadSource is a page and a store watching the device. A developer's reload
+// (a save under `mar dev`) starts every source again and hands each of them the
+// device again, so the new update runs on the state as it is: N and C count
+// what they were handed.
+const ReloadSource = `module Main exposing (main)
+
+
+import UI exposing (vstack, text)
+
+
+type CountMsg
+    = Seen Device
+
+
+counter : App.Shared Int CountMsg
+counter =
+    App.shared
+        { init = ( 0, Cmd.none )
+        , update = \_ n -> ( n + 1, Cmd.none )
+        , subscriptions = \_ -> Device.watch Seen
+        }
+
+
+type alias Model =
+    { n : Int }
+
+
+type Msg
+    = Width Device
+
+
+pageN : Page
+pageN =
+    Page.withShared counter
+        (\count ->
+            Page.create
+                { path = "/"
+                , title = "N"
+                , init = ( { n = 0 }, Cmd.none )
+                , update = \_ model -> ( { n = model.n + 1 }, Cmd.none )
+                , view = \model -> vstack [] [ text [] ("N=" ++ String.fromInt model.n), text [] ("C=" ++ String.fromInt count) ]
+                , subscriptions = \_ -> Device.watch Width
+                }
+        )
+
+
+-- A second page, so the app is a stack on the iPhone as on the web.
+pageB : Page
+pageB =
+    Page.create
+        { path = "/b"
+        , title = "B"
+        , init = ( { n = 0 }, Cmd.none )
+        , update = \_ model -> ( model, Cmd.none )
+        , view = \_ -> text [] "B"
+        , subscriptions = always Sub.none
+        }
+
+
+main : Cmd ()
+main =
+    App.frontend [ pageN, pageB ]
+`

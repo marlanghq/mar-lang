@@ -66,10 +66,11 @@ final class MarSharedStore {
     /// The store's subscriptions, resolved against the CURRENT model. Callers
     /// tag each item so a delivered message comes back to `dispatch` rather
     /// than to whichever page happened to mount the subscription: the web hit
-    /// exactly this and had to carry the destination per tagger.
-    func subscriptions() -> MarValue {
+    /// exactly this and had to carry the destination per tagger. A failure is
+    /// the caller's to report (MarSubscriptions.refresh).
+    func subscriptions() throws -> MarValue {
         guard case .fn = subscriptionsFn else { return subscriptionsFn }
-        return (try? Eval.apply(subscriptionsFn, model)) ?? .unit
+        return try Eval.apply(subscriptionsFn, model)
     }
 }
 
@@ -88,9 +89,10 @@ enum MarSharedRegistry {
     private static var nextIndex = 0
 
     /// Models kept across a program reload, keyed by DECLARATION ORDER rather
-    /// than by store object. Mirrors `preservedSharedModels` on the web: a
-    /// `mar dev` save should not empty your cart or sign you out, exactly as
-    /// it does not reset a page model.
+    /// than by store object. The web keeps them the same way, in the store
+    /// under each key (sharedStores in runtime.js): a `mar dev` save should
+    /// not empty your cart or sign you out, exactly as it does not reset a
+    /// page model.
     private static var preservedModels: [String: MarValue] = [:]
 
     /// Cmds returned by a store's `init`, deferred until the first render, so
@@ -171,7 +173,11 @@ enum MarSharedRegistry {
 
     /// The store for a key, created once per program load. A reload finds the
     /// preserved model and keeps it, which is what makes the key positional
-    /// rather than a fresh UUID.
+    /// rather than a fresh UUID. Only a model with the shape this init
+    /// produces is kept, as for a page model on the web (sameShape): adding
+    /// or removing an App.shared moves the keys after it, and a model of
+    /// another shape gives way to the new init, whose Cmd runs. Mirrors
+    /// sharedStoreFor in runtime.js.
     static func store(
         key: String, initFn: MarValue, updateFn: MarValue, subscriptionsFn: MarValue
     ) -> MarSharedStore {
@@ -184,7 +190,7 @@ enum MarSharedRegistry {
             initial = parts[0]
             if parts.count >= 2 { initEffect = parts[1] }
         }
-        let preserved = preservedModels[key]
+        let preserved = preservedModels[key].flatMap { sameShape($0, initial) ? $0 : nil }
         let made = MarSharedStore(
             key: key,
             model: preserved ?? initial,
@@ -198,6 +204,17 @@ enum MarSharedRegistry {
             if let initEffect { pendingInitEffects.append((key, initEffect)) }
         }
         return made
+    }
+
+    /// Whether a model kept across a program load fits the model the new
+    /// init produces: records by field set, anything else by kind (every
+    /// constructor is one kind). Mirrors sameShape in runtime.js.
+    private static func sameShape(_ kept: MarValue, _ fresh: MarValue) -> Bool {
+        switch (kept, fresh) {
+        case (.record(let a, _), .record(let b, _)): return Set(a.keys) == Set(b.keys)
+        case (.ctor, .ctor): return true
+        default: return Eval.typeOf(kept) == Eval.typeOf(fresh)
+        }
     }
 
     static func preserve(key: String, model: MarValue) {
@@ -269,10 +286,10 @@ enum MarSharedRegistry {
         }
     }
 
-    /// Fires the queued `init` Cmds: after the first page's own init, or when
-    /// the first screen waits on the session check; after that, when a
-    /// program load made new stores (endProgramLoad). A no-op with nothing
-    /// queued.
+    /// Fires the queued `init` Cmds: after the first screen (the first page
+    /// whose own init leaves it on top, PageRuntime.mount), or when the first
+    /// screen waits on the session check; after that, when a program load
+    /// made new stores (endProgramLoad). A no-op with nothing queued.
     static func drainInitEffects() {
         initEffectsRan = true
         let queued = pendingInitEffects

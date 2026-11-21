@@ -256,14 +256,41 @@ final class DeviceHub {
         ]
         for n in names {
             NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.fire() }
+                MainActor.assumeIsolated {
+                    self?.watchScene()
+                    self?.fire()
+                }
             }
+        }
+        watchScene()
+    }
+
+    /// The scene the record is read from, and what changes it there: its size
+    /// (Split View, Slide Over, Stage Manager, a rotation) and its appearance
+    /// (dark mode), which no notification reports. The web hears the same
+    /// changes from `resize` and its media queries. Watched again when the app
+    /// comes back, in case the scene is another one.
+    private weak var watchedScene: UIWindowScene?
+    private var geometryWatch: NSKeyValueObservation?
+    private var traitWatch: (any UITraitChangeRegistration)?
+
+    private func watchScene() {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              scene !== watchedScene else { return }
+        if let old = watchedScene, let traitWatch { old.unregisterForTraitChanges(traitWatch) }
+        watchedScene = scene
+        geometryWatch = scene.observe(\.effectiveGeometry) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.fire() }
+        }
+        let appearance: [UITrait] = [UITraitUserInterfaceStyle.self]
+        traitWatch = scene.registerForTraitChanges(appearance) { [weak self] (_: UIWindowScene, _: UITraitCollection) in
+            self?.fire()
         }
     }
 
     /// Some of these do not change the record (coming back to the foreground
-    /// is a check, not a change); MarSubscriptions hands each subscriber a
-    /// record only once.
+    /// is a check, not a change, and a rotation is reported twice);
+    /// MarSubscriptions hands each subscriber a record only once.
     private func fire() { for cb in listeners.values { cb() } }
 
     /// The current Device record. iOS primary input is a finger (Coarse) with
