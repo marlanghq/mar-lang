@@ -41,11 +41,14 @@ enum AppContext { static var shared: AppContextStub { AppContextStub.shared } }
 
 final class SharedSlotStub { func dispatch(_ m: MarValue) { MarStubTrap.hit("shared.dispatch") } }
 enum MarSharedRegistry {
-    static func nextKey() -> String { MarStubTrap.hit("MarSharedRegistry.nextKey") }
-    static func store(key: String, initFn: MarValue, updateFn: MarValue, subscriptionsFn: MarValue) -> SharedSlotStub {
-        MarStubTrap.hit("MarSharedRegistry.store")
-    }
     static func lookup(_ key: String) -> SharedSlotStub? { MarStubTrap.hit("MarSharedRegistry.lookup") }
+    /// The loader hands every top-level definition to this, so it cannot trap
+    /// outright: a value that is not a store comes back as it is, as from the
+    /// real one. A store (an `App.shared` def) is outside the core.
+    static func nameStore(_ value: MarValue, _ name: String) -> MarValue {
+        guard case .ctor("__Shared", let args) = value, args.count == 3 else { return value }
+        MarStubTrap.hit("MarSharedRegistry.nameStore of a store")
+    }
 }
 
 enum MarKeychain {

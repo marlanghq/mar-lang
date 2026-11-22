@@ -493,9 +493,14 @@ main =
     App.frontend [ pageN ]
 `
 
-func reloadStoreProgram(t *testing.T, subs string, extra bool) []byte {
+func reloadStoreProgram(t *testing.T, subs string, extra, reshaped bool) []byte {
 	t.Helper()
 	src := strings.Replace(reloadStoreSource, "{{SUBS}}", subs, 1)
+	if reshaped {
+		// The store's model takes a field more: a model of another shape.
+		src = strings.Replace(src, "{ ticks : Int, got : Int }", "{ ticks : Int, got : Int, more : Int }", 1)
+		src = strings.Replace(src, "{ ticks = 0, got = 0 }", "{ ticks = 0, got = 0, more = 0 }", 1)
+	}
 	if extra {
 		src = strings.Replace(src, "{{EXTRA}}", `
 
@@ -523,15 +528,16 @@ extra =
 // A hot reload hands the new program's store the model the old one had, under
 // the same key, and nothing of the old program lives on: a reply in flight
 // across the reload reaches the store that holds its key now, a source the old
-// program started never revives a store with the old subscriptions, and a
-// store moved to another key by an App.shared added ahead of it starts afresh
-// rather than taking a model of another shape.
+// program started never revives a store with the old subscriptions, a store
+// keeps its model when an App.shared is added ahead of it (the key is the
+// definition's name), and a store whose model changed shape starts afresh.
 func TestAHotReloadHandsEachStoreItsOwnModel(t *testing.T) {
-	ticking := reloadStoreProgram(t, `\_ -> Time.every (Time.millis 100) Tick`, false)
-	quiet := reloadStoreProgram(t, `always Sub.none`, false)
-	added := reloadStoreProgram(t, `always Sub.none`, true)
+	ticking := reloadStoreProgram(t, `\_ -> Time.every (Time.millis 100) Tick`, false, false)
+	quiet := reloadStoreProgram(t, `always Sub.none`, false, false)
+	added := reloadStoreProgram(t, `always Sub.none`, true, false)
+	reshaped := reloadStoreProgram(t, `always Sub.none`, true, true)
 	dir := t.TempDir()
-	for name, p := range map[string][]byte{"quiet.json": quiet, "added.json": added} {
+	for name, p := range map[string][]byte{"quiet.json": quiet, "added.json": added, "reshaped.json": reshaped} {
 		if err := os.WriteFile(filepath.Join(dir, name), p, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -542,6 +548,7 @@ const fs = require('fs');
 const program = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 const quiet = JSON.parse(fs.readFileSync(`+"`"+dir+`/quiet.json`+"`"+`, 'utf8'));
 const added = JSON.parse(fs.readFileSync(`+"`"+dir+`/added.json`+"`"+`, 'utf8'));
+const reshaped = JSON.parse(fs.readFileSync(`+"`"+dir+`/reshaped.json`+"`"+`, 'utf8'));
 let next = null;
 global.fetch = (url) => {
   if (url === '/_mar/program.json') return new Promise((r) => setTimeout(() => r({ ok: true, json: () => Promise.resolve(next) }), 150));
@@ -564,7 +571,9 @@ seen.push('old-subscriptions:' + (shown() === reloaded ? 'gone' : 'running'));
 next = quiet; await window.marReload(); await wait(50);
 seen.push('again:' + (shown() === reloaded ? 'same' : 'moved ' + reloaded + ' -> ' + shown()));
 next = added; await window.marReload(); await wait(50);
-seen.push('added:' + shown());
+seen.push('added:' + (shown() === reloaded + ' E=7' ? 'kept E=7' : shown()));
+next = reshaped; await window.marReload(); await wait(50);
+seen.push('reshaped:' + shown());
 process.stdout.write(seen.join(' '));
 process.exit(0);
 })().catch((e) => process.stdout.write('THREW ' + e.stack));
@@ -575,12 +584,62 @@ process.exit(0);
 	if err != nil {
 		t.Fatalf("node run: %v", err)
 	}
-	want := "reply:G=1 old-subscriptions:gone again:same added:T=0 G=0 E=7"
+	want := "reply:G=1 old-subscriptions:gone again:same added:kept E=7 reshaped:T=0 G=0 E=7"
 	if got != want {
 		t.Fatalf("a hot reload handed a store something that was not its own.\n got: %s\nwant: %s\n\n"+
 			"reply:G=0              → the reply in flight landed on a store of the old program.\n"+
 			"again:moved            → a store of the old program wrote the model the next reload kept.\n"+
-			"added: a failure       → a store took the model of another shape that its key held.", got, want)
+			"added:T=0 G=0 E=7      → the store added ahead moved the key of the one after it.\n"+
+			"reshaped:T=1...        → a store kept a model of another shape.", got, want)
+	}
+}
+
+// parity.NamesSource, the same string as TestAStoreIsKeptByItsNameOnIOS: a
+// developer's reload that declares two stores of the same shape the other way
+// round hands each its own model, on the page on screen and on a page built
+// after the reload.
+func TestAStoreIsKeptByItsName(t *testing.T) {
+	program, err := parity.Compile(parity.NamesSource, SerializeModule)
+	if err != nil {
+		t.Fatalf("compiling the fixture: %v", err)
+	}
+	reordered, err := parity.Compile(parity.NamesSourceReordered, SerializeModule)
+	if err != nil {
+		t.Fatalf("compiling the reordered fixture: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "reordered.json")
+	if err := os.WriteFile(path, reordered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := parity.RunWeb(runtimeJS, program, `
+const fs = require('fs');
+(0, eval)(fs.readFileSync(process.argv[2], 'utf8'));
+const program = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const reordered = JSON.parse(fs.readFileSync(`+"`"+path+"`"+`, 'utf8'));
+history.replaceState({ marDepth: 0, prevTitle: '' }, '', '/');
+window.marRun(program);
+const flush = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setTimeout(r, 0)); };
+const shown = () => (screenText().match(/L=\d+/) || ['-'])[0] + ' ' + (screenText().match(/R=\d+/) || ['-'])[0];
+const seen = [];
+(async () => {
+await flush(); seen.push('mount:' + shown());
+global.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve(reordered) });
+await window.marReload(); await flush(); seen.push('reloaded:' + shown());
+globalThis.__marNav.push('/b'); await flush(); seen.push('pushed:' + shown());
+process.stdout.write(seen.join(' '));
+process.exit(0);
+})().catch((e) => process.stdout.write('THREW ' + e.stack));
+`)
+	if errors.Is(err, parity.ErrNoNode) {
+		t.Skip("node not installed")
+	}
+	if err != nil {
+		t.Fatalf("node run: %v", err)
+	}
+	want := "mount:L=11 R=21 reloaded:L=12 R=22 pushed:L=12 R=22"
+	if got != want {
+		t.Fatalf("a reload handed a store a model that was not its own.\n got: %s\nwant: %s\n\n"+
+			"L=22 R=12 → the stores were kept by the order the program built them, not by name.", got, want)
 	}
 }
 

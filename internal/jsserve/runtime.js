@@ -2681,10 +2681,8 @@
   let preservedModel = null;
   let preservedScreenModels = {};
   // Shared stores carry their models across a reload themselves (see
-  // sharedStores). Each App.shared def gets a key in the order the program's
-  // top level builds them, and a program load (the first, or a hot reload)
-  // counts from zero again. `sharedProgram` says which load built a def.
-  let sharedDefSeq = 0;
+  // sharedStores). `sharedProgram` says which program load (the first, or a
+  // hot reload) built a def.
   let sharedProgram = 0;
 
   // Time-travel state survives marReload too. After hot-reload, frames are
@@ -2811,13 +2809,13 @@
   // and two different defs are simply two stores rather than a conflict to
   // report.
   //
-  // Stores are kept by the def's key (`shared:0`, `shared:1`, in declaration
-  // order), which a hot reload gives the same declaration again while the def
-  // OBJECT is new. The store under a key carries its model into the program
-  // that replaces the one that made it (sharedStoreFor), and anything still
-  // holding an old def (a reply in flight across the reload, a source the old
-  // program started) reaches the store that holds its key now, as on the
-  // iPhone.
+  // Stores are kept by the def's key, the name of the top-level definition
+  // that holds it (`shared:Main.cart`, see nameStore), which a hot reload gives
+  // the same definition again while the def OBJECT is new. The store under a
+  // key carries its model into the program that replaces the one that made it
+  // (sharedStoreFor), and anything still holding an old def (a reply in flight
+  // across the reload, a source the old program started) reaches the store
+  // that holds its key now, as on the iPhone.
   const sharedStores = new Map(); // def key -> { def, model, update, subscriptions }
 
   // Set by mountPages. A shared model change has to repaint the current page
@@ -2841,15 +2839,17 @@
   // it. A hot reload hands a def the store under its key with the model it
   // has, for the same reason it keeps a page model: a save should not sign you
   // out or refetch your profile. Only a model with the shape the new init
-  // produces is kept, as for a page model (sameShape): adding or removing an
-  // App.shared moves the keys after it, and a model of another shape gives way
-  // to the new init, whose Cmd runs. Two stores of the same shape can still
-  // trade models that way; a reload of the page starts every store afresh.
+  // produces is kept, as for a page model (sameShape): a store whose model
+  // changed shape gives way to the new init, whose Cmd runs. A store renamed
+  // is a new store; a reload of the page starts every store afresh.
   //
   // A def of a program a reload replaced never makes a store: it reaches the
   // store that holds its key now, or nothing once its declaration is gone.
   function sharedStoreFor(def) {
     const key = def.__originKey;
+    // Every def the checker lets through is named by its definition
+    // (ADR 0026). One without a name would share a store with every other.
+    if (key === undefined) throw new Error('App.shared outside a top-level definition of its own');
     const store = sharedStores.get(key);
     const current = def.__program === sharedProgram;
     if (store && (store.def === def || !current)) return store;
@@ -6738,12 +6738,12 @@
     // to be a top-level binding: it must evaluate once so every use site holds
     // the same def.
     //
-    // __originKey is the hot-reload identity: the def OBJECT dies on reload,
-    // the declaration order doesn't.
+    // The def has no key yet: the module loader gives it the name of the
+    // definition that holds it (nameStore), the hot-reload identity, since the
+    // def OBJECT dies on reload and the name doesn't.
     const appSharedImpl = native(1, ([rec]) => {
       const f = rec.fields;
       const d = VCtor('__Shared', [f.init, f.update, f.subscriptions]);
-      d.__originKey = 'shared:' + (sharedDefSeq++);
       d.__program = sharedProgram;
       if (sharedDefsOpen) sharedDefs.push(d);
       return d;
@@ -13416,9 +13416,9 @@
     // A fresh mount (cold load or hot reload) owns the live timers; clear any
     // the previous mountPages left running so they do not double-fire.
     teardownAllSubs();
-    // Every store exists from launch, in declaration order, whether a page
-    // reads it or only writes to it: its init Cmd runs after the first render
-    // and its subscriptions join every render (see render).
+    // Every store exists from launch, in the order the program builds them,
+    // whether a page reads it or only writes to it: its init Cmd runs after
+    // the first render and its subscriptions join every render (see render).
     for (const d of sharedDefs) sharedStoreFor(d);
     // A store whose declaration the reloaded program no longer has is gone.
     for (const [key, store] of [...sharedStores]) {
@@ -15699,8 +15699,25 @@
         body = { kind: 'ELambda', params: d.params, body };
       }
       let val = evalExpr(body, modEnv);
+      if (modName && !(d.params && d.params.length > 0)) nameStore(val, modName + '.' + d.name);
       envDefine(modEnv, d.name, val);
       if (modName) envDefine(env, modName + '.' + d.name, val);
+    }
+  }
+
+  // nameStore gives the App.shared def a definition just built the name of
+  // that definition, its key (`shared:Main.cart`).
+  //
+  // The checker lets `App.shared` appear only as the whole body of a top-level
+  // definition with no parameters (ADR 0026), so the def a store definition
+  // builds is this one's own, and the name stays the store's across a hot
+  // reload however the program's definitions move: by the order they were
+  // built, a store added or moved ahead of another of the same shape took its
+  // model. A definition that holds a def another one built (`also = cart`)
+  // finds it named already. Mirrors MarLoader on the iPhone.
+  function nameStore(val, name) {
+    if (val && val.k === 'C' && val.tag === '__Shared' && val.__originKey === undefined) {
+      val.__originKey = 'shared:' + name;
     }
   }
 
@@ -15847,7 +15864,6 @@
     pendingSharedCmds = [];
     sharedDefs = [];
     sharedDefsOpen = true;
-    sharedDefSeq = 0;
     const root = document.getElementById('mar-root');
     if (root) while (root.firstChild) root.removeChild(root.firstChild);
     return fetch('/_mar/program.json', { cache: 'no-store' })

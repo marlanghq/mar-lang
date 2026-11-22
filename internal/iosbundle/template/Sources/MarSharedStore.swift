@@ -4,13 +4,14 @@ import Observation
 /// Client state that outlives navigation (ADR-0026), mirroring the JS runtime's
 /// `sharedStores` in internal/jsserve/runtime.js.
 ///
-/// The web keys a store by the IDENTITY OF THE DEF VALUE: `App.shared { ... }`
-/// is a top-level binding, so it evaluates once and everyone holding it holds
-/// the same object. `MarValue` is an enum, a value type, so object identity
-/// does not exist here. Instead `App.shared` stamps a key onto the ctor it
-/// returns, in evaluation order, exactly the way the web's `__originKey`
-/// (`shared:0`, `shared:1`) does. Top-level evaluation is dependency-sorted and
-/// therefore deterministic, so the same def gets the same key every run.
+/// A store's key is the name of the top-level definition that holds it
+/// (`Main.cart`): the checker lets `App.shared` appear only as the whole body
+/// of a top-level definition with no parameters (ADR 0026). The module loader
+/// makes the store under that name (`nameStore`) and binds the definition to a
+/// ctor carrying the key, since `MarValue` is an enum and has no object
+/// identity for a page to hold. The web's loader names its def the same way
+/// (`__originKey`, `shared:Main.cart`), so the name stays the store's across a
+/// reload however the program's definitions move.
 ///
 /// The three builtins are deliberately thin: all of the behaviour is here, so
 /// there is one place to read when the two runtimes are compared.
@@ -86,9 +87,8 @@ final class MarSharedStore {
 @MainActor
 enum MarSharedRegistry {
     private static var stores: [String: MarSharedStore] = [:]
-    private static var nextIndex = 0
 
-    /// Models kept across a program reload, keyed by DECLARATION ORDER rather
+    /// Models kept across a program reload, keyed by the store's NAME rather
     /// than by store object. The web keeps them the same way, in the store
     /// under each key (sharedStores in runtime.js): a `mar dev` save should
     /// not empty your cart or sign you out, exactly as it does not reset a
@@ -109,16 +109,13 @@ enum MarSharedRegistry {
     /// a parent view's body is re-evaluated.
     private static var observers: [ObjectIdentifier: () -> Void] = [:]
 
-    /// Called before a program's top level is evaluated. The keys are minted
-    /// in evaluation order, so the counter has to start over or the second
-    /// run mints `shared:1` for the same def and every page ends up bound to
-    /// a brand-new empty store. The MODELS survive: that is the whole point
-    /// of keying them by declaration order. Mirrors `marReload` on the web.
+    /// Called before a program's top level is evaluated: the program makes
+    /// its stores again, each under its name. The MODELS survive: that is the
+    /// whole point of keying them by name. Mirrors `marReload` on the web.
     static func beginProgramLoad() {
-        previous = (stores, keys, nextIndex, pendingInitEffects)
+        previous = (stores, keys, pendingInitEffects)
         stores = [:]
         keys = []
-        nextIndex = 0
         pendingInitEffects = []
         madeByLoad = []
         loadingProgram = true
@@ -145,7 +142,6 @@ enum MarSharedRegistry {
         if let previous {
             stores = previous.stores
             keys = previous.keys
-            nextIndex = previous.nextIndex
             pendingInitEffects = previous.pending
         }
         previous = nil
@@ -154,29 +150,36 @@ enum MarSharedRegistry {
     /// Between beginProgramLoad and its end or abort.
     private static var loadingProgram = false
     /// The registry as it was before the load, for abortProgramLoad.
-    private static var previous: (stores: [String: MarSharedStore], keys: [String], nextIndex: Int,
+    private static var previous: (stores: [String: MarSharedStore], keys: [String],
                                   pending: [(key: String, effect: MarValue)])?
     /// Stores this load made with no model to keep.
     private static var madeByLoad: [String] = []
     /// The first screen ran the queued init Cmds.
     private static var initEffectsRan = false
 
-    /// Every store's key, in the order the program declares them. Every store
+    /// Every store's key, in the order the program makes them. Every store
     /// subscribes for as long as the app runs (MarSubscriptions.refresh).
     private(set) static var keys: [String] = []
 
-    /// Mints the key for one `App.shared` call, in evaluation order.
-    static func nextKey() -> String {
-        defer { nextIndex += 1 }
-        return "shared:\(nextIndex)"
+    /// The value a top-level definition with no parameters built, as the
+    /// definition named `name` holds it: an `App.shared` def becomes the store
+    /// under that name, and a ctor carrying the key, which is what Page.withShared
+    /// and Cmd.toShared read. Anything else, a def another definition made
+    /// (`also = cart`) included, is returned as it is. Mirrors nameStore in
+    /// runtime.js.
+    static func nameStore(_ value: MarValue, _ name: String) -> MarValue {
+        guard case .ctor(let tag, let args) = value, tag == "__Shared", args.count == 3 else {
+            return value
+        }
+        _ = store(key: name, initFn: args[0], updateFn: args[1], subscriptionsFn: args[2])
+        return .ctor(tag: "__Shared", args: [.string(name)])
     }
 
     /// The store for a key, created once per program load. A reload finds the
-    /// preserved model and keeps it, which is what makes the key positional
-    /// rather than a fresh UUID. Only a model with the shape this init
-    /// produces is kept, as for a page model on the web (sameShape): adding
-    /// or removing an App.shared moves the keys after it, and a model of
-    /// another shape gives way to the new init, whose Cmd runs. Mirrors
+    /// preserved model under the store's name and keeps it. Only a model with
+    /// the shape this init produces is kept, as for a page model on the web
+    /// (sameShape): a store whose model changed shape gives way to the new
+    /// init, whose Cmd runs. A store renamed is a new store. Mirrors
     /// sharedStoreFor in runtime.js.
     static func store(
         key: String, initFn: MarValue, updateFn: MarValue, subscriptionsFn: MarValue

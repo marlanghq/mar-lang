@@ -734,24 +734,10 @@ func TestADevReloadHandsTheStateOnIOS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compiling the fixture: %v", err)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listening for the app: %v", err)
-	}
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/_mar/program.json" {
-			http.NotFound(w, r)
-			return
-		}
-		time.Sleep(2 * time.Second)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(append(append([]byte{}, program...), '\n'))
-	})}
-	go func() { _ = server.Serve(ln) }()
-	defer server.Close()
+	// The same program with a byte more, so the app takes it for a new one.
+	server := serveReload(t, append(append([]byte{}, program...), '\n'))
 
-	host, skip, fail := makeHostServedBy(t, parity.ReloadSource, "ReloadCheck", "dev.marlang.reloadcheck",
-		"http://"+ln.Addr().String())
+	host, skip, fail := makeHostServedBy(t, parity.ReloadSource, "ReloadCheck", "dev.marlang.reloadcheck", server)
 	if fail != "" {
 		t.Fatal(fail)
 	}
@@ -764,4 +750,56 @@ func TestADevReloadHandsTheStateOnIOS(t *testing.T) {
 		t.Fatalf("a developer's reload handed the state differently from the web.\n got: %s\nwant: %s\n\n"+
 			"reloaded:N=1 C=1 → the reload kept every source running and handed nothing.", got, want)
 	}
+}
+
+// parity.NamesSource, the same string as internal/jsserve
+// TestAStoreIsKeptByItsName: the developer's reload declares the two stores
+// the other way round, and each keeps its own model, on the page the old
+// program built and on /b, which the new one builds.
+func TestAStoreIsKeptByItsNameOnIOS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds an iOS app and drives a simulator")
+	}
+	reordered, err := parity.Compile(parity.NamesSourceReordered, jsserve.SerializeModule)
+	if err != nil {
+		t.Fatalf("compiling the reordered fixture: %v", err)
+	}
+	server := serveReload(t, reordered)
+
+	host, skip, fail := makeHostServedBy(t, parity.NamesSource, "NamesCheck", "dev.marlang.namescheck", server)
+	if fail != "" {
+		t.Fatal(fail)
+	}
+	if host == nil {
+		t.Skip(skip)
+	}
+	got := runNavScript(t, host, "names")
+	want := "mount:L=11 R=21 reloaded:L=12 R=22 pushed:L=12 R=22"
+	if got != want {
+		t.Fatalf("a reload handed a store a model that was not its own.\n got: %s\nwant: %s\n\n"+
+			"pushed:L=22 R=12 → the stores were kept by the order the program built them, not by name.", got, want)
+	}
+}
+
+// serveReload answers the app's program.json, a while after it asks, with
+// `program`: the developer's reload under `mar dev`. Returns the address the
+// app is built to ask.
+func serveReload(t *testing.T, program []byte) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening for the app: %v", err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_mar/program.json" {
+			http.NotFound(w, r)
+			return
+		}
+		time.Sleep(2 * time.Second)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(program)
+	})}
+	go func() { _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close() })
+	return "http://" + ln.Addr().String()
 }

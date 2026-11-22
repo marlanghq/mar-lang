@@ -37,6 +37,7 @@ func TestSharedStoreIsWiredNotStubbed(t *testing.T) {
 	runtime := read("MarPageRuntime.swift")
 	subs := read("MarSubscriptions.swift")
 	viewModel := read("AppViewModel.swift")
+	loader := read("MarLoader.swift")
 
 	checks := []struct {
 		name    string
@@ -51,8 +52,13 @@ func TestSharedStoreIsWiredNotStubbed(t *testing.T) {
 		},
 		{
 			"App.shared registers a real store, not a placeholder",
-			builtins, "MarSharedRegistry.store(",
+			loader, "MarSharedRegistry.nameStore(",
 			"every page would see its own copy of the model",
+		},
+		{
+			"the store a definition names is made in the registry",
+			store, "_ = store(key: name,",
+			"a definition's store would never exist",
 		},
 		{
 			"Cmd.toShared reaches the store",

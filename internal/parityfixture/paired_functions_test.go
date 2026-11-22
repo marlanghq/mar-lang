@@ -62,13 +62,22 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// compares all three. The wire round trip (parityfixture.WireCases)
 	// compares them on the way in.
 	//
-	// `sameShape` (browser and phone) is the newest: whether a store model
+	// `nameStore` (browser and phone) is the newest: the module loader gives
+	// the App.shared def a top-level definition built the name of that
+	// definition, the store's key across a reload. parity.NamesSource holds
+	// both to one string (internal/jsserve TestAStoreIsKeptByItsName,
+	// internal/iosbundle TestAStoreIsKeptByItsNameOnIOS): a reload that
+	// declares two stores of the same shape the other way round hands each
+	// its own model.
+	//
+	// `sameShape` (browser and phone) came just before: whether a store model
 	// kept across a program load fits the model the new init produces, so a
-	// store whose key an added or removed App.shared moved starts afresh
-	// instead of taking a neighbour's model. The browser's is held by
-	// internal/jsserve TestAHotReloadHandsEachStoreItsOwnModel; the phone's has
-	// no reload harness yet, so its half is compared by reading: records by
-	// field set, anything else by kind, every constructor one kind.
+	// store whose model changed shape starts afresh instead of keeping one
+	// its update cannot read. The browser's is held by internal/jsserve
+	// TestAHotReloadHandsEachStoreItsOwnModel; on the phone the reload harness
+	// (NamesSource) runs only its keeping half, so its other half is compared
+	// by reading: records by field set, anything else by kind, every
+	// constructor one kind.
 	//
 	// `isPageOwner` (browser and phone) came just before: whether a subscription
 	// belongs to a showing of the page on top rather than to a store. The two
@@ -143,8 +152,8 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// had it, left the name count unmoved and the test silent. Measured, not
 	// reasoned -- the sabotage was supposed to fail and did not.
 	const (
-		pairs           = 110
-		implementations = 261
+		pairs           = 111
+		implementations = 263
 	)
 
 	js := namesIn(t, []string{"../jsserve/runtime.js"},

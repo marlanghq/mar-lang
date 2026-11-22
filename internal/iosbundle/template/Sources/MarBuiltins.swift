@@ -1354,20 +1354,16 @@ enum MarBuiltins {
         // the behaviour, so there is one place to read when the web and iOS
         // runtimes are compared.
         //
-        // `App.shared` stamps a positional key onto the value it returns
-        // because MarValue is an enum and has no object identity: the web
-        // keys its stores by the identity of the def value itself.
+        // `App.shared` builds the def, with no key yet: the module loader
+        // makes its store under the name of the definition that holds it
+        // (MarSharedRegistry.nameStore), as the web's loader names the def.
         let appShared = MarFn.native(1) { args in
             guard case .record(let fs, _) = args[0] else {
                 throw MarRuntimeError.typeMismatch(expected: "record", got: Eval.typeOf(args[0]))
             }
-            let key = MarSharedRegistry.nextKey()
-            _ = MarSharedRegistry.store(
-                key: key,
-                initFn: fs["init"] ?? .unit,
-                updateFn: fs["update"] ?? .unit,
-                subscriptionsFn: fs["subscriptions"] ?? .unit)
-            return .ctor(tag: "__Shared", args: [.string(key)])
+            return .ctor(tag: "__Shared", args: [
+                fs["init"] ?? .unit, fs["update"] ?? .unit, fs["subscriptions"] ?? .unit
+            ])
         }
         env.define("appShared", .fn(appShared))
         env.define("App.shared", .fn(appShared))

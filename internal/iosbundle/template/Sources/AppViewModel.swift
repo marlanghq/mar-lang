@@ -649,6 +649,26 @@ final class AppViewModel {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             seen.append("reloaded:" + shown())
 
+        // parity.NamesSource: the program the test's server answers with
+        // declares the two stores the other way round. Each keeps its own
+        // model, on the page on screen (the page the old program built) and
+        // on /b, built by the new one.
+        case "names":
+            func shown() -> String {
+                guard let runtime = onScreen(), let view = runtime.currentView() else { return "-" }
+                let pieces = visibleText(view).components(separatedBy: " ¦ ")
+                let left = pieces.first { $0.hasPrefix("L=") } ?? "-"
+                let right = pieces.first { $0.hasPrefix("R=") } ?? "-"
+                return "\(left) \(right)"
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            seen.append("mount:" + shown())
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            seen.append("reloaded:" + shown())
+            ctx.navigate(path: "/b", replace: false)
+            await settle()
+            seen.append("pushed:" + shown())
+
         // parity.HeldSource: the page and the store hold the same glide at two
         // pitches; the node they share plays the page's, at the start and
         // after a render hands it both again.
@@ -1382,14 +1402,11 @@ final class AppViewModel {
         if !program.authSignInPath.isEmpty {
             AppContext.shared.signInPath = program.authSignInPath
         }
-        // Shared stores are keyed by the order their `App.shared` calls are
-        // evaluated, so the counter has to start over with the program. Skip
-        // this and the background refresh that follows every cold start mints
-        // `shared:1` for the same def: the pages decoded from the new program
-        // bind to a fresh empty store while the screen already on the stack
-        // still reads the old one, and the two silently disagree. The MODELS
-        // are preserved across the reload: a refresh should no more empty the
-        // cart than a `mar dev` save should.
+        // The new program makes its stores again, each under the name of the
+        // definition that holds it, so the screen already on the stack, which
+        // keeps the page the old program built, reads the store that has its
+        // name now. The MODELS are preserved across the reload: a refresh
+        // should no more empty the cart than a `mar dev` save should.
         MarSharedRegistry.beginProgramLoad()
         do {
             let env = MarBuiltins.makeEnv()

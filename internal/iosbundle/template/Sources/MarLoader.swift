@@ -135,7 +135,12 @@ enum MarLoader {
                 bodyExpr = .lambda(params: params, body: body)
             }
 
-            let val = try Eval.eval(bodyExpr, modEnv)
+            var val = try Eval.eval(bodyExpr, modEnv)
+            // A store is named by the definition that holds it (ADR 0026),
+            // as `loadModule` names it on the web.
+            if params.isEmpty && !modName.isEmpty {
+                val = MarSharedRegistry.nameStore(val, modName + "." + name)
+            }
 
             modEnv.define(name, val)
             if !modName.isEmpty {

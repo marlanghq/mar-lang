@@ -1435,3 +1435,73 @@ main : Cmd ()
 main =
     App.frontend [ pageN, pageB ]
 `
+
+// NamesSource is two stores of the same shape, each counting what Device.watch
+// hands it from a start of its own, read by two pages. A store is the store of
+// the definition that holds it, by name: a developer's reload that declares
+// the two the other way round (NamesSourceReordered) hands each its own model,
+// on the page on screen and on a page built after the reload. By the order the
+// program built them, `right` took the model of `left` and the other way round.
+const NamesSource = namesHead + namesLeft + namesRight + namesPages
+
+// NamesSourceReordered is NamesSource with its two stores declared the other
+// way round, and nothing else changed.
+const NamesSourceReordered = namesHead + namesRight + namesLeft + namesPages
+
+const namesHead = `module Main exposing (main)
+
+
+import UI exposing (vstack, text)
+
+
+type StoreMsg
+    = Seen Device
+`
+
+const namesLeft = `
+
+left : App.Shared Int StoreMsg
+left =
+    App.shared
+        { init = ( 10, Cmd.none )
+        , update = \_ n -> ( n + 1, Cmd.none )
+        , subscriptions = \_ -> Device.watch Seen
+        }
+`
+
+const namesRight = `
+
+right : App.Shared Int StoreMsg
+right =
+    App.shared
+        { init = ( 20, Cmd.none )
+        , update = \_ n -> ( n + 1, Cmd.none )
+        , subscriptions = \_ -> Device.watch Seen
+        }
+`
+
+const namesPages = `
+
+both : String -> String -> Page
+both path title =
+    Page.withShared left
+        (\l ->
+            Page.withShared right
+                (\r ->
+                    Page.create
+                        { path = path
+                        , title = title
+                        , init = ( 0, Cmd.none )
+                        , update = \_ model -> ( model, Cmd.none )
+                        , view = \_ -> vstack [] [ text [] ("L=" ++ String.fromInt l), text [] ("R=" ++ String.fromInt r) ]
+                        , subscriptions = always Sub.none
+                        }
+                )
+        )
+
+
+-- A second page, built after the reload by the program the reload brought.
+main : Cmd ()
+main =
+    App.frontend [ both "/" "A", both "/b" "B" ]
+`
