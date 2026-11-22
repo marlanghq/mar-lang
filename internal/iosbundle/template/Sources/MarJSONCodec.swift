@@ -27,42 +27,6 @@ enum MarJSONCodec {
     /// (null maps to unit, NOT to Nothing: Nothing tags uniformly
     /// via {"__ctor":"Nothing"} so it doesn\'t collide with VUnit\'s
     /// null encoding.)
-    /// sameKindAsExisting reports whether a new key or item can share a
-    /// collection with what is already there.
-    ///
-    /// A Set and a Dict are SORTED, so building one compares its members.
-    /// Go and JS fail that comparison outright; Swift's search does not, so
-    /// it built a set of mixed types and handed it on. All three now refuse
-    /// the payload, with one sentence.
-    static func sameKindAsExisting(_ v: MarValue, in collection: MarValue) -> Bool {
-        var first: MarValue?
-        switch collection {
-        case .set(let items):  first = items.first
-        case .dict(let pairs): first = pairs.first?.key
-        default: return true
-        }
-        guard let existing = first else { return true }
-        return kindTag(v) == kindTag(existing)
-    }
-
-    private static func kindTag(_ v: MarValue) -> String {
-        switch v {
-        case .int:     return "int"
-        case .string:  return "string"
-        case .bool:    return "bool"
-        case .char:    return "char"
-        case .decimal: return "decimal"
-        case .time:    return "time"
-        case .date:    return "date"
-        case .angle:   return "angle"
-        case .list:    return "list"
-        case .tuple:   return "tuple"
-        case .record:  return "record"
-        case .ctor:    return "ctor"
-        default:       return "other"
-        }
-    }
-
     static func plainWire(_ any: Any?) -> String {
         if let s = any as? String { return s }
         if let n = any as? NSNumber { return formatWireNumber(n.doubleValue) }
@@ -231,6 +195,13 @@ enum MarJSONCodec {
             // `{__set: [k, ...]}`. We rebuild via the runtime's
             // insert helpers so the sorted invariant survives even
             // when the payload arrives out of order.
+            //
+            // A Set and a Dict are SORTED, so building one compares its
+            // members, and members that are not one orderable type fail that
+            // comparison: the payload is refused with one sentence, here as
+            // in Go and the browser. The insert is the CHECKED one. With
+            // compareMar, [1] and [2.5] compared equal and the set kept one
+            // of them; a guard on the outer kind could not see inside a list.
             if dict["__dict"] != nil, dict.count == 1 {
                 guard let pairs = dict["__dict"] as? [Any] else {
                     throw MarRuntimeError.message("the value should be a list of key/value pairs")
@@ -240,15 +211,17 @@ enum MarJSONCodec {
                     guard let arr = p as? [Any], arr.count == 2 else {
                         throw MarRuntimeError.message("the value should be a key/value pair of two items")
                     }
-                    // A dictionary is sorted by key, so building one
-                    // compares the keys; mixed types failed with a message
-                    // about comparison rather than about the request.
+                    // The whole pair is read before it is ordered: a value
+                    // that cannot be read is reported as itself, as Go does,
+                    // and not as a key that cannot be ordered.
                     let k = try jsonToMar(arr[0])
-                    guard sameKindAsExisting(k, in: d) else {
+                    let v = try jsonToMar(arr[1])
+                    do {
+                        d = try MarDict.insertChecked(d, k, v)
+                    } catch {
                         throw MarRuntimeError.message(
                             "the value should be a list of key/value pairs whose keys are one type")
                     }
-                    d = MarDict.insert(d, k, try jsonToMar(arr[1]))
                 }
                 return d
             }
@@ -259,10 +232,11 @@ enum MarJSONCodec {
                 var s = MarValue.set([])
                 for it in items {
                     let item = try jsonToMar(it)
-                    guard sameKindAsExisting(item, in: s) else {
+                    do {
+                        s = try MarDict.setInsertChecked(s, item)
+                    } catch {
                         throw MarRuntimeError.message("the value should be a list of items of one type")
                     }
-                    s = MarDict.setInsert(s, item)
                 }
                 return s
             }

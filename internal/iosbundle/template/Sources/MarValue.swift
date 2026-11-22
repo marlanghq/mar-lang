@@ -319,16 +319,43 @@ extension MarValue {
     /// left to right; lists compare lexicographically with a proper prefix
     /// less than what extends it, so [1] < [1, 2].
     ///
-    /// The default arm answers 0, which reads as "these are equal" and is
-    /// the one place the three runtimes still differ: Go returns an error
-    /// and the web runtime throws. Making this one throw would mean
-    /// threading `throws` through the Dict and Set binary searches and
-    /// merges, none of which can throw today, and the arm is unreachable
-    /// from a checked program — the Comparable constraint is what keeps
-    /// records, constructors and functions from arriving here. It is
-    /// loud rather than silent so that if a compiler bug ever does reach
-    /// it, there is something to find.
+    /// Two values with no order between them answer 0 here, which reads as
+    /// "these are equal". From a checked program that cannot happen: the
+    /// Comparable constraint is what keeps records, constructors, functions
+    /// and mixed types from arriving. It is loud rather than silent so that
+    /// if a compiler bug ever does reach it, there is something to find.
+    ///
+    /// The wire is the exception, and it does not come through here: a
+    /// decoded Set or Dict is built from values no checker has seen, so it
+    /// orders them with compareChecked, which says so instead.
     func compareMar(_ other: MarValue) -> Int {
+        do {
+            return try compareChecked(other)
+        } catch {
+            print("mar: comparison: unsupported types (\(error.left) and \(error.right))"
+                + " — this is a bug in Mar rather than in your code")
+            return 0
+        }
+    }
+
+    /// The two values compareChecked found no order between, by type name.
+    /// Names rather than a sentence, so the log line above and the wire
+    /// decoder's refusal each say their own thing.
+    struct Unordered: Error {
+        let left: String
+        let right: String
+    }
+
+    /// compareMar, failing where Go's compareValues returns an error and the
+    /// web runtime's cmpValues throws: two values that are not one orderable
+    /// type, at any depth.
+    ///
+    /// The depth is the point. A JSON document is EXTERNAL, and a list of
+    /// plain numbers can hold an Int beside a Decimal, `[[1],[2.5]]`. The
+    /// decoder's Set and Dict used to order such items with compareMar, which
+    /// called [1] and [2.5] equal and kept one of them: the phone answered Ok
+    /// with an item missing where Go and the browser refused the document.
+    func compareChecked(_ other: MarValue) throws(Unordered) -> Int {
         switch (self, other) {
         case (.int(let a), .int(let b)):       return a < b ? -1 : (a > b ? 1 : 0)
         case (.decimal(let a), .decimal(let b)):
@@ -341,23 +368,22 @@ extension MarValue {
             return a.utf8.lexicographicallyPrecedes(b.utf8) ? -1 : 1
         case (.char(let a), .char(let b)):
             return a.value < b.value ? -1 : (a.value > b.value ? 1 : 0)
-        case (.tuple(let a), .tuple(let b)):
-            // Two tuples that reach here always have the same arity:
-            // different arities are different types and never unify.
+        case (.tuple(let a), .tuple(let b)) where a.count == b.count:
+            // Different arities are different types and never unify, so the
+            // `where` holds for every checked program; Go refuses a mismatch.
             for (x, y) in zip(a, b) {
-                let c = x.compareMar(y)
+                let c = try x.compareChecked(y)
                 if c != 0 { return c }
             }
             return 0
         case (.list(let a), .list(let b)):
             for (x, y) in zip(a, b) {
-                let c = x.compareMar(y)
+                let c = try x.compareChecked(y)
                 if c != 0 { return c }
             }
             return a.count < b.count ? -1 : (a.count > b.count ? 1 : 0)
         default:
-            print("mar: comparison: unsupported types (\(Eval.typeOf(self)) and \(Eval.typeOf(other))) — this is a bug in Mar rather than in your code")
-            return 0
+            throw Unordered(left: Eval.typeOf(self), right: Eval.typeOf(other))
         }
     }
 }

@@ -841,6 +841,16 @@ ddate r =
             e
 
 
+dsl : Result String (Set (List Decimal)) -> String
+dsl r =
+    case r of
+        Ok st ->
+            String.join "|" (List.map (\xs -> String.join "," (List.map Decimal.toString xs)) (Set.toList st))
+
+        Err e ->
+            e
+
+
 ddu : Result String Duration -> String
 ddu r =
     case r of
@@ -876,6 +886,16 @@ dcodes r =
     case r of
         Ok s ->
             String.join "," (List.map (\c -> String.fromInt (Char.toCode c)) (String.toList s))
+
+        Err e ->
+            e
+
+
+ddt : Result String (Dict ( Int, Decimal ) String) -> String
+ddt r =
+    case r of
+        Ok d ->
+            String.join "," (Dict.values d)
 
         Err e ->
             e
@@ -1343,6 +1363,23 @@ decodeCases =
         -- a collection of mixed types.
         , "setMixedTypes=" ++ dse (JSON.decode "{\"__set\":[1,\"x\"]}")
         , "dictMixedKeys=" ++ ddi (JSON.decode "{\"__dict\":[[1,2],[\"a\",3]]}")
+
+        -- The same refusal one level down. A plain JSON number is an Int when
+        -- it is whole and a Decimal when it is not, so a list of them can mix
+        -- the two, and Int against Decimal is a comparison that fails. The
+        -- phone checked only the OUTER kind (list against list), then ordered
+        -- the items with a comparison that called them equal: [1] and [2.5]
+        -- were one item, and it answered Ok with the other one gone.
+        , "setNestedOk=" ++ dsl (JSON.decode "{\"__set\":[[2.5],[1.5],[2.5]]}")
+        , "setNestedMixed=" ++ dsl (JSON.decode "{\"__set\":[[1],[2.5]]}")
+        , "setNestedMixedMiddle=" ++ dsl (JSON.decode "{\"__set\":[[1],[1.5],[2]]}")
+        , "dictNestedOk=" ++ ddt (JSON.decode "{\"__dict\":[[[1,2.5],\"a\"],[[1,1.5],\"b\"]]}")
+        , "dictNestedMixedKeys=" ++ ddt (JSON.decode "{\"__dict\":[[[1,2],\"a\"],[[1,2.0],\"b\"]]}")
+
+        -- Items of one kind that has no order at all. Same comparison, same
+        -- refusal; the phone kept one of the two and then failed the shape
+        -- check with a different sentence.
+        , "setUnorderable=" ++ dse (JSON.decode "{\"__set\":[true,false]}")
 
         -- Time.toIso rendered seconds on the server and milliseconds in the
         -- browser, and the WIRE used the server form: measured, a Time
@@ -2444,6 +2481,12 @@ const decodeExpectations = "Decode.ok=ok:ana:3\n" +
 	"Decode.setNotAList=the value should be a list of items" + "\n" +
 	"Decode.setMixedTypes=the value should be a list of items of one type" + "\n" +
 	"Decode.dictMixedKeys=the value should be a list of key/value pairs whose keys are one type" + "\n" +
+	"Decode.setNestedOk=1.5|2.5" + "\n" +
+	"Decode.setNestedMixed=the value should be a list of items of one type" + "\n" +
+	"Decode.setNestedMixedMiddle=the value should be a list of items of one type" + "\n" +
+	"Decode.dictNestedOk=b,a" + "\n" +
+	"Decode.dictNestedMixedKeys=the value should be a list of key/value pairs whose keys are one type" + "\n" +
+	"Decode.setUnorderable=the value should be a list of items of one type" + "\n" +
 	"Decode.angleOk=eq90deg" + "\n" +
 	"Decode.angleWraps=eq90deg" + "\n" +
 	"Decode.angleFraction=the value should be a whole number of deci-degrees, got 1.5" + "\n" +
