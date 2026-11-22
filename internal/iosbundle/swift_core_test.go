@@ -86,16 +86,23 @@ func assembleSwiftCore(t *testing.T, dir string) error {
 	t.Helper()
 	// The imports that mean "this file is the app, not the interpreter".
 	appOnly := []string{
-		"import SwiftUI", "import UIKit", "import AVFoundation", "import Combine",
-		"import Network", "import Observation", "import GameController",
-		"import QuartzCore", "import Security",
+		"SwiftUI", "UIKit", "AVFoundation", "Combine", "Network", "Observation",
+		"GameController", "QuartzCore", "Security",
+	}
+	harness := map[string]string{}
+	for _, name := range []string{"HostStubs.swift", "main.swift"} {
+		body, err := os.ReadFile(filepath.Join("..", "..", "tools", "swiftcore", name))
+		if err != nil {
+			return err
+		}
+		harness[name] = string(body)
 	}
 	srcDir := filepath.Join("template", "Sources")
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
 		return err
 	}
-	copied := 0
+	sources := map[string]string{}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".swift") {
 			continue
@@ -104,31 +111,24 @@ func assembleSwiftCore(t *testing.T, dir string) error {
 		if err != nil {
 			return err
 		}
-		text := string(body)
-		isApp := false
-		for _, imp := range appOnly {
-			if strings.Contains(text, imp+"\n") {
-				isApp = true
-				break
-			}
-		}
-		if isApp {
+		sources[e.Name()] = string(body)
+	}
+	app := appSideSwift(sources, appOnly, harness["HostStubs.swift"])
+	copied := 0
+	for name, body := range sources {
+		if app[name] {
 			continue
 		}
-		if err := os.WriteFile(filepath.Join(dir, e.Name()), body, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
 			return err
 		}
 		copied++
 	}
 	if copied < 15 {
-		t.Fatalf("only %d interpreter sources found; the import filter is wrong, not the template", copied)
+		t.Fatalf("only %d interpreter sources found; the app filter is wrong, not the template", copied)
 	}
-	for _, name := range []string{"HostStubs.swift", "main.swift"} {
-		body, err := os.ReadFile(filepath.Join("..", "..", "tools", "swiftcore", name))
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), body, 0o644); err != nil {
+	for name, body := range harness {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
 			return err
 		}
 	}

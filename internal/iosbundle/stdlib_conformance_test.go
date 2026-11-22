@@ -22,18 +22,28 @@ import (
 // exactly the hole `==` fell through: defined in all three, wrong in one.
 //
 // The evaluator, the loader and the stdlib are Foundation-only, so they compile
-// and run headless on the host: no simulator, no Xcode project. Only the two
-// display files need UIKit, and they are shimmed out; the guard below keeps
-// that from quietly excusing a stdlib function.
+// and run headless on the host: no simulator, no Xcode project. Only the
+// display side needs UIKit, and it is shimmed out; the guard below keeps that
+// from quietly excusing a stdlib function.
 
-// Entry points MarBuiltins calls on the display side. Shimmed rather than
-// compiled because their files need UIKit, which does not exist on macOS. If
-// MarBuiltins grows a call into another display file, the build fails with
-// "cannot find X in scope", which is the right way to find out.
+// Entry points the compiled files call on the display side. Shimmed rather
+// than compiled because their files need UIKit, which does not exist on macOS.
+// If a compiled file grows a call into another display file, the build fails
+// with "cannot find X in scope", which is the right way to find out.
+//
+// MarSubscriptions is the app's subscription engine. MarSharedStore calls it
+// when a store changes, which no headless probe does, so the stand-in TRAPS:
+// a probe that gets there has left the stdlib, and passing quietly would hide
+// that. Supplying it here is also what keeps MarSharedStore compiled (see
+// appSideSwift).
 const swiftDisplayShims = `import Foundation
 
 enum MarCanvas { static func register(_ env: Env) {} }
 enum MarInput { static func register(_ env: Env) {} }
+@MainActor final class MarSubscriptions {
+    static let shared = MarSubscriptions()
+    func refresh() { fatalError("headless harness: MarSubscriptions.refresh is the app's, outside the stdlib") }
+}
 `
 
 // The interpreter is @MainActor, and a Swift top level is not. Every driver
@@ -134,12 +144,13 @@ func TestStdlibSwiftConformance(t *testing.T) {
 }
 
 // extractHeadlessSwift writes the shipped Swift sources into dir, leaving out
-// the ones that need SwiftUI or UIKit, and returns what it left out. The set is
-// detected from the imports rather than listed, so a new display file does not
-// need this test edited to keep compiling.
+// the display side, and returns what it left out. The set is detected rather
+// than listed, so a new display file does not need this test edited to keep
+// compiling: the files that import SwiftUI or UIKit, and the files that use
+// their types where swiftDisplayShims supplies none (appSideSwift).
 func extractHeadlessSwift(t *testing.T, dir string) map[string]string {
 	t.Helper()
-	shimmed := map[string]string{}
+	sources := map[string]string{}
 	err := fs.WalkDir(templateFS, "template", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".swift") {
 			return err
@@ -148,17 +159,20 @@ func extractHeadlessSwift(t *testing.T, dir string) map[string]string {
 		if readErr != nil {
 			return readErr
 		}
-		body := string(raw)
-		if strings.Contains(body, "\nimport SwiftUI") || strings.Contains(body, "\nimport UIKit") ||
-			strings.HasPrefix(body, "import SwiftUI") || strings.HasPrefix(body, "import UIKit") {
-			shimmed[filepath.Base(path)] = body
-			return nil
-		}
-		write(t, filepath.Join(dir, filepath.Base(path)), raw)
+		sources[filepath.Base(path)] = string(raw)
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("extract Swift sources: %v", err)
+	}
+	display := appSideSwift(sources, []string{"SwiftUI", "UIKit"}, swiftDisplayShims)
+	shimmed := map[string]string{}
+	for name, body := range sources {
+		if display[name] {
+			shimmed[name] = body
+			continue
+		}
+		write(t, filepath.Join(dir, name), []byte(body))
 	}
 	if len(shimmed) == 0 {
 		t.Fatal("no display files were shimmed out; the import detection stopped working")
