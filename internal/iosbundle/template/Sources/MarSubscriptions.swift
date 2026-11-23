@@ -107,6 +107,13 @@ final class MarSubscriptions {
         refresh()
     }
 
+    /// A program load started this page over from its init (PageRuntime.adopt):
+    /// its next turn on top is a new showing, handed the state of every
+    /// source it listens to, as a page shown for the first time is.
+    func pageStartedOver(_ page: PageRuntime) {
+        if subPageRuntime === page { subPageRuntime = nil }
+    }
+
     /// The page on top: the mounted page built for the entry on top of the
     /// stack, or, with no such page, one built for no entry (the one-page
     /// shell). Nil while the page on top has not mounted yet (see pageItems).

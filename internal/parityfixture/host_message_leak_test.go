@@ -51,7 +51,7 @@ func TestNoHostMessageReachesAMarProgram(t *testing.T) {
 		"AppViewModel.swift":     3,
 		"MarAppContext.swift":    1,
 		"MarHTTP.swift":          4,
-		"MarPageRuntime.swift":   5,
+		"MarPageRuntime.swift":   6,
 		"MarSharedStore.swift":   2,
 		"MarSubscriptions.swift": 1,
 	}

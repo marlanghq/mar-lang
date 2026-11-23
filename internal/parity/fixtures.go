@@ -1505,3 +1505,92 @@ main : Cmd ()
 main =
     App.frontend [ both "/" "A", both "/b" "B" ]
 `
+
+// CodeSource is three pages that count taps: /b pushed over /, and /c, a
+// Page.sheet, presented over /b. A program loaded over the running app
+// (CodeSourceReloaded, a developer's save) runs on the three of them, the page
+// on top and the two under it, as it runs on a page built after it:
+//
+//   - /c, on top, and /b, under the sheet, changed the shape of their model,
+//     so each starts over from the new init (P=200, T=100), and that init's
+//     Cmd runs (+1000): /c's at once, /b's when the sheet closes over it.
+//   - /, covered, kept its shape, so it keeps its model (A=2) and draws it
+//     with the new view (K=2) and steps it with the new update (+10).
+//
+// By the old code, /c went on as C=1, and Back found B=1 and A=2.
+const CodeSource = `module Main exposing (main)
+
+
+import UI exposing (vstack, text, button)
+
+
+type Msg
+    = Bump
+
+
+counting : String -> String -> Page
+counting path label =
+    Page.create
+        { path = path
+        , title = label
+        , init = ( { n = 0 }, Cmd.none )
+        , update = \_ model -> ( { n = model.n + 1 }, Cmd.none )
+        , view = \model -> vstack [] [ text [] (label ++ "=" ++ String.fromInt model.n), button [] Bump "bump" ]
+        , subscriptions = always Sub.none
+        }
+
+
+main : Cmd ()
+main =
+    App.frontend [ counting "/" "A", counting "/b" "B", Page.sheet (counting "/c" "C") ]
+`
+
+// CodeSourceReloaded is CodeSource as the developer saved it: see CodeSource.
+const CodeSourceReloaded = `module Main exposing (main)
+
+
+import UI exposing (vstack, text, button)
+
+
+type Msg
+    = Bump
+    | Started
+
+
+-- The model of before, a new view and a new update.
+stepping : Page
+stepping =
+    Page.create
+        { path = "/"
+        , title = "K"
+        , init = ( { n = 0 }, Cmd.none )
+        , update = \_ model -> ( { n = model.n + 10 }, Cmd.none )
+        , view = \model -> vstack [] [ text [] ("K=" ++ String.fromInt model.n), button [] Bump "bump" ]
+        , subscriptions = always Sub.none
+        }
+
+
+-- A model of a new shape, whose init's Cmd adds 1000.
+startingOver : String -> String -> Int -> Page
+startingOver path label from =
+    Page.create
+        { path = path
+        , title = label
+        , init = ( { n = from, more = 0 }, Cmd.perform (\_ -> Started) Time.now )
+        , update =
+            \msg model ->
+                case msg of
+                    Bump ->
+                        ( { model | n = model.n + 1 }, Cmd.none )
+
+                    Started ->
+                        ( { model | n = model.n + 1000 }, Cmd.none )
+        , view = \model -> vstack [] [ text [] (label ++ "=" ++ String.fromInt model.n), button [] Bump "bump" ]
+        , subscriptions = always Sub.none
+        }
+
+
+main : Cmd ()
+main =
+    App.frontend [ stepping, startingOver "/b" "T" 100, Page.sheet (startingOver "/c" "P" 200) ]
+`

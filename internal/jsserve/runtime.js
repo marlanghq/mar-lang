@@ -15866,6 +15866,12 @@
     sharedDefsOpen = true;
     const root = document.getElementById('mar-root');
     if (root) while (root.firstChild) root.removeChild(root.firstChild);
+    // A presented route is painted outside #mar-root (presentedPanel), so it
+    // goes too. Left behind, it went on showing the old program over the page
+    // the new one draws, and the new program presents the route again anyway.
+    for (const host of Array.from(document.body.children || [])) {
+      if (host.classList && host.classList.contains('mar-page-sheet')) document.body.removeChild(host);
+    }
     return fetch('/_mar/program.json', { cache: 'no-store' })
       .then(readProgram)
       .then(function (p) { global.marRun(p); })

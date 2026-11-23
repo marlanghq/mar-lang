@@ -651,8 +651,7 @@ final class AppViewModel {
 
         // parity.NamesSource: the program the test's server answers with
         // declares the two stores the other way round. Each keeps its own
-        // model, on the page on screen (the page the old program built) and
-        // on /b, built by the new one.
+        // model, on the page on screen and on /b, built after the reload.
         case "names":
             func shown() -> String {
                 guard let runtime = onScreen(), let view = runtime.currentView() else { return "-" }
@@ -668,6 +667,12 @@ final class AppViewModel {
             ctx.navigate(path: "/b", replace: false)
             await settle()
             seen.append("pushed:" + shown())
+
+        // parity.CodeSource: see codeScript.
+        case "code":
+            await codeScript(settle: settle, press: press) { label in
+                seen.append("\(label):\(counter(onScreen()))")
+            }
 
         // parity.HeldSource: the page and the store hold the same glide at two
         // pitches; the node they share plays the page's, at the start and
@@ -845,6 +850,44 @@ final class AppViewModel {
 
         print("[mar] NAV \(seen.joined(separator: " "))")
         print("[mar] NAV DONE")
+    }
+
+    /// parity.CodeSource: two pages and a sheet on the stack, each tapped,
+    /// and then the program the test's server answers with, a while after
+    /// launch, changes the code of all three. The sheet on top and the two
+    /// pages under it run the new code, as the pages the web builds again on a
+    /// reload do. `shown` notes what the page on top shows. Apart from
+    /// navLifecycle, whose length is already past what one function should be.
+    @MainActor
+    private static func codeScript(
+        settle: () async -> Void, press: (String) -> Void, shown: (String) -> Void
+    ) async {
+        let ctx = AppContext.shared
+        // A tap on the page on top, then what it shows.
+        func tap(_ label: String) async {
+            press("bump")
+            await settle()
+            shown(label)
+        }
+        // A push, or Back with no path.
+        func move(to path: String?) async {
+            if let path { ctx.navigate(path: path, replace: false) } else { ctx.stack.removeLast() }
+            await settle()
+        }
+        press("bump")
+        await tap("mount")
+        await move(to: "/b")
+        await tap("b")
+        await move(to: "/c")
+        await tap("c")
+        try? await Task.sleep(nanoseconds: 6_000_000_000)
+        shown("reloaded")
+        await move(to: nil)
+        shown("back-b")
+        await tap("bump-b")
+        await move(to: nil)
+        shown("back-a")
+        await tap("bump-a")
     }
 
     /// The screen's visible strings, deduplicated and sorted.
@@ -1403,8 +1446,7 @@ final class AppViewModel {
             AppContext.shared.signInPath = program.authSignInPath
         }
         // The new program makes its stores again, each under the name of the
-        // definition that holds it, so the screen already on the stack, which
-        // keeps the page the old program built, reads the store that has its
+        // definition that holds it, so a page reads the store that has its
         // name now. The MODELS are preserved across the reload: a refresh
         // should no more empty the cart than a `mar dev` save should.
         MarSharedRegistry.beginProgramLoad()
@@ -1439,6 +1481,14 @@ final class AppViewModel {
         // The program's stores exist now; a store this load added runs its
         // init Cmd once the app is past its first screen.
         MarSharedRegistry.endProgramLoad()
+        let decoded = AppContext.shared.decodedPages()
+        // The pages already on the stack run the new program's code, keeping
+        // the model where it still fits, as the web builds its pages again on
+        // a reload. Before the subscriptions below, which ask them what they
+        // listen to now.
+        if !isInitialLoad {
+            PageRuntime.adoptProgram(decoded)
+        }
         // A new program on a running app: bring the subscriptions up to what
         // it asks for. At launch the first screen starts them, once there is
         // a window for a state source to report on, as the web's first render
@@ -1457,9 +1507,11 @@ final class AppViewModel {
             #else
             MarSubscriptions.shared.refresh()
             #endif
+            // A page on top that started over runs its new init's effect, as
+            // the web's first render after a reload does.
+            PageRuntime.runPendingInitOnTop()
         }
 
-        let decoded = AppContext.shared.decodedPages()
         #if DEBUG
         if ProcessInfo.processInfo.environment["MAR_ROUTE_SMOKE"] == "1" {
             AppViewModel.routeSmoke(decoded)

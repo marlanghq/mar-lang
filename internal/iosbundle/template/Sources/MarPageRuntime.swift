@@ -98,7 +98,8 @@ final class DisplayLinkProxy {
 @Observable
 final class PageRuntime {
     let path: String
-    let title: String
+    /// The new program's, after a reload (adopt).
+    private(set) var title: String
     // A page from `Page.withShared` (ADR-0026) is a FUNCTION of the shared
     // models, so its four functions cannot be captured once. `shared` holds
     // the wrapper and the four become computed: every read rebuilds the page
@@ -107,11 +108,14 @@ final class PageRuntime {
     //
     // The web hit this too and solved it the same way, by passing an accessor
     // instead of four values into buildPageEntry.
-    @ObservationIgnored private let shared: DecodedPage.SharedBinding?
-    @ObservationIgnored private let capturedInit: MarValue
-    @ObservationIgnored private let capturedUpdate: MarValue
-    @ObservationIgnored private let capturedView: MarValue
-    @ObservationIgnored private let capturedSubs: MarValue
+    //
+    // All five are the new program's once a program loads over this page
+    // (adopt), as the web builds its pages again on a reload.
+    @ObservationIgnored private var shared: DecodedPage.SharedBinding?
+    @ObservationIgnored private var capturedInit: MarValue
+    @ObservationIgnored private var capturedUpdate: MarValue
+    @ObservationIgnored private var capturedView: MarValue
+    @ObservationIgnored private var capturedSubs: MarValue
 
     /// The page ctor as it stands right now: rebuilt from the shared models
     /// when there are any, otherwise nil so the captured values are used.
@@ -270,6 +274,106 @@ final class PageRuntime {
         } catch {
             self.record("init", .page, error.localizedDescription)
         }
+        // Not the store, and not run: a weak note that this runtime exists,
+        // so a program that loads before SwiftUI mounts it still reaches it.
+        // A throwaway instance drops out of the list when it goes away.
+        PageRuntime.built.removeAll { $0.runtime == nil }
+        PageRuntime.built.append(Built(runtime: self))
+    }
+
+    // MARK: - A new program
+
+    private struct Built { weak var runtime: PageRuntime? }
+    /// Every runtime alive now: the pages on the stack, covered or not, each
+    /// held by its host's `@State`.
+    private static var built: [Built] = []
+
+    /// A program loaded over the running app (a developer's save, a refresh
+    /// after a deploy). Every page already built runs the new program's code
+    /// from now on, the page on top and the ones it covers, as the web builds
+    /// its pages again on a reload (`marReload`). One program runs at a time:
+    /// the stores already took the new one's code, and a page left on the
+    /// old one would draw a store's new model with the old view.
+    ///
+    /// A page whose path the new program no longer declares is left alone:
+    /// the route it was reached by finds what the new program puts there.
+    static func adoptProgram(_ pages: [DecodedPage]) {
+        built.removeAll { $0.runtime == nil }
+        for case let runtime? in built.map(\.runtime) {
+            if let page = pages.first(where: { $0.path == runtime.path }) {
+                runtime.adopt(page)
+            }
+        }
+    }
+
+    /// Runs the init effect of the page on top, when a program load started
+    /// it over (adopt) and it has not run. The web runs a page's init effect
+    /// on the first render of that page after a reload, so a page covered at
+    /// the reload runs it when it is shown again: this is called when the top
+    /// of the stack moves and when a program has loaded.
+    static func runPendingInitOnTop() {
+        for case let runtime? in built.map(\.runtime) where runtime.mounted && runtime.isOnTop {
+            runtime.firePendingInit()
+        }
+    }
+
+    /// This page takes the new program's code. Its model stays when the new
+    /// init's model has its shape and the new view draws it; otherwise the
+    /// page starts over from the new init, whose effect runs when the page is
+    /// on top. Mirrors initWith in runtime.js. A page that had failed to draw
+    /// is drawn again: the new code may well be the fix.
+    private func adopt(_ page: DecodedPage) {
+        if mounted { MarSharedRegistry.removeObserver(ObjectIdentifier(self)) }
+        shared = page.shared
+        capturedInit = page.initFn
+        capturedUpdate = page.updateFn
+        capturedView = page.viewFn
+        capturedSubs = page.subscriptionsFn
+        title = page.title
+        if mounted && shared != nil {
+            MarSharedRegistry.addObserver(ObjectIdentifier(self)) { [weak self] in
+                self?.touch += 1
+            }
+        }
+        halted = false
+        lastError = nil
+        lastErrorSite = nil
+        let fresh: (MarValue, MarValue)
+        do {
+            fresh = unwrapModelEffect(try PageRuntime.applyExtras(initFn, user: user, params: params))
+        } catch {
+            record("init", .page, error.localizedDescription)
+            return
+        }
+        if MarSharedRegistry.sameShape(model, fresh.0), draws(model) {
+            // Same model, new view: nothing else tells SwiftUI to draw again.
+            touch += 1
+            return
+        }
+        #if DEBUG
+        print("[mar reload] page \(path) model shape changed, fresh init")
+        #endif
+        model = fresh.0
+        pendingInitEffect = fresh.1
+        initEffectFired = false
+        // A page that starts over has been handed nothing yet.
+        pageStateSeen = [:]
+        MarSubscriptions.shared.pageStartedOver(self)
+    }
+
+    /// Whether this page's view draws `model` without failing.
+    private func draws(_ model: MarValue) -> Bool {
+        guard let applied = try? PageRuntime.applyExtras(viewFn, user: user, params: params) else {
+            return false
+        }
+        return (try? Eval.apply(applied, model)) != nil
+    }
+
+    private func firePendingInit() {
+        if !initEffectFired, let eff = pendingInitEffect {
+            initEffectFired = true
+            runEffect(eff)
+        }
     }
 
     /// Apply User then Params to `fn` (skipping each when the
@@ -309,10 +413,7 @@ final class PageRuntime {
                 self?.touch += 1
             }
         }
-        if !initEffectFired, let eff = pendingInitEffect {
-            initEffectFired = true
-            runEffect(eff)
-        }
+        firePendingInit()
         // The stores' init Cmds run after the first screen: the first page
         // whose own init leaves it on top. A page whose init sends the app on
         // (a gate's Nav.replace) leaves them to the page it lands on, as the

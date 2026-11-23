@@ -225,7 +225,13 @@ private struct StackShell: View {
         // listens: a page under a sheet that closed listens again, and one a
         // push covered stops. It stays mounted either way, so its own
         // onAppear / onDisappear cannot say so.
-        .onChange(of: ctx.stack.last?.id) { MarSubscriptions.shared.refresh() }
+        //
+        // And a page shown again after a program load started it over runs its
+        // new init's effect now, as the web runs it on that page's next render.
+        .onChange(of: ctx.stack.last?.id) {
+            MarSubscriptions.shared.refresh()
+            PageRuntime.runPendingInitOnTop()
+        }
     }
 
     /// The entry SwiftUI renders as the root view of NavigationStack.

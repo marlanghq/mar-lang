@@ -211,8 +211,9 @@ enum MarSharedRegistry {
 
     /// Whether a model kept across a program load fits the model the new
     /// init produces: records by field set, anything else by kind (every
-    /// constructor is one kind). Mirrors sameShape in runtime.js.
-    private static func sameShape(_ kept: MarValue, _ fresh: MarValue) -> Bool {
+    /// constructor is one kind). Mirrors sameShape in runtime.js. A page's
+    /// model is kept across a program load by the same test (PageRuntime).
+    static func sameShape(_ kept: MarValue, _ fresh: MarValue) -> Bool {
         switch (kept, fresh) {
         case (.record(let a, _), .record(let b, _)): return Set(a.keys) == Set(b.keys)
         case (.ctor, .ctor): return true

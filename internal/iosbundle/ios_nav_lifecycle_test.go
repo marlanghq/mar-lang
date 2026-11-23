@@ -781,10 +781,47 @@ func TestAStoreIsKeptByItsNameOnIOS(t *testing.T) {
 	}
 }
 
+// parity.CodeSource, the same string as TestAReloadRunsOnEveryPage on the web:
+// a program loaded over two pages and a sheet on the stack runs on all three,
+// the sheet on top and the two pages under it.
+func TestAReloadRunsOnEveryPageOnIOS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds an iOS app and drives a simulator")
+	}
+	reloaded, err := parity.Compile(parity.CodeSourceReloaded, jsserve.SerializeModule)
+	if err != nil {
+		t.Fatalf("compiling the reloaded fixture: %v", err)
+	}
+	// The script taps and pushes for about two seconds before the reload.
+	server := serveReloadAfter(t, reloaded, 5*time.Second)
+
+	host, skip, fail := makeHostServedBy(t, parity.CodeSource, "CodeCheck", "dev.marlang.codecheck", server)
+	if fail != "" {
+		t.Fatal(fail)
+	}
+	if host == nil {
+		t.Skip(skip)
+	}
+	got := runNavScript(t, host, "code")
+	want := "mount:A=2 b:B=1 c:C=1 reloaded:P=1200 back-b:T=1100 bump-b:T=1101 back-a:K=2 bump-a:K=12"
+	if got != want {
+		t.Fatalf("a reload did not run on the pages on the stack.\n got: %s\nwant: %s\n\n"+
+			"reloaded:C=1 back-b:B=1 → the pages kept the code of the program they were built by.\n"+
+			"reloaded:P=200 or back-b:T=100 → a page that started over never ran its new init's Cmd.", got, want)
+	}
+}
+
 // serveReload answers the app's program.json, a while after it asks, with
 // `program`: the developer's reload under `mar dev`. Returns the address the
 // app is built to ask.
 func serveReload(t *testing.T, program []byte) string {
+	t.Helper()
+	return serveReloadAfter(t, program, 2*time.Second)
+}
+
+// serveReloadAfter is serveReload, answering `delay` after the app asks: long
+// enough for a script to move the app before the reload lands.
+func serveReloadAfter(t *testing.T, program []byte, delay time.Duration) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -795,7 +832,7 @@ func serveReload(t *testing.T, program []byte) string {
 			http.NotFound(w, r)
 			return
 		}
-		time.Sleep(2 * time.Second)
+		time.Sleep(delay)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(program)
 	})}
