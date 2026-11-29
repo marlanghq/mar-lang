@@ -926,6 +926,9 @@ func baseBindings() map[string]Type {
 	// Sound.setMuted : Bool -> Cmd msg ; Sound.master : Int -> Cmd msg (0..100).
 	out["soundSetMuted"] = TForall{Vars: []int{b.ID}, Body: TArrow{From: TBool, To: TCmd(b)}}
 	out["soundMaster"] = TForall{Vars: []int{b.ID}, Body: TArrow{From: TInt, To: TCmd(b)}}
+	// Sound.fadeOut : Int -> Cmd msg (ms): fades out the Sound.play sounds still
+	// sounding, and only them (ADR 0042).
+	out["soundFadeOut"] = TForall{Vars: []int{b.ID}, Body: TArrow{From: TInt, To: TCmd(b)}}
 
 	// === Canvas (v0.0.7): the 2D draw-list vocabulary ===
 	//

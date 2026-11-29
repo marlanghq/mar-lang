@@ -21,40 +21,69 @@ typealias MarReply = @MainActor @Sendable (MarValue) -> Void
 final class MarDispatcher {
     static let shared = MarDispatcher()
 
+    /// Where the page running effects is: what it may do to the screen.
+    enum Showing {
+        /// On top, or not a page at all (a store, `main`): anything goes.
+        case onTop
+        /// The page a presented route sits over (ADR 0041): still on screen
+        /// behind the sheet and still running, so its sound plays, but the
+        /// person is looking at the sheet, so it does not navigate.
+        case beneath
+        /// Under a push, or a sheet under another sheet: its model is kept
+        /// up to date, but it neither navigates nor plays sound behind the
+        /// page the person is on.
+        case covered
+    }
+
     /// The owner of the effects running right now, or nil outside any
     /// page or store (running `main`). Stack discipline: Cmd.toShared runs
     /// a store's update, and so the store's effects, INSIDE a page's.
     private var issuer: MarReply?
-    /// True while the effects running belong to a page that is not on screen
-    /// (another is pushed or presented over it). Its model is kept up to date,
-    /// but it does not move the person off the page they are on or play sound
-    /// behind it. Mirrors the JS refusedFromCovered in runtime.js.
-    private var issuerCovered = false
+    /// Where the page whose effects are running is. Mirrors the JS
+    /// refusedFromCovered in runtime.js, where issuerIsCovered answers false,
+    /// 'beneath' or true.
+    private var issuerShowing: Showing = .onTop
 
     var baseURL: URL = URL(string: "http://localhost:3000")!
 
     private init() {}
 
-    func issuing<T>(_ owner: @escaping MarReply, covered: Bool = false, _ body: () throws -> T) rethrows -> T {
+    func issuing<T>(_ owner: @escaping MarReply, showing: Showing = .onTop, _ body: () throws -> T) rethrows -> T {
         let outer = issuer
-        let outerCovered = issuerCovered
+        let outerShowing = issuerShowing
         issuer = owner
-        issuerCovered = covered
+        issuerShowing = showing
         defer {
             issuer = outer
-            issuerCovered = outerCovered
+            issuerShowing = outerShowing
         }
         return try body()
     }
 
+    #if DEBUG
+    /// Every effect refused so far, by name, in order. For the lifecycle
+    /// harness (AppViewModel.navLifecycle), which counts them as the web's
+    /// test counts the warnings below; compiled out of Release builds.
+    private(set) var refusals: [String] = []
+    #endif
+
     /// For an effect that acts on the screen (navigation, a sound): true, and
-    /// the effect does nothing, when the page running it is covered.
+    /// the effect does nothing, when the page running it is not the one the
+    /// person is using. The page beneath a sheet plays its sound and nothing
+    /// else gets through.
     func refusedFromCovered(_ what: String) -> Bool {
-        guard issuerCovered else { return false }
-        #if DEBUG
-        print("[mar] ignored \(what) from a page that is not on screen")
-        #endif
-        return true
+        switch issuerShowing {
+        case .onTop:
+            return false
+        case .beneath where what == "Sound.play":
+            return false
+        case .beneath, .covered:
+            #if DEBUG
+            refusals.append(what)
+            print("[mar] ignored \(what) from a page that is not on screen")
+            #endif
+            return true
+        }
     }
 
     /// Captured by an async effect when it starts, called when it ends.

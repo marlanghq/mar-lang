@@ -129,11 +129,22 @@ private final class LiveVoice {
     // times a second per voice.
     let gainL: Double
     let gainR: Double
-    init(_ v: Voice, startSample: Double, durSamples: Double, group: Int) {
+    // Sound.fadeOut (ADR 0042). `bus` is the one-shot bus a Sound.play voice was
+    // booked on, and 0 for a voice a subscription booked, which no fade touches.
+    // The web has a real gain node per bus; here the bus is only this number,
+    // and a fade is recorded against it (MarSound.fades).
+    let bus: Int
+    // The fade this voice is under, copied in from MarSound.fades by the render
+    // thread and only ever read or written there, so it needs no lock.
+    // fadeLen 0 means no fade.
+    var fadeFrom: Double = 0
+    var fadeLen: Double = 0
+    init(_ v: Voice, startSample: Double, durSamples: Double, group: Int, bus: Int = 0) {
         self.v = v
         self.startSample = startSample
         self.durSamples = durSamples
         self.group = group
+        self.bus = bus
         (self.gainL, self.gainR) = panGains(v.pan)
     }
 }
@@ -217,6 +228,15 @@ final class MarSound: @unchecked Sendable {
     private var beds: [BedVoice] = []        // Sound.voice / Sound.glide held voices
     private var clock: Double = 0            // frames since engine start
     private var nextGroup = 1
+    // Sound.fadeOut (ADR 0042), the native form of the web's one-shot bus.
+    // Every Sound.play voice is booked on `oneShotBus`; a fade records the bus
+    // in `fades` and moves on to a fresh one, so a Sound.play issued after the
+    // fade (even in the same batch) lands on a bus nobody is fading and is heard
+    // whole. A bus is faded once at most, because the fade is what retires it.
+    // `from` and `len` are in frames; `from` is -1 until the render thread
+    // stamps it with the first frame of the fade (see render).
+    private var oneShotBus = 1
+    private var fades: [(bus: Int, from: Double, len: Double)] = []
 
     // Per-sample smoothing for the RETUNE of a live held source (setTargetAtTime
     // analogs, mirroring soundGlideTo in the web runtime): pitch glides in ~80ms,
@@ -276,14 +296,21 @@ final class MarSound: @unchecked Sendable {
     private var muted = false
     private var masterLevel: Double = 0.35
 
-    private init() {}
+    // An engine that never starts its AVAudioEngine: nothing reaches a speaker
+    // and nothing renders unless a caller asks (renderPeak). It exists for the
+    // headless Swift tests, which need the render the audio thread runs without
+    // a real audio thread moving the clock under them. The app only ever uses
+    // `shared`, which is not offline.
+    private let offline: Bool
+
+    private init(offline: Bool = false) { self.offline = offline }
 
     // MARK: engine lifecycle
 
     /// Lazily start the engine + source node on first use. Safe to call
     /// repeatedly. Mirrors ensureAudio() in the JS runtime.
     private func ensure() {
-        guard !started else { return }
+        guard !started, !offline else { return }
         started = true
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
@@ -322,6 +349,23 @@ final class MarSound: @unchecked Sendable {
         let base = clock
         let live = voices
         let bs = beds
+        // Sound.fadeOut. A fade asked for since the last pass starts on the first
+        // frame of this one: stamped here rather than by fadeOut, whose `clock`
+        // may be the start of a buffer already being rendered at full level, and
+        // starting the line there would make the next buffer jump down to it.
+        // Then each one-shot voice is handed the fade its bus is under, here,
+        // under the lock and on this thread, so the fade fields of a LiveVoice
+        // are only ever touched by the render thread. Every voice of a faded bus
+        // was booked before the fade was recorded, so this pass sees them all.
+        if !fades.isEmpty {
+            for i in fades.indices where fades[i].from < 0 { fades[i].from = base }
+            for lv in live where lv.bus != 0 && lv.fadeLen == 0 {
+                for f in fades where f.bus == lv.bus {
+                    lv.fadeFrom = f.from
+                    lv.fadeLen = f.len
+                }
+            }
+        }
         lock.unlock()
 
         for frame in 0..<frameCount {
@@ -335,7 +379,12 @@ final class MarSound: @unchecked Sendable {
             for lv in live {
                 let t = now - lv.startSample
                 if t < 0 || t >= lv.durSamples { continue }
-                let x = MarSound.voiceSample(lv, t: t, sr: sr)
+                var fade = 1.0
+                if lv.fadeLen > 0 {
+                    fade = MarSound.fadeGain(from: lv.fadeFrom, len: lv.fadeLen, at: now)
+                    if fade <= 0 { continue }
+                }
+                let x = MarSound.voiceSample(lv, t: t, sr: sr) * fade
                 l += x * lv.gainL
                 r += x * lv.gainR
             }
@@ -364,7 +413,25 @@ final class MarSound: @unchecked Sendable {
         let cutoff = clock
         voices.removeAll { $0.startSample + $0.durSamples <= cutoff }
         beds.removeAll { $0.dead }
+        // A one-shot whose fade has run out is silent for good, sounding or
+        // still booked to start, so it goes too; and so does the fade, since
+        // every voice of its bus picked it up above and is gone with it. A fade
+        // asked for during this pass is not stamped yet and stays for the next.
+        // Guarded so the common case, no fade at all, does no work here.
+        if !fades.isEmpty {
+            voices.removeAll { $0.fadeLen > 0 && $0.fadeFrom + $0.fadeLen <= cutoff }
+            fades.removeAll { $0.from >= 0 && $0.from + $0.len <= cutoff }
+        }
         lock.unlock()
+    }
+
+    /// The level a fade leaves a one-shot at, at frame `now`: 1 until the fade
+    /// starts, then a straight line to 0 over `len` frames, as the web's
+    /// linearRampToValueAtTime on its one-shot bus.
+    @inline(__always) private static func fadeGain(from: Double, len: Double, at now: Double) -> Double {
+        if now <= from { return 1 }
+        let u = (now - from) / len
+        return u >= 1 ? 0 : 1 - u
     }
 
     /// The length a voice actually sounds for, in seconds. One place, because
@@ -723,19 +790,23 @@ final class MarSound: @unchecked Sendable {
     // MARK: scheduling
 
     /// Schedule every voice of a Sound to start `atMs` from now, in `group`.
-    /// Returns the group id so a caller (once) can stop it early.
+    /// Returns the group id so a caller (once) can stop it early. `oneShot` is
+    /// true only for Sound.play, whose voices go on the current one-shot bus so
+    /// that Sound.fadeOut can find them; Sound.once books through here too, and
+    /// its subscription is what ends it.
     @discardableResult
-    private func schedule(_ snd: MarValue, atOffsetMs: Double = 20) -> Int {
+    private func schedule(_ snd: MarValue, atOffsetMs: Double = 20, oneShot: Bool = false) -> Int {
         ensure()
         let vs = MarSound.voicesOf(snd)
         if vs.isEmpty { return 0 }
         lock.lock()
         let group = nextGroup; nextGroup += 1
+        let bus = oneShot ? oneShotBus : 0
         let start0 = clock + atOffsetMs / 1000 * sr
         for v in vs {
             let start = start0 + v.delayMs / 1000 * sr
             let dur = MarSound.durSec(v.ms) * sr
-            voices.append(LiveVoice(v, startSample: start, durSamples: dur, group: group))
+            voices.append(LiveVoice(v, startSample: start, durSamples: dur, group: group, bus: bus))
         }
         lock.unlock()
         return group
@@ -809,7 +880,26 @@ final class MarSound: @unchecked Sendable {
 
     // MARK: public API used by the builtins + page runtime
 
-    func playOnce(_ snd: MarValue) { _ = schedule(snd) }
+    func playOnce(_ snd: MarValue) { _ = schedule(snd, oneShot: true) }
+
+    /// Sound.fadeOut (ADR 0042): every Sound.play voice still sounding or still
+    /// booked to start goes to silence along a straight line of `ms`
+    /// milliseconds, at least 5 because cutting a waveform mid-cycle clicks.
+    /// What a subscription booked has bus 0 and is left alone, and so are the
+    /// master and the mute, which are the person's. Mirrors soundFadeOutNow in
+    /// runtime.js: the bus being played on is the one faded, and the next
+    /// Sound.play opens a fresh one at full level.
+    ///
+    /// It does not start the engine: with nothing played there is nothing to
+    /// fade, as on the web, where no one-shot means no bus.
+    func fadeOut(_ ms: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        let bus = oneShotBus
+        guard voices.contains(where: { $0.bus == bus }) else { return }
+        oneShotBus += 1
+        fades.append((bus: bus, from: -1, len: rampSec(Double(ms)) * sr))
+    }
 
     func setMuted(_ b: Bool) { lock.lock(); muted = b; lock.unlock() }
 
@@ -1051,6 +1141,51 @@ final class MarSound: @unchecked Sendable {
         let h = Handle()
         h.groups.append(schedule(snd))
         return h
+    }
+
+    // periphery:ignore - called by the headless Swift test of Sound.fadeOut
+    // (internal/iosbundle/sound_fadeout_test.go). The app target has no call
+    // site, which is the point: the test is the caller.
+    /// An engine of its own whose audio output never starts (see `offline`), so
+    /// a test can drive render itself and read back what it would have played.
+    static func offlineEngine() -> MarSound { MarSound(offline: true) }
+
+    // periphery:ignore - same caller as offlineEngine.
+    /// Render `frames` frames through the same render the audio thread runs, in
+    /// buffers of `buffer` frames as the hardware asks for them, and return the
+    /// loudest sample on either side. Offline engines only: on `shared` it would
+    /// race the real audio thread for the clock.
+    func renderPeak(frames: Int, buffer: Int = 512) -> Double {
+        precondition(offline, "renderPeak drives the render by hand; only an offline engine may")
+        let abl = AudioBufferList.allocate(maximumBuffers: 2)
+        let chL = UnsafeMutablePointer<Float>.allocate(capacity: buffer)
+        let chR = UnsafeMutablePointer<Float>.allocate(capacity: buffer)
+        defer {
+            free(abl.unsafeMutablePointer)
+            chL.deallocate()
+            chR.deallocate()
+        }
+        let bytes = UInt32(buffer * MemoryLayout<Float>.size)
+        abl[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: bytes, mData: UnsafeMutableRawPointer(chL))
+        abl[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: bytes, mData: UnsafeMutableRawPointer(chR))
+        var peak = 0.0
+        var left = frames
+        while left > 0 {
+            let n = min(buffer, left)
+            render(frameCount: n, abl: abl.unsafeMutablePointer)
+            for i in 0..<n { peak = max(peak, abs(Double(chL[i])), abs(Double(chR[i]))) }
+            left -= n
+        }
+        return peak
+    }
+
+    // periphery:ignore - same caller as offlineEngine.
+    /// How many voices the engine still holds, sounding or booked: a faded voice
+    /// has to leave, not linger silent and cost the render a visit per sample.
+    var liveVoiceCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return voices.count
     }
 
     func stop(_ h: Handle) {
@@ -1408,6 +1543,16 @@ final class MarSound: @unchecked Sendable {
         env.defineFn("soundMaster", "Sound.master", 1) { a in
             let n = intArg(a[0])
             return .effect(MarEffect(tag: "soundMaster") { MarSound.shared.setMaster(n); return .unit })
+        }
+        env.defineFn("soundFadeOut", "Sound.fadeOut", 1) { a in
+            let ms = max(0, intArg(a[0]))
+            return .effect(MarEffect(tag: "soundFadeOut") {
+                // Refused for any page not on top, the one beneath a sheet
+                // included: one-shots belong to no page, so its fade would
+                // quiet the sheet's sounds too (ADR 0042).
+                if !MarDispatcher.shared.refusedFromCovered("Sound.fadeOut") { MarSound.shared.fadeOut(ms) }
+                return .unit
+            })
         }
 
         // Note helpers: octave -> Hz (equal temperament, A4 = 440). Written as

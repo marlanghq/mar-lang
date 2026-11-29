@@ -550,7 +550,8 @@ final class AppViewModel {
 
         // parity.StoreLifeSource: the store watching the device is handed it
         // once, whatever pages come and go; the store a page only writes to
-        // ran its init Cmd; and T, covered by the sheet, stops ticking.
+        // ran its init Cmd; and T, the page the sheet is presented over,
+        // keeps ticking behind it (ADR 0041).
         case "store-life":
             func noteTop(_ label: String) { seen.append("\(label):\(counter(onScreen()))") }
             func ticks(_ runtime: PageRuntime?) -> Int {
@@ -623,6 +624,26 @@ final class AppViewModel {
             print("[mar] NAV ASK appearance dark")
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             seen.append("dark:" + shown())
+
+        // parity.DeviceSource: the appearance turns dark while the sheet S is
+        // over N. N keeps watching behind it (ADR 0041) and is handed the new
+        // record there, once; closing S hands it nothing more.
+        case "device-dark-sheet":
+            func shown(_ runtime: PageRuntime?) -> String {
+                guard let runtime, let view = runtime.currentView() else { return "-" }
+                let mode = visibleText(view).components(separatedBy: " ¦ ").first { $0.hasPrefix("M=") } ?? "-"
+                return "\(counter(runtime)) \(mode)"
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            seen.append("start:" + shown(onScreen()))
+            ctx.navigate(path: "/s", replace: false)
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            print("[mar] NAV ASK appearance dark")
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            seen.append("dark-under-sheet:" + shown(live("/")))
+            ctx.stack.removeLast()
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            seen.append("closed:" + shown(onScreen()))
 
         // parity.OrderSource: the gate's init sends the app on to B, and the
         // stores' init Cmds run after B's init, the first screen.
@@ -795,7 +816,9 @@ final class AppViewModel {
             note("back")
 
         // parity.RouteSource: R opens the sheet S and its value arrives while
-        // S covers it. R's timer starts when S closes, never behind it.
+        // S is over it. R is the page S is presented over, so it keeps
+        // running (ADR 0041): its timer starts right then, behind S, and R
+        // draws the tick there.
         case "route-sheet-subs":
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             ctx.navigate(path: "/r", replace: false)
@@ -808,6 +831,46 @@ final class AppViewModel {
             ctx.stack.removeLast()
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             note("closed")
+
+        // parity.BeneathSource: A's value arrives while the sheet S is over
+        // it (ADR 0041). A takes it and draws it behind S; the sound it asks
+        // for plays and the push it asks for is refused, so S stays and
+        // closing it finds A. The refusals are counted as the web's test
+        // counts its warnings.
+        case "beneath-effects":
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            note("start")
+            press("load")
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            let sheet = MarPresentation.current == nil ? "-" : counter(onScreen())
+            seen.append("beneath:root=\(counter(live("/"))),sheet=\(sheet)")
+            let refused = MarDispatcher.shared.refusals
+            seen.append("sound-refused=\(refused.filter { $0 == "Sound.play" }.count)")
+            seen.append("nav-refused=\(refused.filter { $0 == "Nav.push" }.count)")
+            ctx.stack.removeLast()
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            note("closed")
+
+        // parity.BeneathSource: a key pressed while S is over A reaches S
+        // and never A. Pressed through KeyboardHub, past the hardware the
+        // simulator does not have, so what is checked is where the key goes.
+        case "beneath-keys":
+            func keys(_ runtime: PageRuntime?) -> Int {
+                guard let runtime, let view = runtime.currentView() else { return -1 }
+                let piece = visibleText(view).components(separatedBy: " ¦ ").first { $0.hasPrefix("keys=") }
+                return piece.flatMap { Int($0.dropFirst(5)) } ?? -1
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            ctx.navigate(path: "/s", replace: false)
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            let a0 = keys(live("/")), s0 = keys(onScreen())
+            KeyboardHub.shared.simulate("KeyA", pressed: true)
+            await settle()
+            KeyboardHub.shared.simulate("KeyA", pressed: false)
+            await settle()
+            let a1 = keys(live("/")), s1 = keys(onScreen())
+            seen.append("a-keys-moved=" + (a0 < 0 ? "unread" : String(a1 != a0)))
+            seen.append("s-keys-moved=" + (s0 < 0 ? "unread" : String(s1 > s0)))
 
         // Pushing K makes SwiftUI mount P again. K's init message still goes
         // to K, the page that ran the effect, whoever mounted last.
@@ -1482,6 +1545,10 @@ final class AppViewModel {
         // init Cmd once the app is past its first screen.
         MarSharedRegistry.endProgramLoad()
         let decoded = AppContext.shared.decodedPages()
+        // The route table the runtime reads to find the page a sheet sits
+        // over (AppContext.beneathEntry). Before the subscriptions below,
+        // which keep that page listening.
+        AppContext.shared.routes = decoded
         // The pages already on the stack run the new program's code, keeping
         // the model where it still fits, as the web builds its pages again on
         // a reload. Before the subscriptions below, which ask them what they

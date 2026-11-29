@@ -512,8 +512,9 @@ main =
 // is decided when the effects start, not as each one runs.
 //
 // R's "load" opens the sheet S and asks for a value. The value reaches R
-// while S covers it, and turns R's timer on. The timer waits for R to be on
-// screen again: it starts when S closes, never behind it.
+// while S is over it, and turns R's timer on. R is the page S is presented
+// over, so it keeps running (ADR 0041): the timer starts right then, behind
+// S, and R draws the tick there.
 const RouteSource = `module Main exposing (main)
 
 
@@ -649,6 +650,96 @@ pageS =
 main : Cmd ()
 main =
     App.frontend [ pageA, pageB, pageC, pageT, pageR, pageS ]
+`
+
+// BeneathSource is the page a sheet is presented over (ADR 0041), which keeps
+// running behind it, and what it may still do from there.
+//
+// A's "load" opens the sheet S and asks for a value. The value reaches A
+// while S is over it, A draws it there, and A's update asks for a sound and a
+// push to B. The sound plays; the push is refused, because the person is
+// looking at the sheet, so S stays and closing it finds A.
+//
+// Both pages watch the keyboard and count what they are handed. A key pressed
+// while S is up reaches S and never A: the game under a name sheet would
+// otherwise take every key typed into it. S shows a fixed S=0, which is only
+// there to say that S is the screen on top.
+const BeneathSource = `module Main exposing (main)
+
+
+import UI exposing (vstack, text, button, navigationStack, navigationTitle)
+
+
+type Msg
+    = Load
+    | Got Int
+    | Keys { down : List Keyboard.Key }
+
+
+pageA : Page
+pageA =
+    Page.create
+        { path = "/"
+        , title = "A"
+        , init = ( { n = 0, keys = 0 }, Cmd.none )
+        , update =
+            \msg model ->
+                case msg of
+                    Load -> ( model, Cmd.batch [ Nav.push "/s", Cmd.perform Got (Task.succeed 7) ] )
+                    Got k -> ( { model | n = k }, Cmd.batch [ Sound.play (Sound.tone Sound.Sine 440 100), Nav.push "/b" ] )
+                    Keys _ -> ( { model | keys = model.keys + 1 }, Cmd.none )
+        , view =
+            \model ->
+                navigationStack [ navigationTitle "A" ]
+                    [ vstack []
+                        [ text [] ("A=" ++ String.fromInt model.n)
+                        , text [] ("keys=" ++ String.fromInt model.keys)
+                        , button [] Load "load"
+                        ]
+                    ]
+        , subscriptions = \_ -> Keyboard.watch Keys
+        }
+
+
+pageB : Page
+pageB =
+    Page.create
+        { path = "/b"
+        , title = "B"
+        , init = ( { n = 0 }, Cmd.none )
+        , update = \_ model -> ( { n = model.n + 1 }, Cmd.none )
+        , view =
+            \model ->
+                navigationStack [ navigationTitle "B" ]
+                    [ vstack [] [ text [] ("B=" ++ String.fromInt model.n) ] ]
+        , subscriptions = always Sub.none
+        }
+
+
+type SMsg
+    = SKeys { down : List Keyboard.Key }
+
+
+pageS : Page
+pageS =
+    Page.sheet
+        (Page.create
+            { path = "/s"
+            , title = "S"
+            , init = ( { keys = 0 }, Cmd.none )
+            , update = \_ model -> ( { keys = model.keys + 1 }, Cmd.none )
+            , view =
+                \model ->
+                    navigationStack [ navigationTitle "S" ]
+                        [ vstack [] [ text [] "S=0", text [] ("keys=" ++ String.fromInt model.keys) ] ]
+            , subscriptions = \_ -> Keyboard.watch SKeys
+            }
+        )
+
+
+main : Cmd ()
+main =
+    App.frontend [ pageA, pageB, pageS ]
 `
 
 // SheetsSource is a sheet route that opens another sheet route. A is the
@@ -882,9 +973,9 @@ main =
 // once, after the first render, before anything writes to it, and tells
 // `counter`. C shows both, as seen * 100 + started.
 //
-// T ticks every 100 ms. Only the page on top listens, so while the sheet S
-// covers it T stops, and it is where it was when the sheet closes. B watches
-// the device through two taggers, and each is handed it.
+// T ticks every 100 ms. T is the page the sheet S is presented over, so it
+// keeps listening while S is up (ADR 0041): it has ticked on when S closes.
+// B watches the device through two taggers, and each is handed it.
 const StoreLifeSource = `module Main exposing (main)
 
 
@@ -1246,6 +1337,10 @@ main =
 // DeviceSource is a page watching the device. It shows how many records it was
 // handed and whether the last one asked for dark mode: the appearance changing
 // while the app runs is a change of the record, handed to the page once.
+//
+// S is a sheet over N. N keeps watching the device behind it (ADR 0041), so a
+// change while S is up reaches N there, once, and closing S hands N nothing
+// more: it already has the record.
 const DeviceSource = `module Main exposing (main)
 
 
@@ -1293,9 +1388,23 @@ pageB =
         }
 
 
+pageS : Page
+pageS =
+    Page.sheet
+        (Page.create
+            { path = "/s"
+            , title = "S"
+            , init = ( { n = 0, dark = False }, Cmd.none )
+            , update = \_ model -> ( model, Cmd.none )
+            , view = \_ -> text [] "S"
+            , subscriptions = always Sub.none
+            }
+        )
+
+
 main : Cmd ()
 main =
-    App.frontend [ pageN, pageB ]
+    App.frontend [ pageN, pageB, pageS ]
 `
 
 // OrderSource is a first page whose init sends the app on to another page,

@@ -191,6 +191,7 @@ func QualifiedAliases() map[string]string {
 		"Sound.once":         "soundOnce",
 		"Sound.setMuted":     "soundSetMuted",
 		"Sound.master":       "soundMaster",
+		"Sound.fadeOut":      "soundFadeOut",
 		"Sound.c":            "soundPitch_c",
 		"Sound.cs":           "soundPitch_cs",
 		"Sound.d":            "soundPitch_d",

@@ -50,11 +50,14 @@ func TestEffectResultsReachTheirPageOnIOS(t *testing.T) {
 		t.Fatalf("the page on screen lost an effect after its own push.\n got: %s\nwant: %s", twice, wantTwice)
 	}
 
+	// R is the page the sheet S is presented over, so it keeps running
+	// behind S (ADR 0041): the value it asked for turns its timer on there,
+	// and R draws the tick before S closes.
 	sheet := runNavScript(t, buildRouteHostOnce.host, "route-sheet-subs")
-	wantSheet := "on-r:R=0 covered:R=0 closed:R=1"
+	wantSheet := "on-r:R=0 covered:R=1 closed:R=1"
 	if sheet != wantSheet {
-		t.Fatalf("a covered page's subscriptions did not wait for it to be shown.\n got: %s\nwant: %s\n\n"+
-			"covered:R=1 → R's timer ran behind the sheet.\n"+
+		t.Fatalf("the page under a sheet stopped listening, or did not draw what it heard.\n got: %s\nwant: %s\n\n"+
+			"covered:R=0 → R's timer waited for the sheet to close.\n"+
 			"closed:R=0  → the sheet closed and R's timer never started.\n"+
 			"closed:A=0  → closing the sheet took R off the stack with it.", sheet, wantSheet)
 	}

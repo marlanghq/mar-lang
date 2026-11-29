@@ -334,11 +334,9 @@ main =
 // A page covered by another hears nothing while it is covered, and Back hands
 // it the device as it is now, not as it was when it was left.
 //
-// Under a sheet the web and the phone differ in how the covered page gets
-// there: the phone keeps it listening under the sheet, the web stops it while
-// the sheet is up and hands it the state when the sheet closes. Either way it
-// shows the current width; a dismissal with nothing changed is one message
-// more here than on the phone.
+// The page a sheet is presented over is not covered that way (ADR 0041): it
+// keeps listening under the sheet, as on the phone, and draws the new width
+// behind it. Closing the sheet hands it nothing more: it already has it.
 func TestACoveredPageCatchesUpWhenItIsShownAgain(t *testing.T) {
 	driver := `
 const re = /[ABS] seen=\d+ w=\d+/;
@@ -359,7 +357,7 @@ process.stdout.write(seen.join(' '));
 	got := runSubsDriver(t, subsWidthSource, driver)
 	want := "mount[A seen=1 w=900] b-resized[B seen=2 w=500] back-a[A seen=2 w=500] " +
 		"presented[root=A seen=2 w=500 sheet=S seen=1 w=500] " +
-		"s-resized[root=A seen=2 w=500 sheet=S seen=2 w=700] " +
+		"s-resized[root=A seen=3 w=700 sheet=S seen=2 w=700] " +
 		"dismissed[root=A seen=3 w=700 sheet=-]"
 	if got != want {
 		t.Fatalf("a page shown again kept a stale device state.\n got: %s\nwant: %s", got, want)
@@ -784,6 +782,57 @@ process.exit(0);
 	want := "start:N=1 M=0 dark:N=2 M=1"
 	if got != want {
 		t.Fatalf("dark mode reached a device watcher differently than it should.\n got: %s\nwant: %s", got, want)
+	}
+}
+
+// parity.DeviceSource, the same string as the phone's device-dark-sheet: the
+// appearance turns dark while the sheet S is over N. N keeps watching behind
+// the sheet (ADR 0041) and is handed the new record there, once; closing the
+// sheet hands it nothing more.
+func TestDarkModeReachesThePageUnderASheet(t *testing.T) {
+	program, err := parity.Compile(parity.DeviceSource, SerializeModule)
+	if err != nil {
+		t.Fatalf("compiling the fixture: %v", err)
+	}
+	got, err := parity.RunWeb(runtimeJS, program, `
+const fs = require('fs');
+(0, eval)(fs.readFileSync(process.argv[2], 'utf8'));
+const program = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+let dark = false;
+const lists = [];
+window.matchMedia = (q) => {
+  const l = { media: q, listeners: [],
+    get matches() { return q === '(prefers-color-scheme: dark)' ? dark : false; },
+    addEventListener(_t, f) { this.listeners.push(f); },
+    removeEventListener(_t, f) { this.listeners = this.listeners.filter((x) => x !== f); } };
+  lists.push(l);
+  return l;
+};
+history.replaceState({ marDepth: 0, prevTitle: '' }, '', '/');
+window.marRun(program);
+const flush = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setTimeout(r, 0)); };
+const shown = () => (screenText().match(/N=\d+/) || ['-'])[0] + ' ' + (screenText().match(/M=\d/) || ['-'])[0];
+const seen = [];
+(async () => {
+await flush(); seen.push('start:' + shown());
+globalThis.__marNav.push('/s'); await flush();
+dark = true;
+for (const l of lists) if (l.media === '(prefers-color-scheme: dark)') l.listeners.forEach((f) => f({ matches: true }));
+await flush(); seen.push('dark-under-sheet:' + shown());
+history.back(); await flush(); seen.push('closed:' + shown());
+process.stdout.write(seen.join(' '));
+process.exit(0);
+})().catch((e) => process.stdout.write('THREW ' + e.stack));
+`)
+	if errors.Is(err, parity.ErrNoNode) {
+		t.Skip("node not installed")
+	}
+	if err != nil {
+		t.Fatalf("node run: %v", err)
+	}
+	want := "start:N=1 M=0 dark-under-sheet:N=2 M=1 closed:N=2 M=1"
+	if got != want {
+		t.Fatalf("the page under a sheet missed the device, or was handed it twice.\n got: %s\nwant: %s", got, want)
 	}
 }
 

@@ -180,16 +180,31 @@ final class KeyboardHub {
         input.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
             MainActor.assumeIsolated {
                 guard let self, let code = KeyboardHub.codeName(keyCode) else { return }
-                // OS auto-repeat re-fires pressed for a held key; guard on
-                // membership so only a real add/remove notifies watchers.
-                if pressed {
-                    if !self.held.contains(code) { self.held.append(code); self.fire() }
-                } else if let i = self.held.firstIndex(of: code) {
-                    self.held.remove(at: i); self.fire()
-                }
+                self.keyChanged(code, pressed)
             }
         }
     }
+
+    private func keyChanged(_ code: String, _ pressed: Bool) {
+        // OS auto-repeat re-fires pressed for a held key; guard on
+        // membership so only a real add/remove notifies watchers.
+        if pressed {
+            if !held.contains(code) { held.append(code); fire() }
+        } else if let i = held.firstIndex(of: code) {
+            held.remove(at: i); fire()
+        }
+    }
+
+    #if DEBUG
+    /// A key going down or up as if the hardware keyboard had reported it,
+    /// by its code ("KeyA"). For the lifecycle harness
+    /// (AppViewModel.navLifecycle): a simulator run has no keyboard to press,
+    /// and what it checks is where the key goes, which starts here.
+    /// Compiled out of Release builds.
+    func simulate(_ code: String, pressed: Bool) {
+        keyChanged(code, pressed)
+    }
+    #endif
 
     /// The held-key record: { down : List Key }.
     func currentRecord() -> MarValue {

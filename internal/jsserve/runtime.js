@@ -2772,9 +2772,15 @@
   // Whether an issuer is a page that is not on screen (set by mountPages).
   // Such a page's model is kept up to date, but it does not move the person
   // off the page they are looking at (no navigation) or play sound behind it.
+  //
+  // The page a presented route sits over is a third case, answered
+  // 'beneath' (ADR 0041): it shows behind the sheet and is still running, so
+  // it plays its sound, but it does not navigate either: the person is
+  // looking at the sheet.
   let issuerIsCovered = () => false;
   function refusedFromCovered(what) {
     if (!effectCovered) return false;
+    if (effectCovered === 'beneath' && what === 'Sound.play') return false;
     if (__MAR_DEV__ && global.__marDevMode && typeof console !== 'undefined' && console.warn) {
       console.warn('[mar] ignored ' + what + ' from a page that is not on screen');
     }
@@ -2905,6 +2911,9 @@
   function deliverSub(tg, arg) {
     const msg = apply(tg, arg);
     if (tg && tg.__sharedDef) { sharedDispatch(tg.__sharedDef, msg); return; }
+    // The page under a presented route (ADR 0041): its own update, on the
+    // model its entry keeps, not the sheet's.
+    if (tg && tg.__pageIssuer) { deliverFrom(tg.__pageIssuer, msg); return; }
     if (currentDispatch) currentDispatch(msg);
   }
 
@@ -2999,17 +3008,30 @@
   // already holds Device.watch joins a source that is running.
   const activeSubs = new Map(); // key -> { key, src, handle, taggers: [fn], owners: [string] }
   // A page subscribes anew each time it is shown: navigation to it (push,
-  // replace, Back) or a fresh model in place. Only the page on screen listens,
-  // so the web's owner for a page is one showing of it, numbered here. A shared
-  // store subscribes once, for its life, under its own key.
+  // replace, Back) or a fresh model in place. The page on screen listens, and
+  // so does the page a presented route sits over (ADR 0041), so the web's
+  // owner for a page is one showing of it, numbered here, in one of two
+  // slots: on top, or beneath the sheet. The owner carries the page's key
+  // after a \u0001, which is what a state source records what it handed the
+  // page under (pageStateSeen). A shared store subscribes once, for its life,
+  // under its own key.
   let subPageKey = null;
   let subPageShowing = 0;
+  let subBaseKey = null;
   function pageSubOwner(key) {
     if (key !== subPageKey) { subPageKey = key; subPageShowing++; }
-    return 'page:' + subPageShowing;
+    return 'page:' + subPageShowing + '\u0001' + key;
+  }
+  let subBaseOwner = null;
+  function baseSubOwner(key) {
+    if (key !== subBaseKey) { subBaseKey = key; subPageShowing++; subBaseOwner = 'page:' + subPageShowing + '\u0001' + key; }
+    return subBaseOwner;
   }
   function isPageOwner(owner) {
     return typeof owner === 'string' && owner.startsWith('page:');
+  }
+  function ownerPageKey(owner) {
+    return owner.slice(owner.indexOf('\u0001') + 1);
   }
   // What each page was last handed by each state source, by page key and
   // source key, while it was on screen. A page shown again with the model it
@@ -3034,7 +3056,7 @@
   // subscriber, or a seed to the ones that joined.
   function deliverState(rec, taggers, owners, value) {
     for (const o of owners) {
-      if (isPageOwner(o)) pageStateSeen.set(subPageKey + '\u0000' + rec.key, value);
+      if (isPageOwner(o)) pageStateSeen.set(ownerPageKey(o) + '\u0000' + rec.key, value);
       else storeStateSeen.set(o + '\u0000' + rec.key, value);
     }
     for (const tg of taggers) deliverSub(tg, value);
@@ -3335,14 +3357,31 @@
   // put that badge on silent apps: click once anywhere in a CRUD app and
   // it claimed to be playing audio forever after. See armAudioUnlock's
   // caller in marRun.
+  //
+  // `audioWaking` is true from that tap until the browser has answered it.
+  // resume() is asynchronous: the context still reads 'suspended' while the
+  // tap's own handler runs, and that tap's sound (a button's click, the first
+  // jump) has every right to be heard. soundPlayNow lets a one-shot through
+  // while this is set, and drops one asked for while the context is stopped
+  // with nobody waking it.
   let audioUnlockArmed = false;
+  let audioWaking = false;
   function armAudioUnlock() {
     if (audioUnlockArmed || typeof document === 'undefined') return;
     audioUnlockArmed = true;
-    const wake = () => ensureAudio();
+    const wake = () => {
+      const ctx = ensureAudio();   // resumes it, inside the gesture
+      if (!ctx || ctx.state === 'running' || audioWaking) return;
+      audioWaking = true;
+      const done = () => { audioWaking = false; };
+      try { Promise.resolve(ctx.resume()).then(done, done); } catch (e) { done(); }
+    };
     document.addEventListener('pointerdown', wake);
     document.addEventListener('keydown', wake);
   }
+  // Exposed for tests: TestOneShotsWaitingForTheFirstTapDoNotPileUp drives the
+  // tap by calling the listener this installs on a fake document.
+  if (typeof globalThis !== 'undefined') globalThis.__marTestArmAudioUnlock = armAudioUnlock;
   // Does the loaded program reference the Sound module anywhere? Every
   // reference carries the module the same way whatever the node kind:
   // `module: ["Sound"]` on EQualified for Sound.play, on ECtor/PCtor for
@@ -3396,6 +3435,24 @@
       d[n - 1 - i] *= w;
     }
     return buf;
+  }
+  // Where in a noise clip a voice starts reading: a point drawn at random, so
+  // every voice reads a different stretch of noise. One clip serves every
+  // noise voice of the page, and voices reading the same samples sound as one:
+  // a crowd of hits (applause, footsteps, rain made of drops, a shaker in a
+  // groove) becomes one crack copied, and overlapping copies of one waveform
+  // comb-filter into a fixed, metallic ring (steady horizontal bands in a
+  // spectrogram), and two beds started together are one noise twice. iOS
+  // draws a fresh random value per sample for every voice, so there every hit
+  // is its own; the random start gives the web the same. The point stays clear of the clip's faded
+  // ends (makeNoiseLoop), so a hit neither starts in nor runs through the
+  // 4 ms ramps: `len` is how many seconds of clip the voice reads (its length
+  // times its rate). A voice that reads more than the clip holds starts just
+  // past the fade-in and wraps, like a bed.
+  function noiseStartOffset(buf, len) {
+    const edge = 0.01;
+    const room = (buf && buf.duration) - 2 * edge - len;
+    return room > 0 ? edge + Math.random() * room : edge;
   }
   function soundNoiseBuffer(ctx) {
     // Primary noise clip (~6.3s); also the front is reused for one-shot noise.
@@ -3579,7 +3636,7 @@
     if (dec > 0) g.gain.exponentialRampToValueAtTime(sus, t0 + atk + dec);  // decay
     g.gain.setValueAtTime(sus, t0 + Math.max(atk + dec, dur - rel));  // hold at level
     g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);           // release to silence
-    let node;
+    let node, noiseRead = 0;
     if (v.wave === 'Noise') {
       node = ctx.createBufferSource();
       node.buffer = soundNoiseBuffer(ctx);
@@ -3595,6 +3652,8 @@
       const nf = Math.max(1, v.freq || 440);
       const noiseRate = (f) => Math.max(0.05, Math.min(8, Math.max(1, f) / 440));
       node.playbackRate.setValueAtTime(noiseRate(nf), t0);
+      // how much of the clip this voice reads, at the fastest it runs
+      noiseRead = (dur + 0.03) * Math.max(noiseRate(nf), v.freq > 0 && v.endFreq ? noiseRate(v.endFreq) : 0) * (v.freq > 0 && v.detune ? Math.pow(2, Math.max(0, v.detune) / 1200) : 1);
       // Everything below is guarded on a REAL pitch having been asked for.
       // freq 0 is how every game in the repo writes noise, and it means "no
       // pitch": those keep the flat clip they always had, so every pitch word
@@ -3691,21 +3750,70 @@
     // that ramp on the front of every noise hit in every app, so a hit began at
     // exactly zero and took 4 ms to arrive. On a 55 ms hit that is the first 7%
     // of the note, up to 4.8 dB down, and iOS has no such taper -- the same
-    // explosion had a softer edge in the browser than on the phone. The offset
-    // costs nothing: one point of a 6.3 second clip of noise is as good as
-    // another.
-    if (v.wave === 'Noise') node.start(t0, 0.01); else node.start(t0);
+    // explosion had a softer edge in the browser than on the phone. And it
+    // starts at a DIFFERENT point each time (noiseStartOffset): one point of
+    // the clip is as good as another for one hit, and the same point for
+    // every hit made every hit the same.
+    if (v.wave === 'Noise') node.start(t0, noiseStartOffset(node.buffer, noiseRead)); else node.start(t0);
     node.stop(t0 + dur + 0.03);
   }
   // This one DOES skip while muted, unlike the three persistent sources: a
   // one-shot has no future to be resumed into, so not creating nodes nobody can
   // hear is free and correct.
+  //
+  // For the same reason it skips while the context is stopped (not 'running')
+  // and no tap is waking it (audioWaking, armAudioUnlock). Before the page's
+  // first tap or key the browsers keep a new AudioContext suspended, and a
+  // suspended context's clock does not move: every one-shot booked then landed
+  // on the same frozen `currentTime + 0.02`, and the first tap let the whole
+  // pile go at once. Measured on a game's title screen, whose music is one
+  // Sound.play a beat: 78 notes in one chord after five seconds of waiting,
+  // more the longer the player looked at the screen. iOS (and Safari's
+  // 'interrupted' state, a call coming in) piled up the same way. The loop
+  // needs no such guard: it books only to its horizon past `currentTime`, so a
+  // frozen clock books nothing more. iOS native has no autoplay lock to wait for.
   function soundPlayNow(snd) {
     const ctx = ensureAudio();
     if (!ctx || soundMuted || !snd || !snd.voices) return;
+    if (ctx.state !== 'running' && !audioWaking) return;
     const at = ctx.currentTime + 0.02;
-    for (const v of snd.voices) scheduleVoice(ctx, v, at);
+    const bus = oneShotBus(ctx);
+    for (const v of snd.voices) scheduleVoice(ctx, v, at, bus);
   }
+  // Sound.fadeOut (ADR 0042). A one-shot is fire-and-forget: once booked, its
+  // nodes belong to the audio thread, and nothing could quiet a note already
+  // sounding. A game's music played a step at a time with Sound.play went on
+  // ringing over the next screen's, up to 0.8 s of it, measured. So the
+  // one-shots go through a bus of their own, between them and the master: a
+  // fade ramps that bus down and lets it go, and the next one-shot opens a
+  // fresh bus at full level. Only Sound.play's sounds are on it: a loop, a
+  // once, a held voice and a glide have their own lives (their subscription
+  // ends them, with a fade of its own), and the master is the person's.
+  let oneShotBusNode = null;
+  function oneShotBus(ctx) {
+    if (!oneShotBusNode) {
+      oneShotBusNode = ctx.createGain();
+      oneShotBusNode.gain.value = 1;
+      oneShotBusNode.connect(masterGain);
+    }
+    return oneShotBusNode;
+  }
+  function soundFadeOutNow(ms) {
+    const bus = oneShotBusNode;
+    oneShotBusNode = null;
+    if (!bus || !audioCtx) return;
+    // At least 5 ms, a ramp: cutting a waveform mid-cycle clicks.
+    const secs = Math.max(5, ms) / 1000;
+    const t = audioCtx.currentTime;
+    try {
+      bus.gain.cancelScheduledValues(t);
+      bus.gain.setValueAtTime(1, t);
+      bus.gain.linearRampToValueAtTime(0, t + secs);
+    } catch (e) {}
+    // Off the graph once silent, with whatever it still held.
+    setTimeout(() => { try { bus.disconnect(); } catch (e) {} }, Math.max(5, ms) + 100);
+  }
+  if (typeof globalThis !== 'undefined') globalThis.__marTestFadeOut = soundFadeOutNow;
   // Exposed for tests. scheduleVoice is the unit: hand it a voice, a start time
   // and a destination of your own and it builds exactly what the browser would
   // be given, which is what the playback conformance driver reads back. See
@@ -3790,7 +3898,9 @@
         nb.loop = true;
         nb.playbackRate.value = 0.87;   // detune the 2nd layer so it can never lock to the 1st
         nb.connect(nmix);
-        nb.start(at);
+        // each layer from a random point of its clip, so two beds started
+        // together are two different washes (noiseStartOffset)
+        nb.start(at, noiseStartOffset(nb.buffer, 0));
         extra.push(nb);
       } else {
         node = ctx.createOscillator();
@@ -3810,7 +3920,7 @@
         }
         node.connect(soundFilterChain(ctx, v, tremHead(v, at, g, extra)));
       }
-      node.start(at);
+      if (v.wave === 'Noise') node.start(at, noiseStartOffset(node.buffer, 0)); else node.start(at);
       // `_peak` and `_attackEnd` exist for soundGlideTo, and they are not
       // bookkeeping: they are what keeps it from destroying this envelope.
       // Without `_peak`, its "did the level change?" guard read undefined on the
@@ -4194,6 +4304,10 @@
     // seedSub). NOT clock: input keeps flowing during time-travel inspection.
     keyboardWatch: {
       reportsState: true,
+      // Input goes to the screen the person is using: never to the page a
+      // presented route sits over (ADR 0041), or typing a name in the sheet
+      // would also press keys in the game behind it.
+      input: true,
       start: (g, fire) => {
         const h = { fire };
         kbWatchFires.add(fire);
@@ -4210,6 +4324,7 @@
     // seedSub). NOT clock: input flows during time-travel.
     gamepadWatch: {
       reportsState: true,
+      input: true,   // see keyboardWatch
       start: (g, fire) => {
         const h = { fire, stopped: false };
         padWatchAdd(fire);
@@ -4387,7 +4502,7 @@
         const value = subSources[rec.src].read();
         const unchanged = (o) => {
           const seen = isPageOwner(o)
-            ? pageStateSeen.get(subPageKey + '\u0000' + rec.key)
+            ? pageStateSeen.get(ownerPageKey(o) + '\u0000' + rec.key)
             : storeStateSeen.get(o + '\u0000' + rec.key);
           return seen !== undefined && eqValues(seen, value);
         };
@@ -7374,6 +7489,15 @@
     // budgeted against. The safe value should not be an odd number.
     const soundMasterImpl = native(1, ([n]) => VEffect(() => { soundMasterLevel = Math.max(0, Math.min(100, (n && n.n) || 0)) / 100 * 0.35; applyMaster(); return VUnit(); }, 'soundMaster'));
     def('soundMaster', soundMasterImpl); def('Sound.master', soundMasterImpl);
+    // fadeOut : Int -> Cmd msg  (ms). The Sound.play sounds still sounding fade
+    // to silence over `ms`; the ones played after it are heard as always. A
+    // page that is not on top cannot quiet the one that is (refusedFromCovered,
+    // the page under a sheet included: it fades the sheet's sounds too).
+    const soundFadeOutImpl = native(1, ([n]) => VEffect(() => {
+      if (!refusedFromCovered('Sound.fadeOut')) soundFadeOutNow(Math.max(0, (n && n.n) || 0));
+      return VUnit();
+    }, 'soundFadeOut'));
+    def('soundFadeOut', soundFadeOutImpl); def('Sound.fadeOut', soundFadeOutImpl);
     // Note helpers: Sound.<name> octave -> Hz (equal temperament, A4 = 440). The
     // arg to mkPitch is the semitone above C. Kills the magic-Hz table for melodies.
     // (Defs are written as string literals, not a loop, so the drift test sees them.)
@@ -12686,6 +12810,16 @@
     const a = view.attrs && view.attrs.find(a => a.name === 'open');
     return !!(a && a.value && a.value.b);
   }
+  // Whether a view shows a UI.sheet open or a UI.confirm. Drawing one opens
+  // an overlay with a history entry of its own, whose messages go to the
+  // screen on top: see paintBeneath, which does not draw such a view.
+  function opensAnOverlay(view) {
+    if (!view || view.k !== 'V') return false;
+    if (view.tag === 'confirmDialog') return true;
+    if (view.tag === 'sheet' && sheetIsOpen(view)) return true;
+    for (const c of view.children) if (opensAnOverlay(c)) return true;
+    return false;
+  }
   function sheetOutlet(view) {
     const a = view.attrs && view.attrs.find(a => a.name === 'outlet');
     return a && a.value && typeof a.value.s === 'string' ? a.value.s : '';
@@ -13608,6 +13742,7 @@
           // it their state whatever it was last handed (pageSubOwner,
           // pageStateSeen).
           if (key === subPageKey) subPageKey = null;
+          if (key === subBaseKey) subBaseKey = null;
           forgetPageStates(key);
         },
         initWith: (user, params) => initWith(user, params, entry.activeKey),
@@ -13800,6 +13935,8 @@
     // A presented route (Page.sheet) paints into an overlay while the
     // page it was reached from stays untouched in #mar-root.
     let coveredKey = null;     // page left painted UNDERNEATH the presentation
+    let coveredIssuer = null;  // and its issuer: still running (ADR 0041)
+    let lastTopIssuer = null;  // the page last drawn on top, which a presentation covers
     let presentedKey = null;   // route currently painted in the overlay
     let presentedDOM = null;   // its root node, kept for patching
     let presentedHost = null;  // the .mar-sheet-backdrop we own
@@ -14029,6 +14166,8 @@
       presentedKey = null;
       presentedDOM = null;
       coveredKey = null;
+      coveredIssuer = null;
+      subBaseKey = null;
       const host = presentedHost;
       presentedHost = null;
       if (!host) return;
@@ -14059,7 +14198,73 @@
 
     // What the page on screen and every store ask for now, each item stamped
     // with its subscriber.
-    function desiredSubsFor(pg) {
+    // The page a presented route sits over keeps listening (ADR 0041): its
+    // clock, the device, its sound, everything but input, which is the
+    // sheet's. Its items are read from the model its entry keeps, and each
+    // tagger is wrapped to carry it, so a message reaches its own update and
+    // not the sheet's (deliverSub), as a shared store's does.
+    function beneathSubItems(issuer) {
+      const bpg = lookupPageForFrame(issuer.key);
+      if (!bpg || !bpg.subscriptions) return [];
+      const model = bpg.modelAt(issuer.key);
+      if (model === undefined) return [];
+      let f = bpg.subscriptions;
+      if (bpg.isProtected) f = apply(f, getUser());
+      if (bpg.isDynamic) f = apply(f, issuer.params);
+      const sub = apply(f, model);
+      if (!sub || !sub.items) return [];
+      const owner = baseSubOwner(issuer.key);
+      return sub.items
+        .filter((it) => !subSources[it.src].input)
+        .map((it) => {
+          if (!it.tagger) return Object.assign({}, it, { owner });
+          const routed = native(1, ([v]) => apply(it.tagger, v));
+          routed.__pageIssuer = issuer;
+          return Object.assign({}, it, { tagger: routed, owner });
+        });
+    }
+    // The page the presented route on top sits over, while it is presented
+    // (ADR 0041): the one painted in #mar-root under the sheet, or null.
+    // Known before render decides `presenting` (which comes after the
+    // subscriptions), so a presentation's first render already keeps the page
+    // listening, and its timers and its music never stop to start again.
+    function beneathOf(pg) {
+      if (!pg || !pg.isSheet) return null;
+      if (coveredIssuer) return coveredIssuer;
+      if (mounted != null && drawnPath !== pg.activeKey && lastTopIssuer && lastTopIssuer.key === drawnPath) return lastTopIssuer;
+      return null;
+    }
+    // It keeps drawing behind the sheet, patched in #mar-root like any
+    // re-render. Unless its view would open a UI.sheet or a confirm: those
+    // push a history entry of their own and send their messages to the screen
+    // on top, so they would land on the route above it. Such a page waits, as
+    // a covered page does, and draws when it is on top again.
+    function paintBeneath() {
+      const b = coveredIssuer;
+      if (!b || mounted == null || drawnPath !== b.key) return;
+      const bpg = lookupPageForFrame(b.key);
+      if (!bpg) return;
+      const model = bpg.modelAt(b.key);
+      if (model === undefined) return;
+      let f = bpg.view;
+      if (bpg.isProtected) f = apply(f, getUser());
+      if (bpg.isDynamic) f = apply(f, b.params);
+      const v = apply(f, model);
+      if (opensAnOverlay(v)) return;
+      mounted = patchDOM(mounted, v);
+      syncCanvasRootClass();
+    }
+    // A message to it repaints it and lets its subscriptions follow its
+    // model: once, after the messages of the moment (a burst of ticks draws
+    // one frame).
+    let beneathRenderQueued = false;
+    function scheduleBeneathRender() {
+      if (beneathRenderQueued) return;
+      beneathRenderQueued = true;
+      const go = () => { beneathRenderQueued = false; if (presentedKey !== null) render(); };
+      if (typeof queueMicrotask !== 'undefined') queueMicrotask(go); else setTimeout(go, 0);
+    }
+    function desiredSubsFor(pg, beneath) {
       let desiredSub = pg.subscriptions ? apply(applyExtras(pg, pg.subscriptions), pg.model) : null;
       // Stamp the page's items with this showing of the page (pageSubOwner).
       // Copies, never in place: a top-level `subs = Device.watch Got` is one
@@ -14067,6 +14272,13 @@
       const pageOwner = pageSubOwner(pg.activeKey);
       if (desiredSub && desiredSub.items && desiredSub.items.length) {
         desiredSub = { k: 'SUB', items: desiredSub.items.map((it) => Object.assign({}, it, { owner: pageOwner })) };
+      }
+      if (beneath) {
+        const under = beneathSubItems(beneath);
+        if (under.length) {
+          const own = (desiredSub && desiredSub.items) ? desiredSub.items : [];
+          desiredSub = { k: 'SUB', items: own.concat(under) };
+        }
       }
       // Shared subs belong to the STORE, not the screen, so they join every
       // render's desired set instead of starting and stopping with the page.
@@ -14311,7 +14523,7 @@
         reconcileSubs(null);
         if (!(preservedTimeTravel && preservedTimeTravel.traveling)) throw haltedFailure;
       } else {
-        reconcileSubs(desiredSubsFor(pg));
+        reconcileSubs(desiredSubsFor(pg, beneathOf(pg)));
       }
       // A failure this page's update had while it was covered shows now that
       // the page is on screen (see pendingPageErrors).
@@ -14359,7 +14571,11 @@
       // ordinary full-screen page. Same URL, same model, whole screen.
       const presenting = viewPg.isSheet
         && (coveredKey !== null || (mounted != null && drawnPath !== viewPg.activeKey));
-      if (presenting && coveredKey === null) coveredKey = drawnPath;
+      if (presenting && coveredKey === null) {
+        coveredKey = drawnPath;
+        coveredIssuer = (lastTopIssuer && lastTopIssuer.key === drawnPath) ? lastTopIssuer : null;
+      }
+      if (!presenting && !isTraveling) lastTopIssuer = issuerFor(pg);
       if (!presenting && presentedKey !== null) {
         closePresented();
         // The covered page is the live one again. Normally the DOM swap
@@ -14372,6 +14588,7 @@
 
       if (presenting) {
         paintPresented(viewPg, viewVal);
+        if (!isTraveling) paintBeneath();
         // Advance the same nav bookkeeping the swap advances. Skipping it
         // would leave lastSeenNavDepth at the covered page's depth, so
         // the dismissal would read as 'none' instead of 'back', and the
@@ -14797,6 +15014,7 @@
       // A fresh model is a new showing of the page, handed the state whatever
       // it was last handed (pageSubOwner, pageStateSeen).
       subPageKey = null;
+      subBaseKey = null;
       forgetPageStates(pg.activeKey);
       // Allow the init effect to fire again on the next render path:
       // mountPages gates it via initEffectsRun (keyed on activeKey so
@@ -15449,7 +15667,9 @@
     issuerIsCovered = (issuer) => {
       if (!issuer || !issuer.key) return false;
       const top = currentPage();
-      return !(top && top.activeKey === issuer.key);
+      if (top && top.activeKey === issuer.key) return false;
+      if (presentedKey !== null && coveredIssuer && coveredIssuer.key === issuer.key) return 'beneath';
+      return true;
     };
     pageDeliverHook = (issuer, msg) => {
       // A result for the page that failed to draw is refused like any other
@@ -15499,11 +15719,12 @@
         recordTimeTravelFrame({ msg, prevModel, nextModel: out.model, hadEffect,
           pagePath: issuer.key, offscreen: true, time: Date.now() });
       }
-      // Not repainted, even under a presented route where it shows: a page
-      // that is not on top does not change the screen. Its view could open
-      // a UI.sheet or a confirm whose history entry and messages would land
-      // on the route above it. It shows its model when it is on top again.
       runEffectAs(issuer, out.effect);
+      // The page under a presented route draws behind it (ADR 0041; see
+      // paintBeneath for the view it does not draw). Any other page that is
+      // not on top does not change the screen: it shows its model when it is
+      // on top again.
+      if (presentedKey !== null && coveredIssuer && coveredIssuer.key === issuer.key) scheduleBeneathRender();
     };
 
     // Stamp marDepth: 0 onto the initial history entry so every

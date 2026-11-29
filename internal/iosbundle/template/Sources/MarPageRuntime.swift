@@ -388,10 +388,11 @@ final class PageRuntime {
     }
 
     /// Called when the page appears on screen. Fires the init Effect the
-    /// first time; the page's subscriptions run while it is the page on top
-    /// (MarSubscriptions). Nothing here decides where async results go: each
-    /// effect carries its issuer (runEffect), so a SwiftUI re-mount of a
-    /// covered page cannot take another page's result.
+    /// first time; the page's subscriptions run while it is the page on top,
+    /// or the page a sheet is presented over (MarSubscriptions). Nothing here
+    /// decides where async results go: each effect carries its issuer
+    /// (runEffect), so a SwiftUI re-mount of a covered page cannot take
+    /// another page's result.
     func mount() {
         mounted = true
         // One line per screen that comes up, naming what it drew. "mounted
@@ -464,10 +465,12 @@ final class PageRuntime {
                 lastErrorSite = nil
             }
             runEffect(eff)
-            // Only the page on top subscribes: a covered page's result must
-            // not start a timer or a sound loop behind the screen the person
-            // is looking at. It catches up when it is on top again.
-            if mounted && isOnTop { MarSubscriptions.shared.refresh() }
+            // The page on top subscribes, and so does the page a sheet is
+            // presented over (ADR 0041), whose clock and sound go on behind
+            // the sheet. A page a push covers, or a sheet under another sheet,
+            // must not start a timer or a sound loop behind the screen the
+            // person is looking at: it catches up when it is shown again.
+            if mounted && (isOnTop || isBeneath) { MarSubscriptions.shared.refresh() }
         } catch {
             record("update", .dispatch, error.localizedDescription)
         }
@@ -503,10 +506,12 @@ final class PageRuntime {
     // MARK: - Subscriptions
 
     /// What this page subscribes to now: `subscriptions` applied to the model.
-    /// MarSubscriptions runs these while the page is on top. A failure means
-    /// this page cannot be shown, as when its view fails (ADR 0020): it is the
-    /// same function of the same model on every screen it draws, and the web
-    /// draws a screen only with its subscriptions. It subscribes to nothing.
+    /// MarSubscriptions runs these while the page is on top, and all but the
+    /// keyboard and the gamepad while a sheet is presented over it. A failure
+    /// means this page cannot be shown, as when its view fails (ADR 0020): it
+    /// is the same function of the same model on every screen it draws, and
+    /// the web draws a screen only with its subscriptions. It subscribes to
+    /// nothing.
     func subscriptionItems() -> [MarValue] {
         do {
             let applied = try PageRuntime.applyExtras(subscriptionsFn, user: user, params: params)
@@ -519,9 +524,11 @@ final class PageRuntime {
     }
 
     /// What the page was last handed by each state source, by source key,
-    /// while it was on top. A page shown again with the model it had is handed
-    /// the state only if it changed while the page was covered, as if it had
-    /// kept listening. Mirrors pageStateSeen in runtime.js.
+    /// while it was listening: on top, or beneath a sheet. A page shown again
+    /// with the model it had is handed the state only if it changed while the
+    /// page was covered, as if it had kept listening. The page under a sheet
+    /// that closes did keep listening, so it already has the state and is
+    /// handed nothing. Mirrors pageStateSeen in runtime.js.
     /// A developer's reload forgets it (MarSubscriptions.restart), as the
     /// web's hot reload does.
     @ObservationIgnored private var pageStateSeen: [String: MarValue] = [:]
@@ -561,15 +568,25 @@ final class PageRuntime {
         return AppContext.shared.stack.last?.id == entry
     }
 
+    /// Whether this page is the one the presented routes on top of the stack
+    /// sit over (AppContext.beneathEntry, ADR 0041): on screen behind the
+    /// sheet, and still running.
+    var isBeneath: Bool {
+        guard let entry else { return false }
+        return AppContext.shared.beneathEntry == entry
+    }
+
     /// Run an effect, ignoring its synchronous return value (we use
     /// effects only for side-effect dispatch). This page is the issuer for
     /// the whole run: an async builtin captures it (MarDispatcher.replyTo)
-    /// and its result comes back here through `deliver`. Whether it is
-    /// covered is decided once, here, for the whole run.
+    /// and its result comes back here through `deliver`. Where it is, on
+    /// top, beneath a sheet or covered, is decided once, here, for the
+    /// whole run.
     private func runEffect(_ v: MarValue) {
         guard case .effect(let eff) = v else { return }
+        let showing: MarDispatcher.Showing = isOnTop ? .onTop : (isBeneath ? .beneath : .covered)
         do {
-            _ = try MarDispatcher.shared.issuing({ [weak self] msg in self?.deliver(msg) }, covered: !isOnTop) {
+            _ = try MarDispatcher.shared.issuing({ [weak self] msg in self?.deliver(msg) }, showing: showing) {
                 try eff.run()
             }
         } catch {

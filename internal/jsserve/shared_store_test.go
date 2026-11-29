@@ -380,7 +380,7 @@ process.stdout.write('assigned=' + assigned + ' shows-ops=' + /ops/.test(screenT
 // parity.StoreLifeSource, the same string as TestAStoreLivesAsLongAsTheAppOnIOS:
 // a store watching the device is handed it once whatever pages come and go, a
 // store a page only writes to still runs its init Cmd after the first render,
-// and a page a sheet covers stops listening.
+// and the page a sheet is presented over keeps listening (ADR 0041).
 func TestAStoreLivesAsLongAsTheApp(t *testing.T) {
 	program, err := parity.Compile(parity.StoreLifeSource, SerializeModule)
 	if err != nil {
@@ -423,7 +423,7 @@ process.exit(0);
 	if err != nil {
 		t.Fatalf("node run: %v", err)
 	}
-	want := "c:C=101 p:P=0 back-c:C=101 c-again:C=101 b:B=2 t-under-sheet:frozen"
+	want := "c:C=101 p:P=0 back-c:C=101 c-again:C=101 b:B=2 t-under-sheet:ticking"
 	if got != want {
 		t.Fatalf("a store or a covered page lives differently than it should.\n got: %s\nwant: %s\n\n"+
 			"C=100 → the store a page only writes to never ran its init Cmd.", got, want)

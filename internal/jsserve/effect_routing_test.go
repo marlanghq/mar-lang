@@ -146,8 +146,8 @@ history.back(); await flush(); note('back-a');
 	}
 }
 
-// The page under a presented route gets its result but does not change the
-// screen while it is covered: it shows the result when the route closes.
+// The page under a presented route gets its result and draws it behind the
+// sheet (ADR 0041), and the sheet does not get it.
 func TestAPageUnderASheetGetsItsResult(t *testing.T) {
 	got := runRouting(t, routingTwoPages, routingScript(`
 await flush(); note('mount');
@@ -157,7 +157,7 @@ release(0, 7); await flush();
 seen.push('released[root=' + shown() + ' sheet=' + (sheetText().match(/S \d+/) || ['-'])[0] + ']');
 history.back(); await flush(); note('dismissed');
 `))
-	want := "mount[A loading] sheet[root=A loading sheet=S 0] released[root=A loading sheet=S 0] dismissed[A loaded 7]"
+	want := "mount[A loading] sheet[root=A loading sheet=S 0] released[root=A loaded 7 sheet=S 0] dismissed[A loaded 7]"
 	if got != want {
 		t.Fatalf("the page under a sheet did not get its result, or the sheet got it.\n got: %s\nwant: %s", got, want)
 	}
@@ -633,8 +633,8 @@ process.stdout.write(seen.join(' '));
 }
 
 // parity.RouteSource's route-sheet-subs, the same string as on the phone: the
-// value R asked for arrives while the sheet covers it, and R's timer starts
-// when the sheet closes.
+// value R asked for arrives while the sheet is over it, and R's timer starts
+// right then, behind the sheet (ADR 0041), and R draws it there.
 func TestRouteSourceSheetSubsOnTheWeb(t *testing.T) {
 	got := runRouting(t, parity.RouteSource, `
 const fs = require('fs');
@@ -658,9 +658,9 @@ process.stdout.write(seen.join(' '));
 process.exit(0);
 })().catch((e) => process.stdout.write('THREW ' + e.stack));
 `)
-	want := "on-r:R=0 covered:R=0 closed:R=1"
+	want := "on-r:R=0 covered:R=1 closed:R=1"
 	if got != want {
-		t.Fatalf("a covered page's subscriptions did not wait for it to be shown.\n got: %s\nwant: %s", got, want)
+		t.Fatalf("the page under a sheet stopped listening, or did not draw what it heard.\n got: %s\nwant: %s", got, want)
 	}
 }
 

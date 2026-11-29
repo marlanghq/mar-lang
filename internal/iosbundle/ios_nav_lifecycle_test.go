@@ -544,7 +544,7 @@ func tailLines(s string, n int) string {
 // parity.StoreLifeSource against the string TestAStoreLivesAsLongAsTheApp
 // holds the web to: a store watching the device is handed it once whatever
 // pages come and go, a store a page only writes to still runs its init Cmd, and
-// a page a sheet covers stops listening.
+// the page a sheet is presented over keeps listening (ADR 0041).
 func TestAStoreLivesAsLongAsTheAppOnIOS(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds an iOS app and drives a simulator")
@@ -560,13 +560,13 @@ func TestAStoreLivesAsLongAsTheAppOnIOS(t *testing.T) {
 		t.Skip(buildLifeHostOnce.skip)
 	}
 	got := runNavScript(t, buildLifeHostOnce.host, "store-life")
-	want := "c:C=101 p:P=0 back-c:C=101 c-again:C=101 b:B=2 t-under-sheet:frozen"
+	want := "c:C=101 p:P=0 back-c:C=101 c-again:C=101 b:B=2 t-under-sheet:ticking"
 	if got != want {
 		t.Fatalf("a store or a covered page lives differently from the web.\n got: %s\nwant: %s\n\n"+
 			"C=100           → the store a page only writes to never ran its init Cmd.\n"+
 			"back-c:C=201    → the store stopped listening while a plain page was on top, and was handed the device again.\n"+
 			"b:B=1           → a page watching the device through two taggers was handed it once.\n"+
-			"t-under-sheet:ticking → the page under the sheet kept listening.", got, want)
+			"t-under-sheet:frozen → the page under the sheet stopped listening.", got, want)
 	}
 }
 
@@ -654,10 +654,11 @@ func TestAHeldSoundOfTwoOwnersPlaysTheFirstOnIOS(t *testing.T) {
 	}
 }
 
-// parity.DeviceSource against the string TestDarkModeReachesADeviceWatcher holds
-// the web to: the system appearance turning dark while the app runs hands the
-// page watching the device a new record once. The simulator starts light and
-// gets back the appearance it had.
+// parity.DeviceSource against the strings TestDarkModeReachesADeviceWatcher and
+// TestDarkModeReachesThePageUnderASheet hold the web to: the system appearance
+// turning dark while the app runs hands the page watching the device a new
+// record once, on top or beneath a sheet. The simulator starts light for each
+// run and gets back the appearance it had.
 func TestDarkModeReachesADeviceWatcherOnIOS(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds an iOS app and drives a simulator")
@@ -693,6 +694,22 @@ func TestDarkModeReachesADeviceWatcherOnIOS(t *testing.T) {
 	if got != want {
 		t.Fatalf("dark mode reached a device watcher differently from the web.\n got: %s\nwant: %s\n\n"+
 			"dark:N=1 M=0 → the appearance changed and the device record was never handed again.", got, want)
+	}
+
+	// TestDarkModeReachesThePageUnderASheet's string: N keeps watching behind
+	// the sheet S (ADR 0041), is handed the dark record there once, and is
+	// handed nothing more when S closes.
+	appearance("light")
+	under := runNavScriptAsking(t, host, "device-dark-sheet", func(what string) {
+		if mode, ok := strings.CutPrefix(what, "appearance "); ok {
+			appearance(mode)
+		}
+	})
+	wantUnder := "start:N=1 M=0 dark-under-sheet:N=2 M=1 closed:N=2 M=1"
+	if under != wantUnder {
+		t.Fatalf("the page under a sheet missed the device, or was handed it twice.\n got: %s\nwant: %s\n\n"+
+			"dark-under-sheet:N=1 M=0 → N stopped watching while the sheet was up.\n"+
+			"closed:N=3 M=1           → closing the sheet handed N the record it already had.", under, wantUnder)
 	}
 }
 

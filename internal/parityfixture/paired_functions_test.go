@@ -80,21 +80,25 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// constructor one kind.
 	//
 	// `isPageOwner` (browser and phone) came just before: whether a subscription
-	// belongs to a showing of the page on top rather than to a store. The two
-	// clients run one reconciler for the page on top and every store, and
-	// this is how each tells whose message it is and whose state seen to
-	// check. What compares them is behaviour: parity.StoreLifeSource and
-	// parity.SubsSource run the same scripts with the same expected strings
-	// on both clients (internal/jsserve shared_store_test.go and
-	// sub_seed_test.go, internal/iosbundle ios_nav_lifecycle_test.go and
-	// ios_sub_seed_test.go).
+	// belongs to a showing of a page (the page on top, or the page a sheet is
+	// presented over, ADR 0041) rather than to a store. The two clients run
+	// one reconciler for those pages and every store, and this is how each
+	// tells whose message it is and whose state seen to check. What compares
+	// them is behaviour: parity.StoreLifeSource and parity.SubsSource run the
+	// same scripts with the same expected strings on both clients
+	// (internal/jsserve shared_store_test.go and sub_seed_test.go,
+	// internal/iosbundle ios_nav_lifecycle_test.go and ios_sub_seed_test.go).
 	//
 	// `refusedFromCovered` (browser and phone) came just before: a page that is
-	// not on screen does not navigate or play sound. What compares the two is
-	// behaviour: parity.RouteSource's route-batch script, in which a covered
-	// page asks to navigate, with the same expected string in
-	// internal/jsserve/effect_routing_test.go and
-	// internal/iosbundle/ios_route_test.go.
+	// not on screen does not navigate or play sound, and the page a sheet is
+	// presented over plays its sound but does not navigate (ADR 0041). What
+	// compares the two is behaviour: parity.RouteSource's route-batch script,
+	// in which a covered page asks to navigate, with the same expected string
+	// in internal/jsserve/effect_routing_test.go and
+	// internal/iosbundle/ios_route_test.go, and parity.BeneathSource, in which
+	// the page beneath a sheet asks for a sound and a push, with the same
+	// expected strings in internal/jsserve/sheet_beneath_test.go and
+	// internal/iosbundle/ios_sheet_beneath_test.go.
 	//
 	// `deliverState` (browser and phone) came just before: every delivery of a
 	// state source (Device, Keyboard, Gamepad) goes through it, a change to

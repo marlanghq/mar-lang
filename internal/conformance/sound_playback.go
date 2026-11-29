@@ -186,9 +186,12 @@ g.clearInterval = () => {};
 // way. A gain that feeds a ChannelMerger is the PAN pair and is skipped.
 // The noise clip carries an amplitude envelope of its own, and it is not in any
 // gain node: makeNoiseLoop tapers the first and last 4 ms of the buffer to hide
-// the seam where the loop wraps, and a one-shot noise voice starts at buffer
-// offset 0, so every noise hit fades in over those 4 ms. It is deterministic and
-// it is part of what multiplies the source, so it belongs in this answer.
+// the seam where the loop wraps. Every noise voice starts past that fade, at a
+// point of the clip drawn at random (runtime.js noiseStartOffset; with this
+// driver's buffers, which have no duration, the draw falls back to just past
+// the fade), so in practice this is 1; it stays here because it is part of
+// what multiplies the source, and a start that lands in the fade shows up in
+// this answer.
 function clipTaper(src, t) {
   if (src.kind !== 'src' || src._startAt == null) return 1;
   const sr = 48000;

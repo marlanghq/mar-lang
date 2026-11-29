@@ -63,6 +63,35 @@ final class AppContext {
     /// result is delivered or dropped.
     func holds(_ id: Int) -> Bool { stack.contains { $0.id == id } }
 
+    /// The program's pages, decoded: the route table the shell presents and
+    /// pushes by. Set with every program load (AppViewModel), so the runtime,
+    /// which has no view of the shell, can tell which routes are presented.
+    @ObservationIgnored var routes: [DecodedPage] = []
+
+    /// Where the run of presented routes (Page.sheet) at the top of `stack`
+    /// starts: the index of its first entry, or `stack.count` when the top is
+    /// an ordinary page. Never 0: a sheet route at the root has nothing to be
+    /// presented over, and is shown as a page. One answer for the shell, which
+    /// presents what is above it, and for the runtime, which keeps running
+    /// the page below it (beneathEntry).
+    static func presentedStart(_ stack: [NavEntry], _ pages: [DecodedPage]) -> Int {
+        var start = stack.count
+        while start > 1, pages.isSheetRoute(stack[start - 1].path) { start -= 1 }
+        return start
+    }
+
+    /// The entry the presented routes on top of the stack sit over, or nil
+    /// when the top is an ordinary page. Its page is still on screen behind
+    /// the sheet and keeps running (ADR 0041): its clock, the device and its
+    /// sound go on, its results draw there, and its Sound.play plays. It does
+    /// not navigate, and the keyboard and the gamepad are the sheet's. A sheet
+    /// under another sheet is not this entry: it is covered, as a page under a
+    /// push is.
+    var beneathEntry: Int? {
+        let start = Self.presentedStart(stack, routes)
+        return start < stack.count ? stack[start - 1].id : nil
+    }
+
     /// A whole new stack, every entry fresh.
     func setStack(_ paths: [String]) { stack = paths.map(mint) }
 

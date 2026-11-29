@@ -661,6 +661,70 @@ process.stdout.write(['zero=' + spanOf(0), 'five=' + spanOf(5), 'fifty=' + spanO
 	}
 }
 
+// Every noise voice reads its OWN stretch of the noise clip. One clip serves the
+// whole page, and hits reading the same samples are one hit copied: a crowd of
+// claps becomes one clap, and the copies comb-filter into a fixed, metallic
+// ring (steady horizontal bands in a spectrogram). iOS draws a fresh random
+// value per sample per voice, so every hit there is its own. Pinned here: twenty hits in a row all
+// start at different points; every start, short, long or fast (a pitched clip
+// is read up to 8x), leaves the voice's whole read clear of the clip's faded
+// ends; and two beds started together are four different layers.
+func TestEachNoiseVoiceReadsItsOwnNoise(t *testing.T) {
+	got := runSoundDriverSrc(t, soundShapingSrc, `
+const fs = require('fs');
+const g = globalThis;
+const starts = [];
+const param = () => ({ value: 0, setValueAtTime() { return this; }, setTargetAtTime() { return this; },
+  cancelScheduledValues() { return this; }, linearRampToValueAtTime() { return this; },
+  exponentialRampToValueAtTime() { return this; } });
+const mk = (kind, extra = {}) => Object.assign({ kind, connect(d) { return d; }, disconnect() {},
+  start(t, off) { if (kind === 'src') starts.push({ off: off || 0, buf: this.buffer }); }, stop() {} }, extra);
+const ctx = {
+  currentTime: 0, sampleRate: 48000, state: 'running', destination: {}, resume() {},
+  createGain: () => mk('gain', { gain: param() }),
+  createOscillator: () => mk('osc', { frequency: param(), detune: param(), type: '' }),
+  createBufferSource: () => mk('src', { playbackRate: param(), detune: param(), buffer: null, loop: false }),
+  createBiquadFilter: () => mk('biquad', { frequency: param(), Q: param(), type: '' }),
+  createBuffer: (c, n, sr) => ({ length: n, duration: n / sr, getChannelData: () => new Float32Array(n) }),
+  createPeriodicWave: () => ({}), createChannelMerger: () => mk('merge'),
+  createWaveShaper: () => mk('shaper', { curve: null, oversample: '' }),
+  createDynamicsCompressor: () => mk('comp', { threshold: param(), knee: param(), ratio: param(), attack: param(), release: param() }),
+};
+g.window = { AudioContext: function () { return ctx; } };
+g.setInterval = () => 1; g.clearInterval = () => {};
+(0, eval)(fs.readFileSync(process.argv[2], 'utf8'));
+
+const N = (ms, freq) => ({ wave: 'Noise', freq: freq || 0, ms, delayMs: 0, endFreq: 0, holdMs: 0, volume: 60,
+  duty: 0, vibDepth: 0, vibRate: 0, arp: null, lowCut: 0, highCut: 0,
+  attack: 0, release: 0, decay: 0, sustain: 100, detune: 0, pan: 0 });
+// clear of both faded ends for the whole read (the voice's span and its 30 ms tail, at its rate)
+const clear = (h, read) => h.off >= 0.01 && h.off + read <= h.buf.duration - 0.01 + 1e-9;
+
+for (let i = 0; i < 20; i++) g.__marTestScheduleVoice(ctx, N(24), i * 0.25, ctx.createGain());
+const hits = starts.splice(0);
+const distinct = new Set(hits.map((h) => h.off.toFixed(6))).size === 20;
+const inside = hits.every((h) => clear(h, 0.024 + 0.03));
+
+g.__marTestScheduleVoice(ctx, N(5000), 0, ctx.createGain());
+g.__marTestScheduleVoice(ctx, N(600, 3520), 0, ctx.createGain());
+const [long, fast] = starts.splice(0);
+
+g.__marTestHeldStart({ voices: [N(1000), N(1000)] });
+const beds = starts.splice(0);
+const bedsDiffer = beds.length === 4 && new Set(beds.map((b) => b.off.toFixed(6))).size === 4;
+
+process.stdout.write(['distinct=' + distinct, 'inside=' + inside, 'long=' + clear(long, 5.03),
+  'fast=' + clear(fast, 0.63 * 8), 'beds=' + bedsDiffer].join(' '));
+`)
+	want := "distinct=true inside=true long=true fast=true beds=true"
+	if got != want {
+		t.Fatalf("noise voices do not each read their own stretch of the clip.\n got: %s\nwant: %s\n"+
+			"distinct=false is a fixed start (every hit at the same point): a crowd of hits becomes one hit copied,\n"+
+			"and the copies ring at fixed frequencies. inside/long/fast=false is a start that lets the voice read\n"+
+			"into the 4 ms fades at the clip's ends. beds=false is two beds started together playing one noise.", got, want)
+	}
+}
+
 // Sound.tremolo, which is the wobble in loudness as vibrato is the wobble in
 // pitch. Three things are pinned, and each is a way the obvious implementation
 // goes wrong.

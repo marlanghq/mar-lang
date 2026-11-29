@@ -221,10 +221,12 @@ private struct StackShell: View {
         .id(ctx.rootGeneration)
         .transition(.opacity)
         .animation(.easeInOut(duration: 0.25), value: ctx.rootGeneration)
-        // Only the page on top subscribes, so the top moving changes who
-        // listens: a page under a sheet that closed listens again, and one a
-        // push covered stops. It stays mounted either way, so its own
-        // onAppear / onDisappear cannot say so.
+        // The page on top subscribes, and so does the page a sheet is
+        // presented over (ADR 0041), so the top moving changes who listens:
+        // a page a sheet opens over keeps listening from beneath it, all but
+        // the keyboard and the gamepad, and has them back when the sheet
+        // closes; one a push covers stops. It stays mounted either way, so
+        // its own onAppear / onDisappear cannot say so.
         //
         // And a page shown again after a program load started it over runs its
         // new init's effect now, as the web runs it on that page's next render.
@@ -247,12 +249,13 @@ private struct StackShell: View {
 
 /// The entries the shell presents instead of pushing: the run of Page.sheet
 /// routes at the top of the stack, bottom first. Never the root, which has
-/// nothing to present over. Empty when the top is an ordinary page.
+/// nothing to present over. Empty when the top is an ordinary page. The
+/// runtime reads the same run to find the page it sits over
+/// (AppContext.beneathEntry), so what the shell shows behind a sheet and what
+/// keeps running there are one answer.
 @MainActor
 private func presentedChain(_ stack: [NavEntry], _ pages: [DecodedPage]) -> [NavEntry] {
-    var start = stack.count
-    while start > 1, pages.isSheetRoute(stack[start - 1].path) { start -= 1 }
-    return Array(stack[start...])
+    Array(stack[AppContext.presentedStart(stack, pages)...])
 }
 
 /// Whether `shown` is presented, as a binding a `.sheet` can close. Closing

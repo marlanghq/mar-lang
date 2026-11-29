@@ -60,6 +60,7 @@ func soundBuiltins() map[string]Value {
 		// setMuted / master : app-owned audio controls (inert Cmds here).
 		"soundSetMuted": nativeFn(1, func(args []Value) (Value, error) { return inertEffect("soundSetMuted"), nil }),
 		"soundMaster":   nativeFn(1, func(args []Value) (Value, error) { return inertEffect("soundMaster"), nil }),
+		"soundFadeOut":  nativeFn(1, func(args []Value) (Value, error) { return inertEffect("soundFadeOut"), nil }),
 	}
 
 	// Note helpers: octave -> Hz (equal temperament, A4 = 440). REAL values (not

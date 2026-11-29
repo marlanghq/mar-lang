@@ -1,11 +1,16 @@
 // The app's subscriptions: one reconciler for every source the app listens
 // to, as on the web (reconcileSubs and subSources in
-// internal/jsserve/runtime.js). Two kinds of subscriber share it:
+// internal/jsserve/runtime.js). Three kinds of subscriber share it:
 //
-//  - the page on top of the stack. Only that page listens: a page a push or
-//    a sheet covers stops listening, and when it is on top again it listens
+//  - the page on top of the stack. A page a push covers, or a sheet under
+//    another sheet, stops listening, and when it is shown again it listens
 //    again, handed the state of a state source only if it changed meanwhile
 //    (PageRuntime.stateSeen).
+//  - the page the presented routes on top of the stack sit over (ADR 0041,
+//    AppContext.beneathEntry). It is on screen behind the sheet and keeps
+//    listening, to everything but the keyboard and the gamepad: input goes
+//    to the screen the person is using. When the sheet closes it is on top,
+//    already holding the state it was handed.
 //  - every store (App.shared), from the first screen for as long as the app
 //    runs, whatever page is on screen.
 //
@@ -26,7 +31,8 @@ final class MarSubscriptions {
     final class LiveSub {
         var taggers: [MarValue]
         /// Who each tagger belongs to, index for index: a showing of the page
-        /// on top ("page:" and its number) or a store ("shared:" and its key).
+        /// on top or of the page beneath a sheet ("page:" and its number), or
+        /// a store ("shared:" and its key).
         /// Taggers are fresh closures on every reconcile, so only the owner
         /// says that a subscriber is new rather than the same one again.
         var owners: [String] = []
@@ -56,11 +62,18 @@ final class MarSubscriptions {
     private struct Mounted { weak var page: PageRuntime? }
     private var mounted: [Mounted] = []
 
-    /// The page whose subscriptions run now. A page is a new subscriber each
-    /// time it is shown, so each showing has an owner of its own: the web's
-    /// pageSubOwner. Compared by the object itself: a page's identifier can
-    /// be handed to a new page once it is freed.
+    /// The page on top whose subscriptions run now, and its owner. A page is
+    /// a new subscriber each time it is shown, so each showing has an owner
+    /// of its own: the web's pageSubOwner. Compared by the object itself: a
+    /// page's identifier can be handed to a new page once it is freed.
     private weak var subPageRuntime: PageRuntime?
+    private var subPageOwner = ""
+    /// The page beneath a sheet whose subscriptions run now, and its owner:
+    /// the web's baseSubOwner. Its own showing, numbered from the same count,
+    /// so moving between the two places is a new showing either way, and a
+    /// state source hands it only what it has not seen (stateSeen).
+    private weak var subBaseRuntime: PageRuntime?
+    private var subBaseOwner = ""
     private var subPageShowing = 0
 
     /// Nothing subscribes before the first page mounts: on the web the first
@@ -73,8 +86,10 @@ final class MarSubscriptions {
     /// Back) and that page is still mounted: the sources both ask for keep
     /// running across the change, as they do on the web, where the next page
     /// renders in the same turn. Its messages meanwhile go nowhere (deliver),
-    /// since that page is no longer on top. Once it unmounts with nothing on
-    /// top (a route with no page), they stop.
+    /// since that page is no longer on top. A page a sheet opens over
+    /// listens from beneath it under an owner of its own (beneathItems), so
+    /// it hears nothing through these. Once it unmounts with nothing on top
+    /// (a route with no page), they stop.
     private var pageItems: [(item: MarValue, owner: String)] = []
     private weak var pageItemsOwner: PageRuntime?
 
@@ -112,6 +127,13 @@ final class MarSubscriptions {
     /// source it listens to, as a page shown for the first time is.
     func pageStartedOver(_ page: PageRuntime) {
         if subPageRuntime === page { subPageRuntime = nil }
+        if subBaseRuntime === page { subBaseRuntime = nil }
+    }
+
+    /// A new showing's owner, numbered from the count both places share.
+    private func newShowing() -> String {
+        subPageShowing += 1
+        return Self.pageOwnerPrefix + String(subPageShowing)
     }
 
     /// The page on top: the mounted page built for the entry on top of the
@@ -126,6 +148,56 @@ final class MarSubscriptions {
         return mounted.last(where: { $0.page?.entry == nil })?.page
     }
 
+    /// The page beneath the presented routes on top of the stack, when one is
+    /// presented and that page is mounted (SwiftUI keeps the screen under a
+    /// sheet mounted). Nil otherwise.
+    private func pageBeneath() -> PageRuntime? {
+        guard let under = AppContext.shared.beneathEntry else { return nil }
+        return mounted.last(where: { $0.page?.entry == under })?.page
+    }
+
+    /// Sources that carry the person's input. They go to the screen the
+    /// person is using, never to the page beneath a sheet: typing a name in
+    /// the sheet must not also press keys in the game behind it. The web
+    /// marks the same two sources `input` (subSources in runtime.js).
+    private static func isInput(_ item: MarValue) -> Bool {
+        guard case .ctor(let tag, _) = item else { return false }
+        return tag == "__SubKeyboard" || tag == "__SubGamepad"
+    }
+
+    /// What the page beneath a sheet asks for now, input left out, with its
+    /// owner. Its items come after the page on top's and before the stores',
+    /// the web's order, which decides whose levels a held sound they share
+    /// starts with. A page beneath that cannot be shown (ADR 0028) takes no
+    /// messages, so it asks for nothing.
+    private func beneathItems() -> [(item: MarValue, owner: String)] {
+        guard let page = pageBeneath(), !page.halted else {
+            subBaseRuntime = nil
+            subBaseOwner = ""
+            return []
+        }
+        if subBaseRuntime !== page {
+            subBaseRuntime = page
+            subBaseOwner = newShowing()
+        }
+        let owner = subBaseOwner
+        let wanted = page.subscriptionItems()
+        // Its subscriptions failing is its failure to draw, whose record has
+        // refreshed this already, without it.
+        if page.halted { return [] }
+        return wanted.filter { !Self.isInput($0) }.map { ($0, owner) }
+    }
+
+    /// The page a page owner names, while it is still where that showing put
+    /// it: on top, or beneath a sheet. Nil for any other owner, a showing that
+    /// ended, or a page that has moved since: a page no longer listening is
+    /// handed nothing.
+    private func listening(_ owner: String) -> PageRuntime? {
+        if owner == subPageOwner, let page = subPageRuntime, page.isOnTop { return page }
+        if owner == subBaseOwner, let page = subBaseRuntime, page.isBeneath { return page }
+        return nil
+    }
+
     /// A developer's reload: every source starts again, and every subscriber,
     /// page or store, is handed its state again, so the new update runs on
     /// the state as it is. The web's hot reload does the same
@@ -138,10 +210,10 @@ final class MarSubscriptions {
         refresh()
     }
 
-    /// Brings the sources up to what the page on top and every store ask for
-    /// right now. Called whenever one of those can have changed: a page
-    /// mounts or unmounts, the top of the stack moves, the page on top or a
-    /// store takes a message, a program loads.
+    /// Brings the sources up to what the page on top, the page beneath a
+    /// sheet and every store ask for right now. Called whenever one of those
+    /// can have changed: a page mounts or unmounts, the top of the stack
+    /// moves, one of those pages or a store takes a message, a program loads.
     func refresh() {
         guard started else { return }
         var items: [(item: MarValue, owner: String)] = []
@@ -160,9 +232,9 @@ final class MarSubscriptions {
         if let page = onTop {
             if subPageRuntime !== page {
                 subPageRuntime = page
-                subPageShowing += 1
+                subPageOwner = newShowing()
             }
-            let owner = Self.pageOwnerPrefix + String(subPageShowing)
+            let owner = subPageOwner
             let pageSubs = page.subscriptionItems()
             // Its subscriptions failing is its failure to draw, whose record
             // has already quieted the program.
@@ -173,11 +245,13 @@ final class MarSubscriptions {
             // The page that was on top is not any more, so when it is again
             // it is a new showing, handed what changed meanwhile.
             subPageRuntime = nil
+            subPageOwner = ""
             if !mounted.contains(where: { $0.page != nil && $0.page === pageItemsOwner }) {
                 pageItems = []
             }
         }
         items += pageItems
+        items += beneathItems()
         for key in MarSharedRegistry.keys {
             guard let store = MarSharedRegistry.lookup(key) else { continue }
             let storeSub: MarValue
@@ -292,9 +366,11 @@ final class MarSubscriptions {
     }
 
     /// A message from a source, for the subscriber whose tagger made it: the
-    /// page on top, or a store. A page's message waits for nothing: when its
-    /// page is no longer on top it is dropped, as the page has stopped
-    /// listening. A tagger that fails is reported on the page it belongs to.
+    /// page on top, the page beneath a sheet, or a store. Each page's message
+    /// goes to its own update, never the other's. A page's message waits for
+    /// nothing: when its page is no longer where it listened from it is
+    /// dropped, as the page has stopped listening. A tagger that fails is
+    /// reported on the page it belongs to.
     private func deliver(_ tagger: MarValue, owner: String, _ value: MarValue, _ site: String) {
         if owner.hasPrefix(Self.storeOwnerPrefix) {
             let key = String(owner.dropFirst(Self.storeOwnerPrefix.count))
@@ -306,7 +382,7 @@ final class MarSubscriptions {
             }
             return
         }
-        guard let page = subPageRuntime, page.isOnTop else { return }
+        guard let page = listening(owner) else { return }
         do {
             let msg = try Eval.apply(tagger, value)
             page.dispatch(msg)
@@ -325,8 +401,10 @@ final class MarSubscriptions {
     }
 
     /// Every delivery of a state source goes through here: a change to every
-    /// subscriber, or a seed to the ones that started listening. What the page
-    /// on top is handed is remembered on that page (PageRuntime.stateSeen).
+    /// subscriber, or a seed to the ones that started listening. What a page
+    /// is handed, on top or beneath a sheet, is remembered on that page
+    /// (PageRuntime.stateSeen), so the page a sheet closes over is not handed
+    /// again what it already has.
     private func deliverState(_ key: String, _ taggers: [MarValue], _ owners: [String], _ value: MarValue) {
         var taggers = taggers, owners = owners
         // The Device record is reported on events that do not always change
@@ -340,11 +418,10 @@ final class MarSubscriptions {
             owners = keep.map { owners[$0] }
             for o in fresh { live.handed[o] = value }
         }
-        // Seen only by a page that gets it: a page no longer on top is handed
-        // nothing (deliver), so it is handed this when it is shown again.
-        if owners.contains(where: Self.isPageOwner), let page = subPageRuntime, page.isOnTop {
-            page.noteStateSeen(key, value)
-        }
+        // Seen only by a page that gets it: a page no longer listening is
+        // handed nothing (deliver), so it is handed this when it is shown
+        // again.
+        for o in owners where Self.isPageOwner(o) { listening(o)?.noteStateSeen(key, value) }
         for o in owners where !Self.isPageOwner(o) { storeStateSeen[Self.seenKey(o, key)] = value }
         let site = "a \(key) subscription"
         for (t, o) in zip(taggers, owners) { deliver(t, owner: o, value, site) }
@@ -373,7 +450,7 @@ final class MarSubscriptions {
                     // state is not handed it, and for the device it counts
                     // as handed.
                     let seen = Self.isPageOwner(o)
-                        ? self.subPageRuntime?.stateSeen(key)
+                        ? self.listening(o)?.stateSeen(key)
                         : self.storeStateSeen[Self.seenKey(o, key)]
                     if seen?.equalsMar(value) ?? false {
                         if key == "device" { live.handed[o] = value }
