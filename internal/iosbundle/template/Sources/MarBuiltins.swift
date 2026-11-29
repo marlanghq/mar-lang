@@ -2517,7 +2517,7 @@ enum MarBuiltins {
                     throw MarRuntimeError.message("Service.call: not a service contract")
                 }
                 let built = buildServiceRequest(verb: verb, pattern: pattern, req: req)
-                MarHTTP.fireService(method: verb, path: built.url, body: built.body, toMsg: toMsg,
+                MarHTTP.fireService(method: verb, request: built, toMsg: toMsg,
                                     reply: MarDispatcher.shared.replyTo())
                 return .unit
             })
@@ -2604,8 +2604,7 @@ enum MarBuiltins {
             return .effect(MarEffect(tag: "Auth.requestCode") {
                 MarHTTP.fireAuthOutcome(path: "/_auth/request-code",
                                         body: req,
-                                        okOutcome: { _ in .ctor(tag: "CodeSent", args: []) },
-                                        mapCode: MarHTTP.requestCodeOutcome,
+                                        outcomes: MarHTTP.requestCodeOutcomes,
                                         toMsg: toMsg,
                                         reply: MarDispatcher.shared.replyTo())
                 return .unit
@@ -2621,8 +2620,7 @@ enum MarBuiltins {
             return .effect(MarEffect(tag: "Auth.verifyCode") {
                 MarHTTP.fireAuthOutcome(path: "/_auth/verify-code",
                                         body: req,
-                                        okOutcome: { user in .ctor(tag: "SignedIn", args: [user]) },
-                                        mapCode: MarHTTP.verifyCodeOutcome,
+                                        outcomes: MarHTTP.verifyCodeOutcomes,
                                         toMsg: toMsg,
                                         reply: MarDispatcher.shared.replyTo())
                 return .unit

@@ -52,21 +52,33 @@ enum MarHTTP {
     }
 
     /// Service.call variant: `method` is the contract's HTTP verb and
-    /// `path` is the request URL (already built by buildServiceRequest:
-    /// typed path params substituted in, the rest in the `q` query param
-    /// for GET / DELETE). `path` is relative to the discovered /
-    /// configured baseURL (resolved by MarDispatcher). `body` is the
-    /// JSON-encoded payload for POST / PUT / PATCH, or nil when there's
-    /// nothing to send. Response is parsed as JSON before being wrapped
-    /// in `Ok` so user code gets a typed value back instead of a raw
-    /// string.
-    static func fireService(method: String, path: String, body: String?, toMsg: MarValue, responseShape: MarWireShape? = nil, reply: @escaping MarReply) {
+    /// `request` what buildServiceRequest built: its `url` (typed path
+    /// params substituted in, the rest in the `q` query param for GET /
+    /// DELETE), relative to the discovered / configured baseURL (resolved
+    /// by MarDispatcher), and its `body`, the JSON-encoded payload for POST
+    /// / PUT / PATCH, or nil when there's nothing to send. Response is
+    /// parsed as JSON before being wrapped in `Ok` so user code gets a
+    /// typed value back instead of a raw string.
+    static func fireService(
+        method: String,
+        request: MarBuiltins.ServiceRequest,
+        toMsg: MarValue,
+        responseShape: MarWireShape? = nil,
+        reply: @escaping MarReply
+    ) {
         Task { @MainActor in
-            guard let url = MarDispatcher.shared.resolve(path: path) else {
-                dispatchServiceErr(toMsg, message: "invalid service path: \(path)", reply: reply)
+            guard let url = MarDispatcher.shared.resolve(path: request.url) else {
+                dispatchServiceErr(toMsg, message: "invalid service path: \(request.url)", reply: reply)
                 return
             }
-            sendService(method: method, url: url, body: body, toMsg: toMsg, responseShape: responseShape, reply: reply)
+            var req = URLRequest(url: url)
+            req.httpMethod = method
+            if let body = request.body {
+                req.httpBody = body.data(using: .utf8)
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            }
+            attachBearer(&req)
+            sendService(req, toMsg: toMsg, responseShape: responseShape, reply: reply)
         }
     }
 
@@ -92,14 +104,9 @@ enum MarHTTP {
         }.resume()
     }
 
-    private static func sendService(method: String, url: URL, body: String?, toMsg: MarValue, responseShape: MarWireShape?, reply: @escaping MarReply) {
-        var req = URLRequest(url: url)
-        req.httpMethod = method
-        if let body {
-            req.httpBody = body.data(using: .utf8)
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        attachBearer(&req)
+    private static func sendService(
+        _ req: URLRequest, toMsg: MarValue, responseShape: MarWireShape?, reply: @escaping MarReply
+    ) {
         URLSession.shared.dataTask(with: req) { data, response, error in
             // Auth-expiry interceptor: 401 from a Service.call means
             // the session is gone. Route to signInPath instead of
@@ -298,6 +305,23 @@ enum MarHTTP {
 
     // MARK: Auth outcome boundary (Auth.RequestOutcome / Auth.VerifyOutcome)
 
+    /// How an auth endpoint's answer becomes an outcome: the constructor a
+    /// success carries (`ok`, given the user record) and the domain codes the
+    /// endpoint is known to emit (`code`). @Sendable: both are captured by
+    /// URLSession's @Sendable completion handler. They only build ctors from
+    /// their arguments (no shared state), so the annotation is free.
+    struct AuthOutcomes: Sendable {
+        let ok: @Sendable (MarValue) -> MarValue
+        let code: @Sendable (String) -> MarValue?
+    }
+
+    /// Auth.requestCode: CodeSent, which never reveals whether the email has
+    /// an account.
+    static let requestCodeOutcomes = AuthOutcomes(ok: { _ in .ctor(tag: "CodeSent", args: []) }, code: requestCodeOutcome)
+
+    /// Auth.verifyCode: SignedIn with the user.
+    static let verifyCodeOutcomes = AuthOutcomes(ok: { user in .ctor(tag: "SignedIn", args: [user]) }, code: verifyCodeOutcome)
+
     /// Drives Auth.requestCode / Auth.verifyCode: domain codes the endpoint
     /// is known to emit become typed outcome constructors in the Ok (the
     /// screen cases on them); everything else is transport and becomes a
@@ -307,13 +331,7 @@ enum MarHTTP {
     static func fireAuthOutcome(
         path: String,
         body: MarValue?,
-        // @Sendable: these pure ctor-builders are captured by URLSession's
-        // @Sendable completion handler below. The call sites pass literal
-        // closures that only build ctors from their args (no shared state), so
-        // the annotation is free and silences the strict-concurrency capture
-        // warning.
-        okOutcome: @escaping @Sendable (MarValue) -> MarValue,
-        mapCode: @escaping @Sendable (String) -> MarValue?,
+        outcomes: AuthOutcomes,
         toMsg: MarValue,
         userShape: MarWireShape? = nil,
         reply: @escaping MarReply
@@ -339,7 +357,7 @@ enum MarHTTP {
                 }
                 let resultValue = makeAuthOutcomeResult(
                     data: data, response: response, error: error,
-                    okOutcome: okOutcome, mapCode: mapCode, userShape: userShape
+                    okOutcome: outcomes.ok, mapCode: outcomes.code, userShape: userShape
                 )
                 Task { @MainActor in
                     deliverServiceResult(resultValue, toMsg: toMsg, reply: reply)

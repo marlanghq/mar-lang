@@ -198,7 +198,7 @@ final class KeyboardHub {
     #if DEBUG
     /// A key going down or up as if the hardware keyboard had reported it,
     /// by its code ("KeyA"). For the lifecycle harness
-    /// (AppViewModel.navLifecycle): a simulator run has no keyboard to press,
+    /// (NavLifecycle): a simulator run has no keyboard to press,
     /// and what it checks is where the key goes, which starts here.
     /// Compiled out of Release builds.
     func simulate(_ code: String, pressed: Bool) {

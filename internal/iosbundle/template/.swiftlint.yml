@@ -18,6 +18,13 @@ disabled_rules:
   # "Nothing"). The rule flags that style as a violation.
   - comma
 
+# `let _ = ...` is how a SwiftUI view body runs a statement while it renders:
+# a body is a result builder, and `_ = ...` is not a statement one accepts.
+# The shell publishes what it presented that way (ContentView). Everywhere
+# else the rule still asks for `_ = ...`.
+redundant_discardable_let:
+  ignore_swiftui_view_bodies: true
+
 # `master` here is the audio term: a master bus and a master level, from
 # "master recording". It carries none of the master/slave sense the rule is
 # looking for, and renaming it would make the mixer code read worse than it

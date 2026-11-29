@@ -22,6 +22,12 @@ import (
 // until nothing moves. A stand-in stops the chain: MarSharedStore calls
 // MarSubscriptions, and the stdlib harness supplies one so the store, and the
 // builtins that use it, stay compiled.
+//
+// A file that extends a type an app file declares is the app too, stand-in or
+// not. A stand-in replaces the type and the extensions written against it:
+// MarSoundBuiltins extends MarSound with the Sound builtins, and compiled next
+// to the stand-in MarSound, whose own register is a no-op, it declares register
+// twice.
 func appSideSwift(sources map[string]string, appImports []string, standIns string) map[string]bool {
 	importsApp := regexp.MustCompile(`(?m)^import (` + strings.Join(appImports, "|") + `)\s*$`)
 	app := map[string]bool{}
@@ -35,6 +41,29 @@ func appSideSwift(sources map[string]string, appImports []string, standIns strin
 		supplied[t] = true
 	}
 	for {
+		appTypes := map[string]bool{}
+		for name, body := range sources {
+			if app[name] {
+				for _, t := range topLevelTypes(body) {
+					appTypes[t] = true
+				}
+			}
+		}
+		extended := false
+		for name, body := range sources {
+			if app[name] {
+				continue
+			}
+			for _, m := range topLevelExtension.FindAllStringSubmatch(swiftCode(body), -1) {
+				if appTypes[m[1]] {
+					app[name] = true
+					extended = true
+				}
+			}
+		}
+		if extended {
+			continue
+		}
 		var missing []string
 		for name, body := range sources {
 			if !app[name] {
@@ -71,6 +100,9 @@ func appSideSwift(sources map[string]string, appImports []string, standIns strin
 var topLevelType = regexp.MustCompile(`(?m)^(?:@\w+\s+)*(?:(?:final|public|internal|open|indirect|nonisolated)\s+)*` +
 	`(?:class|struct|enum|actor|protocol|typealias)\s+([A-Za-z_]\w*)`)
 
+// An extension at the top level, and the type it extends.
+var topLevelExtension = regexp.MustCompile(`(?m)^(?:@\w+\s+)*(?:(?:public|internal|fileprivate|private|nonisolated)\s+)*extension\s+([A-Za-z_]\w*)`)
+
 func topLevelTypes(body string) []string {
 	var out []string
 	for _, m := range topLevelType.FindAllStringSubmatch(swiftCode(body), -1) {
@@ -100,6 +132,9 @@ func TestAppSideFollowsTheAppsOwnTypes(t *testing.T) {
 		"Store.swift": "import Foundation\n\nenum Store {\n    static func changed() { Engine() }\n}\n",
 		// Names the app only in a comment.
 		"Eval.swift": "import Foundation\n\n// See PageRuntime.\n/* and Engine */\nenum Eval {}\n",
+		// Extends the engine: it goes with the engine even when a stand-in
+		// supplies one, since the stand-in replaces what it extends.
+		"EngineBuiltins.swift": "import Foundation\n\nextension Engine {\n    static func register() {}\n}\n",
 	}
 	got := func(standIns string) []string {
 		var out []string
@@ -109,10 +144,10 @@ func TestAppSideFollowsTheAppsOwnTypes(t *testing.T) {
 		sort.Strings(out)
 		return out
 	}
-	if g := strings.Join(got(""), " "); g != "Engine.swift Screen.swift Store.swift" {
+	if g := strings.Join(got(""), " "); g != "Engine.swift EngineBuiltins.swift Screen.swift Store.swift" {
 		t.Errorf("with no stand-ins, the app is %s", g)
 	}
-	if g := strings.Join(got("@MainActor final class Engine {}\n"), " "); g != "Engine.swift Screen.swift" {
+	if g := strings.Join(got("@MainActor final class Engine {}\n"), " "); g != "Engine.swift EngineBuiltins.swift Screen.swift" {
 		t.Errorf("with a stand-in Engine, the app is %s", g)
 	}
 }

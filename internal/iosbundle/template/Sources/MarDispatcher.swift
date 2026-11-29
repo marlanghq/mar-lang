@@ -62,7 +62,7 @@ final class MarDispatcher {
 
     #if DEBUG
     /// Every effect refused so far, by name, in order. For the lifecycle
-    /// harness (AppViewModel.navLifecycle), which counts them as the web's
+    /// harness (NavLifecycle), which counts them as the web's
     /// test counts the warnings below; compiled out of Release builds.
     private(set) var refusals: [String] = []
     #endif

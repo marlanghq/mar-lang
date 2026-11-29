@@ -430,7 +430,7 @@ enum MarWire {
                     throw MarRuntimeError.message("Service.call: not a service contract")
                 }
                 let built = MarBuiltins.buildServiceRequest(verb: verb, pattern: pattern, req: args[1])
-                MarHTTP.fireService(method: verb, path: built.url, body: built.body,
+                MarHTTP.fireService(method: verb, request: built,
                                     toMsg: toMsg, responseShape: shape,
                                     reply: MarDispatcher.shared.replyTo())
                 return .unit
@@ -452,8 +452,7 @@ enum MarWire {
                 MarHTTP.fireAuthOutcome(
                     path: "/_auth/verify-code",
                     body: req,
-                    okOutcome: { user in .ctor(tag: "SignedIn", args: [user]) },
-                    mapCode: MarHTTP.verifyCodeOutcome,
+                    outcomes: MarHTTP.verifyCodeOutcomes,
                     toMsg: toMsg,
                     userShape: shape,
                     reply: MarDispatcher.shared.replyTo())

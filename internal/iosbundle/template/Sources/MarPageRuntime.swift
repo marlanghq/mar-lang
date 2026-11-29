@@ -586,9 +586,9 @@ final class PageRuntime {
         guard case .effect(let eff) = v else { return }
         let showing: MarDispatcher.Showing = isOnTop ? .onTop : (isBeneath ? .beneath : .covered)
         do {
-            _ = try MarDispatcher.shared.issuing({ [weak self] msg in self?.deliver(msg) }, showing: showing) {
+            _ = try MarDispatcher.shared.issuing({ [weak self] msg in self?.deliver(msg) }, showing: showing, {
                 try eff.run()
-            }
+            })
         } catch {
             record("effect [\(eff.tag)]", .dispatch, error.localizedDescription)
         }
@@ -607,7 +607,7 @@ final class PageRuntime {
 ///
 /// So this observes rather than reimplements: mount() appends, unmount()
 /// removes, and the resulting array IS the live stack, in stack order. It
-/// exists for the lifecycle harness (AppViewModel.navLifecycle) and is
+/// exists for the lifecycle harness (NavLifecycle) and is
 /// compiled out of Release builds.
 ///
 /// The references are strong on purpose. A runtime whose host SwiftUI
