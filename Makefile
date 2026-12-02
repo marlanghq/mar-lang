@@ -192,7 +192,7 @@ lint:
 	@echo "golangci"    && golangci-lint run ./...
 	@echo "deadcode"    && deadcode -test ./...
 	@echo "swiftlint"   && cd internal/iosbundle/template && swiftlint lint --quiet
-	@echo "(every list above empty, except deadcode VPath.Display, which says why)"
+	@echo "(every list above empty)"
 
 
 # A guard nobody exercises is a guard free to rot, and it rots quietly: the

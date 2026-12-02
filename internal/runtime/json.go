@@ -85,8 +85,6 @@ func marKindOf(v Value) string {
 		return "an exposed Service"
 	case VAuth:
 		return "an Auth config"
-	case VPath:
-		return "a Path"
 	case VShared:
 		return "a shared store"
 	case VFn:

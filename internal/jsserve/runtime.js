@@ -3074,10 +3074,6 @@
       onCode(e.code);
     };
     if (typeof window !== 'undefined') window.addEventListener(type, handler);
-    return handler;
-  }
-  function removeKeyListener(type, handler) {
-    if (handler && typeof window !== 'undefined') window.removeEventListener(type, handler);
   }
   // ---- Held-key tracking + focus-loss flush ----
   // Keyboard MIRROR: the runtime owns the held-key set; Keyboard.watch delivers

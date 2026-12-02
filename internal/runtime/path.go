@@ -67,22 +67,12 @@ func ResetEnumTypes() {
 
 // VPath is a parsed URL pattern with typed params. Carries both the
 // raw source (for diagnostics) and the segment list (for matching +
-// link-building). Produced at typecheck time by coercing a String
-// literal; never constructed directly by user code.
+// link-building). It is host-side only: a program holds a Path as the
+// String it was written as, and ParsePathPattern turns that String into
+// a VPath where a route is matched or a link is built. It is not a Value.
 type VPath struct {
 	Source   string        // the original "/notes/{id:Int}" string, for display
-	Segments []PathSegment // parsed once at compile time
-}
-
-func (VPath) isValue() {}
-
-// Display satisfies Value and is never called: `deadcode` reports it, and it is
-// right that no path reaches it. A Path exists only between the checker and
-// linkTo, so nothing ever prints one. The method stays because the interface
-// requires it -- a conformance the compiler checks, which a reachability tool
-// cannot see.
-func (p VPath) Display() string {
-	return fmt.Sprintf("<path:%s>", p.Source)
+	Segments []PathSegment // parsed by ParsePathPattern
 }
 
 // ParsePathPattern splits a URL pattern into segments and validates
