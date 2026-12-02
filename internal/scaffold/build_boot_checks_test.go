@@ -272,3 +272,72 @@ greeting =
 		}
 	})
 }
+
+// A page that calls a contract no service implements gets the app's own HTML
+// shell back and fails to decode it, in production. `mar dev` refuses that
+// program at boot (internal/apphost/servicecalls_test.go). `mar check` and the
+// web build reach the same check through CheckProgram, and the check needs the
+// evaluated environment to resolve a contract: without it, every call is
+// passed over and the program checks clean.
+//
+// The capture tests above hand the capture an environment themselves, so they
+// cannot see whether the loader does. This one goes through CheckBoot, which
+// is what `mar check`, the editor's check and the web build load with.
+func TestCheckRefusesACallOnAContractNothingImplements(t *testing.T) {
+	if testing.Short() {
+		t.Skip("evaluates a project; skipped under -short")
+	}
+	from := "../../examples/notes-fullstack"
+	dir := t.TempDir()
+	entries, err := os.ReadDir(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || (filepath.Ext(name) != ".mar" && name != "mar.json") {
+			continue // sources live at the top level; databases are not sources
+		}
+		b, err := os.ReadFile(filepath.Join(from, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("the example as shipped checks clean", func(t *testing.T) {
+		if _, err := CheckBoot(dir); err != nil {
+			t.Fatalf("notes-fullstack: %v", err)
+		}
+	})
+
+	t.Run("without the handler it is refused", func(t *testing.T) {
+		backend := filepath.Join(dir, "Backend.mar")
+		src, err := os.ReadFile(backend)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Take the handler away; the page still calls the contract.
+		cut := strings.Replace(string(src),
+			"    [ Service.implement Shared.listAllNotes (\\_ -> Repo.all notes)\n    ,",
+			"    [", 1)
+		if cut == string(src) {
+			t.Fatal("the example moved; this test is editing text that is no longer there")
+		}
+		if err := os.WriteFile(backend, []byte(cut), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = CheckBoot(dir)
+		if err == nil {
+			t.Fatal("`mar check` passed a page whose only fetch has no handler; `mar dev` refuses it")
+		}
+		for _, want := range []string{"listAllNotes", "GET /notes", "Service.implement"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the message must mention %q, got: %v", want, err)
+			}
+		}
+	})
+}

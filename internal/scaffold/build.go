@@ -254,6 +254,12 @@ func loadAndRunForBuild(entry string) (projectDir string, bc *buildCtx, err erro
 	bc = &buildCtx{}
 	rEnv, mods, _, err := project.LoadIntoEnvWithModulesAndHook(mainFile,
 		func(env *runtime.Env, mods []*ast.Module) {
+			// The checks read the registered program, which only exists once
+			// `main` has run, so the capture needs what the hook has. Without
+			// the env, CheckServiceCalls cannot resolve a contract and passes
+			// every call over.
+			bc.env, bc.mods = env, mods
+
 			fe := makeFrontendCapture(mods, bc)
 			env.Define("appFrontend", fe)
 			env.Define("App.frontend", fe)
