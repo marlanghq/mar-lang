@@ -3052,7 +3052,7 @@ enum MarBuiltins {
         env.define("UI.errorText", .fn(uiErrorText))
 
         // image : List (Attr Image) -> { src, alt } -> View msg
-        // Carries src + alt (and any size/fit/fill attrs) on an "image"
+        // Carries src + alt (and any size/fit/cover attrs) on an "image"
         // view; MarRenderer's "image" case renders an AsyncImage. alt is
         // a required record field, never optional.
         let uiImage = MarFn.native(2) { args in
@@ -3195,7 +3195,7 @@ enum MarBuiltins {
         env.define("UI.bottom", .string("bottom"))
 
         // px: pixel sizing unit for images (mirrors chars/lines,
-        // tagged "px"). size: fixed width+height attr for an image.
+        // tagged "px"). size: the image's frame, w by h (imageBox).
         // fit/cover: content-mode flags (CSS object-fit vocabulary;
         // "cover", not "fill", which is the sizing value above).
         // MarRenderer's "image" case reads these.
@@ -3584,6 +3584,51 @@ enum MarBuiltins {
     static func asString(_ v: MarValue) -> String {
         if case .string(let s) = v { return s }
         return ""
+    }
+
+    /// The box UI.image takes, in points: the rule the web's .mar-image CSS
+    /// and applyImageAttrs draw, so an image has the same box on both.
+    ///
+    /// - `declared` is the `size` attr (w by h). It is a frame that keeps
+    ///   its place: known before the file arrives, never wider than the
+    ///   space it sits in, and its w:h shape when it shrinks. A side of 0 or
+    ///   less is no frame.
+    /// - `natural` is the picture's own size, known once the file has
+    ///   arrived. Without a frame the image shows at that width, never wider
+    ///   than the space and never enlarged.
+    /// - `fillsWidth` is `width fill`: the box spans the available width at
+    ///   the same shape, enlarging if it has to.
+    /// - `fillsHeight` is `height fill`: the box takes the height offered,
+    ///   as the web's flex grow and stretch give it. Without a frame its
+    ///   width then follows that height at the picture's shape, as the
+    ///   browser works out a picture's width from its height.
+    /// - `available` and `availableHeight` are the width and height offered;
+    ///   nil when the container does not say. A height nobody offers is not
+    ///   filled: the height follows the shape, as with no `height fill`.
+    ///
+    /// Before the file arrives an image with no frame is as wide and as tall
+    /// as its fills make it, and 0 on a side it does not fill.
+    static func imageBox(declared: (w: Double, h: Double)?,
+                         natural: (w: Double, h: Double)?,
+                         fillsWidth: Bool,
+                         fillsHeight: Bool,
+                         available: Double?,
+                         availableHeight: Double?) -> (w: Double, h: Double) {
+        let room = available.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        let tall = fillsHeight ? availableHeight.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil } : nil
+        let framed = declared.flatMap { $0.w > 0 && $0.h > 0 ? $0 : nil }
+        guard let shape = framed ?? natural.flatMap({ $0.w > 0 && $0.h > 0 ? $0 : nil }) else {
+            return (fillsWidth ? (room ?? 0) : 0, tall ?? 0)
+        }
+        let width: Double
+        if fillsWidth {
+            width = room ?? shape.w
+        } else if framed == nil, let tall {
+            width = min(tall * shape.w / shape.h, room ?? .infinity)
+        } else {
+            width = min(shape.w, room ?? shape.w)
+        }
+        return (width, tall ?? width * shape.h / shape.w)
     }
 }
 // swiftlint:enable type_body_length function_body_length cyclomatic_complexity

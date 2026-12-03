@@ -445,7 +445,7 @@ var appDescriptions = map[string]string{
 	"UI.chars":           "A width measured in characters, so a field sized for a postcode stays that size as the font changes.",
 	"UI.lines":           "A height measured in lines of text.",
 	"UI.px":              "An exact number of pixels. Used for images, where the real size matters.",
-	"UI.size":            "Sets an image to an exact width and height.",
+	"UI.size":            "Gives an image a frame of this width and height. The frame is in place before the picture arrives, so the page does not move when it does. It never gets wider than the space it is in, and keeps its shape when it shrinks.",
 	"UI.form":            "A screen made of sections, laid out the way a settings screen is.",
 	"UI.section":         "A group of rows inside a form or list, optionally with a header above and a footer below.",
 	"UI.list":            "A plain list of rows, without a form's grouping.",
@@ -462,9 +462,9 @@ var appDescriptions = map[string]string{
 	"UI.topBarTrailing":  "Puts a view at the trailing end of the toolbar.",
 	"UI.sheet":           "A panel that slides up over the screen while open is true, sending onDismiss when it is closed.",
 	"UI.confirm":         "A confirmation dialog. Mark it destructive when the action cannot be undone, and the confirm button is styled as a warning.",
-	"UI.image":           "An image, given a source and alt text. The alt text is required rather than optional, because an image without it is unusable to anyone who cannot see it.",
-	"UI.fit":             "Scale the image until it fits entirely, leaving space if the shapes disagree.",
-	"UI.cover":           "Scale the image until it fills the space, cropping the overflow.",
+	"UI.image":           "An image, given a source and alt text. Without a size it shows at its own width once the picture arrives, never wider than the space it is in. The alt text is required rather than optional, because an image without it is unusable to anyone who cannot see it.",
+	"UI.fit":             "Scale the picture until it fits entirely inside the image's size, leaving space if the shapes disagree. This is the default.",
+	"UI.cover":           "Scale the picture until it fills the image's size, cropping the overflow.",
 	"UI.empty":           "A view that renders nothing. The honest branch of an if that sometimes shows something.",
 
 	// Page
@@ -801,8 +801,8 @@ var appExamples = map[string][]string{
 	"UI.sheet":           {"type Msg = SheetDismissed\n\neditor = UI.sheet { open = True, onDismiss = SheetDismissed, outlet = \"editor\" } [ UI.text [] \"Edit task\" ]"},
 	"UI.confirm":         {"type Msg = DeleteConfirmed | DeleteCancelled\n\ndialog = UI.confirm { title = \"Delete this task?\", confirmLabel = \"Delete\", destructive = True, onConfirm = DeleteConfirmed, onCancel = DeleteCancelled }"},
 	"UI.image":           {"UI.image [] { src = \"/logo.png\", alt = \"The Mar logo\" }"},
-	"UI.fit":             {"UI.image [ UI.fit ] { src = \"/logo.png\", alt = \"The Mar logo\" }"},
-	"UI.cover":           {"UI.image [ UI.cover ] { src = \"/hero.png\", alt = \"A night sea\" }"},
+	"UI.fit":             {"UI.image [ UI.size (UI.px 64) (UI.px 64), UI.fit ] { src = \"/logo.png\", alt = \"The Mar logo\" }"},
+	"UI.cover":           {"UI.image [ UI.size (UI.px 1600) (UI.px 900), UI.width UI.fill, UI.cover ] { src = \"/hero.png\", alt = \"A night sea\" }"},
 	"UI.empty":           {"UI.empty"},
 
 	// Page. A page is a record of six fields; on one line it is a wall, so it

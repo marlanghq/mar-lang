@@ -6263,7 +6263,7 @@
     def('uiErrorText', uiErrorTextCtor); def('UI.errorText', uiErrorTextCtor);
 
     // image : List (Attr Image) -> { src, alt } -> View msg
-    // Emits an "image" tag carrying src + alt (and any size/fit/fill
+    // Emits an "image" tag carrying src + alt (and any size/fit/cover
     // attrs) so createDOM can build an <img>. Mirrors Go runtime's
     // uiImage + iOS MarRenderer "image" case.
     const uiImageCtor = native(2, ([attrsList, rec]) => {
@@ -6318,7 +6318,7 @@
     def('uiBottom', VString('bottom'));     def('UI.bottom', VString('bottom'));
 
     // px: pixel sizing unit for images (mirrors chars/lines, tagged
-    // 'px'). size, fixed width+height attr for an image. fit/cover:
+    // 'px'). size, the image's frame, w by h (applyImageAttrs). fit/cover:
     // content-mode flags (CSS object-fit vocabulary; "cover", not
     // "fill", which is the sizing value above). createDOM's 'image'
     // case reads these.
@@ -9182,18 +9182,29 @@
   }
 
   // applyImageAttrs reads image-only attrs and applies them to an
-  // <img>: `size` (fixed width + height, each a px length-value built
-  // by UI.size (px w) (px h)) and the content-mode flags (fit/fill →
-  // object-fit contain/cover). All optional. Without `size` the image
-  // fills its container width and keeps its aspect ratio (the
-  // .mar-image CSS default). Default content mode is contain (no crop).
+  // <img>: `size` (UI.size (px w) (px h)) and the content-mode flags
+  // (fit/cover → object-fit contain/cover). All optional.
+  //
+  // `size` is a frame of w by h that keeps its place: the box exists
+  // before the file arrives, so nothing moves when it loads. It is never
+  // wider than the space it sits in (the .mar-image max-width) and keeps
+  // its w:h shape when it shrinks, which is why it is a width plus an
+  // aspect-ratio rather than a width and a height. The ratio has no
+  // `auto`, so a picture of another shape is fitted or cropped inside the
+  // frame instead of reshaping it. With `width fill` the frame spans the
+  // available width (.mar-image.mar-w-fill) at the same shape. A size with
+  // a side of 0 or less is no frame at all. iOS draws the same box
+  // (MarImageBox). Default content mode is contain (no crop).
   function applyImageAttrs(node, view) {
     const sz = getAttrRaw(view, 'size');
     if (sz && sz.k === 'R' && sz.fields) {
       const w = readPxAmount(sz.fields.w);
       const h = readPxAmount(sz.fields.h);
-      if (w != null) { node.style.width = w + 'px'; node.style.maxWidth = 'none'; }
-      if (h != null) node.style.height = h + 'px';
+      if (w > 0 && h > 0) {
+        const fw = readLengthAttr(view, 'width');
+        if (!(fw && fw.unit === 'fill')) node.style.width = w + 'px';
+        node.style.aspectRatio = w + ' / ' + h;
+      }
     }
     if (getAttrRaw(view, 'contentModeCover')) node.style.objectFit = 'cover';
     else if (getAttrRaw(view, 'contentModeFit')) node.style.objectFit = 'contain';
@@ -10588,11 +10599,6 @@
       '  font-size: 17px; font-weight: 400; color: #6e6e73;',
       '  margin: 0; line-height: 1.35;',
       '}',
-      // image, UI.image. Default (no `size` attr): fills the
-      // container width and keeps aspect ratio. A `size` attr sets
-      // explicit width/height inline (see applyImageAttrs). Rounded
-      // corners match the section-card radius language; object-fit
-      // defaults to contain (no crop) and flips to cover under `fill`.
       // canvas draw-surface (2D games). Fills the viewport: the only
       // consumer today is a full-screen game whose `canvas` is the page's
       // root view. touch-action/user-select are off so taps don't pan,
@@ -10624,10 +10630,27 @@
       '  touch-action: none;',
       '  overscroll-behavior: none;',
       '}',
+      // image, UI.image. Without `size` the picture shows at its own
+      // width, never wider than the space it sits in and never enlarged,
+      // with its height following its shape. `fit-content` is what keeps
+      // a column (a vstack, a form) from stretching it: an image only
+      // fills the width when it asks to, with `width fill`. iOS draws the
+      // same box (MarImageBox). Its size is only known once the file
+      // arrives, which is what `size` is for (applyImageAttrs). Rounded
+      // corners match the section-card radius language; object-fit
+      // defaults to contain (no crop) and flips to cover under `cover`.
+      // A picture that fails to arrive draws no alt text in the page, as
+      // on the phone (font-size 0): the browser lays that text out inside
+      // the image, and a frame 64 wide would grow tall enough to hold it
+      // and push the page down, which is what `size` is there to stop.
+      // The alt still names the picture to assistive tech.
       '.mar-image {',
-      '  display: block; max-width: 100%; height: auto;',
+      '  display: block; width: -moz-fit-content; width: fit-content;',
+      '  max-width: 100%; height: auto;',
       '  border-radius: 10px; object-fit: contain;',
+      '  font-size: 0;',
       '}',
+      '.mar-image.mar-w-fill { width: 100%; }',
       // errorText: red + semi-bold so "couldn't reach the server"
       // and similar destructive-state messages jump out from the
       // surrounding plain body text. The shade is iOS systemRed
@@ -13063,8 +13086,8 @@
         // Clear inline sizing/object-fit before re-applying so a model
         // change that drops the size/contentMode attr doesn't leave a
         // stale style behind.
-        node.style.width = ''; node.style.height = '';
-        node.style.maxWidth = ''; node.style.objectFit = '';
+        node.style.width = ''; node.style.aspectRatio = '';
+        node.style.objectFit = '';
         applyImageAttrs(node, newView);
         break;
       }

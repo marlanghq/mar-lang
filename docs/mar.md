@@ -164,7 +164,18 @@ travel with the build:
   preserved).
 - `mar build` copies the whole tree into `dist/` so they ship with the
   deployed bundle. Dotfiles (`.DS_Store`, `.env`, …) are skipped.
-- Reference them by absolute path, e.g. `image [] { src = "/logo.png", alt = "…" }`.
+- Reference them by absolute path, e.g. `image [ size (px 512) (px 512) ] { src = "/logo.png", alt = "…" }`.
+
+An image's `size` is a frame that keeps its place: the page lays it out
+before the file arrives, so nothing moves when the picture shows up. Give
+it the picture's own pixels, or any w by h with the shape you want. The
+frame is never wider than the space it sits in and keeps its shape when it
+shrinks; `fit` (the default) shows the whole picture inside it and `cover`
+fills it, cropping the overflow. Add `width fill` to span the available
+width at the same shape, and `height fill` to take the height left to it
+in a column. Without `size` an image shows at its own width, never wider
+than the space and never enlarged, and takes its place only once the file
+has arrived. Web and iOS draw the same box.
 
 The asset is fetched over HTTP like any other resource, the same on web
 and on iOS/Android (`AsyncImage` fetches from the app's server). It is

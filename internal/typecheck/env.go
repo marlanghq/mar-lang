@@ -2329,9 +2329,13 @@ func stdlibBindings() map[string]Type {
 		// chars/lines only into input attrs (enforced by the type).
 		"uiPx": TArrow{From: TInt, To: TPixels()},
 
-		// size : Pixels -> Pixels -> Attr Image, fixed width + height
-		// for an image (e.g. a 64x64 avatar). Without it the image fills
-		// its container width and keeps its aspect ratio.
+		// size : Pixels -> Pixels -> Attr Image, the image's frame, w by
+		// h (e.g. a 64x64 avatar). The frame keeps its place before the
+		// file arrives, so the page does not move when it does; it is
+		// never wider than the space it sits in and keeps its w:h shape
+		// when it shrinks. With `width fill` it spans the available width
+		// at the same shape. Without `size` the image shows at its own
+		// width, never wider than the space and never enlarged.
 		"uiSize": TArrow{From: TPixels(), To: TArrow{From: TPixels(), To: TAttr(TAttrImageHost())}},
 
 		// fit / cover : Attr Image, how the image fills its frame.
@@ -2806,7 +2810,8 @@ func stdlibBindings() map[string]Type {
 		// text description: for screen readers and a future text/CLI
 		// renderer where alt IS the rendering. An empty alt ("") is the
 		// deliberate "decorative, ignore me" escape.
-		// Attrs (Image-hosted): `size (px w) (px h)`, `fit`, `fill`.
+		// Attrs (Image-hosted): `size (px w) (px h)`, `fit`, `cover`,
+		// plus the universal `width fill`.
 		//
 		// RASTER ONLY: PNG / JPEG / WebP / GIF, the formats all three
 		// runtimes decode natively (web <img>, iOS UIImage/AsyncImage,

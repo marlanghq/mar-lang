@@ -213,6 +213,33 @@ if args.count >= 4, args[1] == "--today" {
     exit(0)
 }
 
+// The box UI.image takes on the phone, for each case
+// "sizeW,sizeH,naturalW,naturalH,fills,availableW,availableH": a `size` or
+// natural side of 0 is none, fills is "w" for `width fill`, "h" for `height
+// fill`, "wh" for both and "-" for neither, and an available side of "-" is
+// a container that does not say. Prints "w h", the numbers MarImageBox lays
+// the picture out in (parityfixture.ImageBoxes holds the web's for the same
+// cases).
+if args.count >= 3, args[1] == "--image-box" {
+    for text in args[2...] {
+        let f = text.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        guard f.count == 7, let sw = Double(f[0]), let sh = Double(f[1]),
+              let nw = Double(f[2]), let nh = Double(f[3]) else {
+            print("\(text) malformed")
+            continue
+        }
+        let box = MarBuiltins.imageBox(
+            declared: sw == 0 && sh == 0 ? nil : (sw, sh),
+            natural: nw == 0 && nh == 0 ? nil : (nw, nh),
+            fillsWidth: f[4].contains("w"),
+            fillsHeight: f[4].contains("h"),
+            available: f[5] == "-" ? nil : Double(f[5]),
+            availableHeight: f[6] == "-" ? nil : Double(f[6]))
+        print("\(box.w) \(box.h)")
+    }
+    exit(0)
+}
+
 // Sixth mode: the REQUEST a Service.call sends, built by the phone's own
 // buildServiceRequest from a value in a program. The server's guard is what
 // has to accept these bytes, so the test hands them to the server.

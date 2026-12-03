@@ -389,7 +389,7 @@ func viewBuiltins() map[string]Value {
 		"uiErrorText": textLeaf("errorText", "UI.errorText"),
 
 		// uiImage : List (Attr Image) -> { src, alt } -> View msg
-		// Emits an "image" tag carrying src + alt (and any size/fit/fill
+		// Emits an "image" tag carrying src + alt (and any size/fit/cover
 		// attrs). alt is a required record field, never optional.
 		"uiImage": nativeFn(2, func(args []Value) (Value, error) {
 			attrs, err := collectAttrs(args[0], "UI.image")
@@ -513,8 +513,8 @@ func viewBuiltins() map[string]Value {
 			}
 			return lengthValue("px", n.V), nil
 		}),
-		// uiSize: fixed width + height for an image. Packs both Pixels
-		// values into the attr payload; the renderer reads w/h.
+		// uiSize: the image's frame, w by h. Packs both Pixels values
+		// into the attr payload; the renderers read w/h.
 		"uiSize": nativeFn(2, func(args []Value) (Value, error) {
 			return makeAttr("size", VRecord{
 				Fields: map[string]Value{"w": args[0], "h": args[1]},

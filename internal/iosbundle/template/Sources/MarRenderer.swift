@@ -1080,38 +1080,86 @@ private func pickerLabel(_ view: MarView, _ value: MarValue) -> String {
     return s
 }
 
-/// UI.image: AsyncImage with optional fixed size + content mode.
-/// Without a `size` attr the image fills its container width and keeps
-/// its aspect ratio; with one it pins width + height in points. fit
-/// (default) shows the whole image; fill crops to cover. alt is always
-/// present (required record field; "" = decorative).
+/// UI.image: an AsyncImage in the box MarImageBox gives it, the same box
+/// the web's .mar-image draws. With `size` the box is a frame known
+/// before the file arrives, so the screen does not move when it does;
+/// fit (default) shows the whole picture inside it, cover fills it and
+/// crops what overflows. Without `size` the picture shows at its own
+/// width, never wider than the space and never enlarged, and takes its
+/// place once it arrives. alt is always present (required record
+/// field; "" = decorative).
 private struct MarUIImage: View {
     let view: MarView
 
     var body: some View {
-        let (w, h) = imageSize(view)
+        let declared = imageFrame(view)
         let cover = imagePresent(view, "contentModeCover")
-        // A root-relative src ("/logo.png", a file in public/) is served
-        // by the app's server, the same place the web page loads it from,
-        // so it resolves against the server's base URL like every other
-        // request the app makes. Read bare, it is a URL with no scheme and
-        // no host, and URLSession refuses it.
-        AsyncImage(url: MarDispatcher.shared.resolve(path: imageAttrString(view, "src"))) { phase in
-            if let image = phase.image {
-                image
-                    .resizable()
-                    .aspectRatio(contentMode: cover ? .fill : .fit)
-            } else if phase.error != nil {
-                Color.gray.opacity(0.15)
-            } else {
-                Color.gray.opacity(0.08)
+        MarImageBox(declared: declared,
+                    fillsWidth: imageFills(view, "width"),
+                    fillsHeight: imageFills(view, "height")) {
+            // A root-relative src ("/logo.png", a file in public/) is
+            // served by the app's server, the same place the web page
+            // loads it from, so it resolves against the server's base URL
+            // like every other request the app makes. Read bare, it is a
+            // URL with no scheme and no host, and URLSession refuses it.
+            AsyncImage(url: MarDispatcher.shared.resolve(path: imageAttrString(view, "src"))) { phase in
+                if let image = phase.image {
+                    // The picture takes the whole box and is centered in it,
+                    // as the web's object-fit and object-position 50% 50%
+                    // draw it: fit shows all of it, cover fills the box and
+                    // the clip below crops what spills over. The zero
+                    // minimums keep a cover picture larger than the box from
+                    // growing the frame, which would pin it to the top-left.
+                    image
+                        .resizable()
+                        .aspectRatio(contentMode: cover ? .fill : .fit)
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                } else if declared == nil {
+                    Color.clear.frame(width: 0, height: 0)
+                } else if phase.error != nil {
+                    Color.gray.opacity(0.15)
+                } else {
+                    Color.gray.opacity(0.08)
+                }
             }
         }
-        .frame(width: w, height: h)
-        .frame(maxWidth: w == nil ? .infinity : nil)
         .clipped()
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .accessibilityLabel(imageAttrString(view, "alt"))
+    }
+}
+
+/// The layout of UI.image: it takes the box MarBuiltins.imageBox works
+/// out from the frame (`size`), the picture's own size, the fills and the
+/// room offered, and gives all of it to the picture. Its height follows the
+/// shape and ignores the height offered unless the image fills its height,
+/// like the web's `height: auto`; a plain .frame cannot say that.
+private struct MarImageBox: Layout {
+    let declared: CGSize?
+    let fillsWidth: Bool
+    let fillsHeight: Bool
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let picture = subviews.first else { return .zero }
+        var natural: (w: Double, h: Double)? = nil
+        if declared == nil {
+            // A resizable image's ideal size is the picture's own size,
+            // in points (AsyncImage reads the file at scale 1).
+            let own = picture.sizeThatFits(.unspecified)
+            natural = (Double(own.width), Double(own.height))
+        }
+        let box = MarBuiltins.imageBox(
+            declared: declared.map { (Double($0.width), Double($0.height)) },
+            natural: natural,
+            fillsWidth: fillsWidth,
+            fillsHeight: fillsHeight,
+            available: proposal.width.map { Double($0) },
+            availableHeight: proposal.height.map { Double($0) })
+        return CGSize(width: box.w, height: box.h)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 
@@ -1129,15 +1177,32 @@ private func imagePresent(_ view: MarView, _ name: String) -> Bool {
     return false
 }
 
-/// Reads the `size` attr ({w, h} of px length-values) into
-/// (width?, height?) in points. nil when absent or malformed.
-private func imageSize(_ view: MarView) -> (CGFloat?, CGFloat?) {
+/// Reads the `size` attr ({w, h} of px length-values) as the image's
+/// frame in points. nil when absent, malformed, or a side is 0 or less,
+/// which the web reads as no frame too.
+private func imageFrame(_ view: MarView) -> CGSize? {
     for a in view.attrs where a.name == "size" {
-        if case .record(let fields, _) = a.value {
-            return (pxAmount(fields["w"]), pxAmount(fields["h"]))
+        if case .record(let fields, _) = a.value,
+           let w = pxAmount(fields["w"]), let h = pxAmount(fields["h"]),
+           w > 0, h > 0 {
+            return CGSize(width: w, height: h)
         }
     }
-    return (nil, nil)
+    return nil
+}
+
+/// True when the image carries `width fill` (axis "width") or `height
+/// fill` (axis "height"): its box then takes the room offered on that axis
+/// (MarFillSizing still lays the wrapper out the way it does for every view).
+private func imageFills(_ view: MarView, _ axis: String) -> Bool {
+    for a in view.attrs where a.name == axis {
+        if case .record(let fields, _) = a.value,
+           case .string(let unit) = fields["__unit"] ?? .unit,
+           unit == "fill" {
+            return true
+        }
+    }
+    return false
 }
 
 /// Unwraps a px length-value record ({__unit:"px", amount:N}) to N.
