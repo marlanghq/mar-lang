@@ -1091,7 +1091,12 @@ private struct MarUIImage: View {
     var body: some View {
         let (w, h) = imageSize(view)
         let cover = imagePresent(view, "contentModeCover")
-        AsyncImage(url: URL(string: imageAttrString(view, "src"))) { phase in
+        // A root-relative src ("/logo.png", a file in public/) is served
+        // by the app's server, the same place the web page loads it from,
+        // so it resolves against the server's base URL like every other
+        // request the app makes. Read bare, it is a URL with no scheme and
+        // no host, and URLSession refuses it.
+        AsyncImage(url: MarDispatcher.shared.resolve(path: imageAttrString(view, "src"))) { phase in
             if let image = phase.image {
                 image
                     .resizable()
