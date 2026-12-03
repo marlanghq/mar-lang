@@ -9928,6 +9928,13 @@
       '  font-size: 16px;',
       '}',
       '.mar-section-body > *:last-child { border-bottom: none; }',
+      // An image's own size is its picture's size, and the row's 10px of
+      // breathing room goes around it, the way a Form row's insets sit
+      // around the image on iOS. Under the global border-box the padding
+      // would come out of the image, and `size (px 64) (px 64)` would draw
+      // a 64x44 picture. The 22px floor is a text row's height, not an
+      // image's, so a short image keeps its own height.
+      '.mar-section-body > .mar-image { box-sizing: content-box; min-height: 0; }',
       // Mobile browsers paint their OWN press highlight on a tapped link or
       // button, and they paint it over the element's border box. Every
       // interactive surface here already paints its own press feedback, and
