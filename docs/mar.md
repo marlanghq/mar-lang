@@ -177,6 +177,22 @@ in a column. Without `size` an image shows at its own width, never wider
 than the space and never enlarged, and takes its place only once the file
 has arrived. Web and iOS draw the same box.
 
+`mar check` points out an image whose `src` is a file in `public/` and
+that has no `size`, and prints the line to add, read from the file (a
+photo's EXIF orientation included):
+
+```
+Warn: Frontend/Home.mar:42: the image /hero.png has no size,
+      so the page moves when it arrives.
+
+Hint: add the picture's own size to the image's list, and its
+      place is kept before it arrives:
+        size (px 1600) (px 900)
+```
+
+It is a warning, so the check still passes. An image whose attributes or
+`src` are worked out elsewhere is left alone.
+
 The asset is fetched over HTTP like any other resource, the same on web
 and on iOS/Android (`AsyncImage` fetches from the app's server). It is
 **not** inlined into the page or bundled into the native app binary, so a

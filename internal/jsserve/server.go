@@ -112,26 +112,43 @@ func serveStaticOrShell(w http.ResponseWriter, r *http.Request, lp *LiveProgram)
 		http.NotFound(w, r)
 		return
 	}
-	if dir := currentPublicDir(); dir != "" && r.URL.Path != "/" {
-		clean := path.Clean(r.URL.Path) // collapses .. and duplicate slashes
-		// Skip any path with a dotfile segment (.env, .git, .DS_Store…).
-		// Matches the build's copyPublicDir, which never ships them, so
-		// dev and a deployed bundle agree, and a stray secret dropped
-		// in public/ isn't served by accident.
-		if hasDotSegment(clean) {
-			renderShell(w, lp)
+	if dir := currentPublicDir(); dir != "" {
+		if file, ok := PublicFile(dir, r.URL.Path); ok {
+			http.ServeFile(w, r, file)
 			return
-		}
-		candidate := filepath.Join(dir, filepath.FromSlash(clean))
-		if rel, err := filepath.Rel(dir, candidate); err == nil &&
-			rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
-				http.ServeFile(w, r, candidate)
-				return
-			}
 		}
 	}
 	renderShell(w, lp)
+}
+
+// PublicFile maps a URL path to the file in the project's public/ folder
+// (dir) that the app serves for it, and reports false when it serves none.
+// The path is cleaned and confined to dir: `..` traversal and absolute
+// escapes can't reach outside the folder. A path with a dotfile segment
+// (.env, .git, .DS_Store…) is never served, matching the build's
+// copyPublicDir, which never ships them, so dev and a deployed bundle
+// agree and a stray secret dropped in public/ isn't served by accident.
+// Neither is a path the runtime owns (ReservedPublicPath), which `mar dev`
+// and `mar build` refuse to start with. `mar check` asks the same question
+// when it reads the size of a picture an image points at.
+func PublicFile(dir, urlPath string) (string, bool) {
+	if urlPath == "" || urlPath == "/" {
+		return "", false
+	}
+	clean := path.Clean("/" + urlPath) // collapses .. and duplicate slashes
+	if hasDotSegment(clean) || ReservedPublicPath(strings.TrimPrefix(clean, "/")) != "" {
+		return "", false
+	}
+	candidate := filepath.Join(dir, filepath.FromSlash(clean))
+	rel, err := filepath.Rel(dir, candidate)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	info, err := os.Stat(candidate)
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	return candidate, true
 }
 
 // hasDotSegment reports whether any slash-separated segment of a

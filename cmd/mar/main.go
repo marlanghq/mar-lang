@@ -1023,6 +1023,10 @@ func runCheck(path string) int {
 				fmt.Printf("    %s : %s\n", vname, typecheck.Pretty(t))
 			}
 		}
+		// Not an error: the app works, but each of these pictures moves
+		// the page when it arrives, and the check can read the size that
+		// keeps its place (ADR 0043).
+		printImageSizeHints(imageSizeHints(proj))
 		return 0
 	}
 	// A file inside a project is checked AS the project. Both halves of the
