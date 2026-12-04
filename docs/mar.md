@@ -477,7 +477,7 @@ each frontend chooses its own words for each case.
 
 ### 4.1 Entity API
 
-An entity is a database-backed record. It carries schema only, no API and no business logic. `Entity.define` takes the table name, a `columns` record whose field names and types mirror the record, and a `uniques` list:
+An entity is a database-backed record. It carries schema only, no API and no business logic. `Entity.define` takes the table name, a `columns` record whose field names and types mirror the record, and a `uniques` list. Every column needs a field in the record and every field needs a column: a read returns every column, so `mar check` refuses one without the other.
 
 ```elm
 type alias Task =

@@ -1237,11 +1237,12 @@ func checkRecordTypeAgainstSchema(e ast.Expr, schema entitySchema, op string, re
 // ADR 0022 says every `case` is total. This is the one way a checked program
 // reaches a branch that cannot match, so it is refused where it is written.
 //
-// The other direction — a COLUMN with no field in the row type — is left
-// alone. Measured, it reads back fine: the record carries a field the type
-// does not mention, and no program can observe it because naming it would not
-// type-check. Where it does bite is `Repo.create`, which must supply every
-// column, and the call site already says so.
+// The other direction is refused too: a COLUMN with no field in the row type.
+// Every read hands back every column, so the record carries a value its type
+// does not mention. The program cannot name it, but it still leaves: a
+// service that answers with rows sends it to every client (`apiKey` beside
+// `id` and `name`), and `==` counts it, so a row is never equal to a record
+// of its own type.
 func checkRowTypesAgainstSchemas(schemas map[string]entitySchema, ctx lintCtx) []ShapeIssue {
 	if ctx.exprTypes == nil {
 		return nil
@@ -1327,6 +1328,21 @@ func compareRowWithColumns(row TRecord, schema entitySchema, ctx lintCtx) []Shap
 					schema.bind, name, msg[len("got "):], col.kind),
 			})
 		}
+	}
+	for _, name := range schema.order {
+		if _, inRow := row.Fields[name]; inRow {
+			continue
+		}
+		issues = append(issues, ShapeIssue{
+			Module: schema.module,
+			Pos:    pos,
+			Message: fmt.Sprintf(
+				"Entity.define: %q has a column %q and the row type of %q has no field for it (has: %s).\n"+
+					"  Every read hands back every column, so this value goes out in every response "+
+					"that sends a row, and `==` counts it, while the program can never name it.\n"+
+					"  Add `%s` to the row type, or remove the column",
+				schema.tableName, name, schema.bind, strings.Join(row.Order, ", "), name),
+		})
 	}
 	return issues
 }

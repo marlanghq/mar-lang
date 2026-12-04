@@ -88,16 +88,36 @@ func TestARowFieldOfTheWrongTypeIsRefused(t *testing.T) {
 	}
 }
 
-func TestAColumnWithNoRowFieldIsLeftAlone(t *testing.T) {
-	// Measured: it reads back fine. The record carries a field the type does
-	// not mention, and naming it would not type-check, so no program can
-	// observe it. Where it bites is `Repo.create`, and the call site already
-	// says so.
-	if issues := lintWithTypes(t, entitySrc(
-		`id : Int`,
-		`id    = Entity.serial
-            , extra = Entity.int Entity.notNull`)); len(issues) > 0 {
-		t.Fatalf("this is not something to refuse: %s", issues[0].Message)
+// Every read hands back every column. A column the row type leaves out still
+// rides along in each row: `Repo.all accounts` answered
+// [{"apiKey":"sk_live_acme","id":1,"name":"acme"}] to a client whose type says
+// { id, name }, and a row compared with a literal of its own type was False.
+func TestAColumnWithNoRowFieldIsRefused(t *testing.T) {
+	issues := lintWithTypes(t, entitySrc(
+		`id : Int
+    , name : String`,
+		`id     = Entity.serial
+            , name   = Entity.text Entity.notNull
+            , apiKey = Entity.text Entity.notNull`))
+	if len(issues) != 1 {
+		t.Fatalf("want one issue for the hidden column, got %d: %v", len(issues), issues)
+	}
+	for _, want := range []string{`"apiKey"`, `"rows"`, "no field for it", "goes out in every response", "Add `apiKey` to the row type"} {
+		if !strings.Contains(issues[0].Message, want) {
+			t.Errorf("the message must mention %q, got: %s", want, issues[0].Message)
+		}
+	}
+}
+
+// The serial id is a column like any other: a row type without `id` would send
+// it to every client all the same.
+func TestASerialColumnWithNoRowFieldIsRefused(t *testing.T) {
+	issues := lintWithTypes(t, entitySrc(
+		`name : String`,
+		`id   = Entity.serial
+            , name = Entity.text Entity.notNull`))
+	if len(issues) != 1 || !strings.Contains(issues[0].Message, `column "id"`) {
+		t.Fatalf("want the missing `id` refused, got: %v", issues)
 	}
 }
 
