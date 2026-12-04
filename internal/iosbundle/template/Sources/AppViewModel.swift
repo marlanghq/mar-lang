@@ -287,6 +287,7 @@ final class AppViewModel {
     /// The app reloads its program in the background right after cold start,
     /// and the driver must not run twice against the same launch.
     private static var navLifecycleStarted = false
+    private static var layoutProbeStarted = false
 
     /// The screen's visible strings, deduplicated and sorted.
     ///
@@ -958,6 +959,14 @@ final class AppViewModel {
             MarLiveRuntimes.reset()
             Task { @MainActor in
                 await NavLifecycle.run(script)
+            }
+        }
+        if let pages = ProcessInfo.processInfo.environment["MAR_LAYOUT_PROBE"],
+           !pages.isEmpty, !AppViewModel.layoutProbeStarted {
+            AppViewModel.layoutProbeStarted = true
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                await LayoutProbe.run(pages)
             }
         }
         if let step = ProcessInfo.processInfo.environment["MAR_SIGNIN_CHECK"],

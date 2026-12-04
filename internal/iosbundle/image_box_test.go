@@ -105,8 +105,8 @@ func TestThePhoneImageViewWiresTheTestedFunction(t *testing.T) {
 	body = body[start : start+end]
 	for _, want := range []string{
 		"MarImageBox(declared: declared,",
-		"fillsWidth: imageFills(view, \"width\"),",
-		"fillsHeight: imageFills(view, \"height\")) {",
+		"fillsWidth: marFills(view, \"width\"),",
+		"fillsHeight: heightGiven && marFills(view, \"height\")) {",
 		"let declared = imageFrame(view)",
 		"let own = picture.sizeThatFits(.unspecified)",
 		"natural = (Double(own.width), Double(own.height))",

@@ -18,8 +18,9 @@ import (
 //     there before the file arrives and keeps its shape when it shrinks;
 //   - under `width fill` the frame takes the row's width, not its own;
 //   - `height fill` grows the image into the height a column or a
-//     navigation body has left (flex grow from 0), and without `size` the
-//     browser then works its width out from that height;
+//     navigation body has left (flex grow from 0, never below its own box:
+//     ADR 0044), and without `size` the browser then works its width out
+//     from that height;
 //   - in a section row the image sizes its content box and has no 22px
 //     floor, so the row's 10px of padding goes around the picture instead of
 //     coming out of it under the page's global border-box.
@@ -53,7 +54,8 @@ func TestTheBrowserImageDrawsTheSharedBox(t *testing.T) {
 	if !strings.Contains(rt, "'.mar-image.mar-w-fill { width: 100%; }',") {
 		t.Error("an image with `width fill` no longer spans the row")
 	}
-	if !strings.Contains(rt, "'.mar-vstack > .mar-h-fill,',\n      '.mar-nav-body > .mar-h-fill { flex: 1 1 0; min-height: 0; }',") {
+	if !strings.Contains(rt, "'.mar-vstack > .mar-h-fill,',\n      '.mar-nav-body > .mar-h-fill,',") ||
+		!strings.Contains(rt, "'.mar-centered > .mar-h-fill { flex: 1 1 0; min-height: min-content; }',") {
 		t.Error("`height fill` in a column or a navigation body no longer grows into the height left")
 	}
 	if !strings.Contains(rt, "'.mar-section-body > .mar-image { box-sizing: content-box; min-height: 0; }',") {

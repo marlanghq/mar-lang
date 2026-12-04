@@ -66,14 +66,27 @@ struct MarPageHost: View {
                 } else {
                     // Bare leaf or stack at the root: wrap in a
                     // ScrollView so long content is reachable.
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            MarRenderer(view: view) { msg in
-                                runtime.dispatch(msg)
+                    //
+                    // The page is a column at least as tall as the
+                    // screen (ADR 0044), as on the web, so a root with
+                    // `height fill` fills it. A ScrollView offers no
+                    // height of its own, so the frame offers the screen's
+                    // (idealHeight replaces the height it leaves open)
+                    // and grows with content taller than that.
+                    GeometryReader { screen in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 0) {
+                                MarRenderer(view: view) { msg in
+                                    runtime.dispatch(msg)
+                                }
                             }
+                            .frame(maxWidth: .infinity,
+                                   minHeight: max(screen.size.height - 32, 0),
+                                   idealHeight: max(screen.size.height - 32, 0),
+                                   alignment: .topLeading)
+                            .layoutProbeBody()
+                            .padding(16)
                         }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             } else if let err = runtime.lastError {

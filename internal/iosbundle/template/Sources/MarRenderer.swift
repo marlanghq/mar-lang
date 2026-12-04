@@ -24,13 +24,22 @@ struct MarRenderer: View {
     let view: MarView
     let dispatch: (MarValue) -> Void
 
+    /// Whether the container this view sits in gives it a height of its own
+    /// (ADR 0044): what a `height fill` here takes, and what `centered` and
+    /// `spacer` fill.
+    @Environment(\.marHeightGiven) private var heightGiven
+
     var body: some View {
         // Universal layout pass: every view honors the `width fill`
         // / `height fill` sizing attrs (the iOS mirror of the web's
         // applyLayoutAttrs + .mar-w-fill / .mar-h-fill classes).
         // Wrapped around the per-tag content so the attr composes
         // with any tag, exactly like the web's shared createDOM tail.
+        #if DEBUG
+        content.modifier(MarFillSizing(view: view)).modifier(LayoutProbeBox(view: view))
+        #else
         content.modifier(MarFillSizing(view: view))
+        #endif
     }
 
     @ViewBuilder
@@ -135,8 +144,16 @@ struct MarRenderer: View {
             // SwiftUI's Spacer expands along the parent stack's main
             // axis. Inside an HStack it pushes siblings apart
             // horizontally; inside a VStack, vertically. Standalone
-            // it's a max-width invisible filler.
-            Spacer()
+            // it's a max-width invisible filler. In a column whose
+            // height comes from its content there is nothing left over
+            // to push with, so it takes no height (ADR 0044), as on
+            // the web; a row always gives its children a height, so
+            // this never stops a spacer in a row.
+            if heightGiven {
+                Spacer()
+            } else {
+                Spacer(minLength: 0).frame(height: 0)
+            }
 
         case "toggle":
             MarUIToggle(view: view, dispatch: dispatch)
@@ -169,10 +186,14 @@ struct MarRenderer: View {
             // into unrelated sections. In practice a page tends
             // to have one reorderable section per Form, so this
             // matches user expectations.
+            //
+            // A row of a form is as tall as what it shows, so nothing in
+            // it is given a height to fill (ADR 0044).
             Form {
                 ForEach(0..<view.children.count, id: \.self) { i in
                     MarRenderer(view: view.children[i], dispatch: dispatch)
                 }
+                .environment(\.marHeightGiven, false)
             }
             .environment(\.editMode, .constant(anySectionEditing(view.children) ? .active : .inactive))
 
@@ -181,6 +202,7 @@ struct MarRenderer: View {
                 ForEach(0..<view.children.count, id: \.self) { i in
                     MarRenderer(view: view.children[i], dispatch: dispatch)
                 }
+                .environment(\.marHeightGiven, false)
             }
             .environment(\.editMode, .constant(anySectionEditing(view.children) ? .active : .inactive))
 
@@ -211,11 +233,22 @@ struct MarRenderer: View {
             //
             // The `align` attr picks the cross-axis (vertical)
             // alignment: top / center / bottom; default center.
+            //
+            // A child with `height fill` takes the row's height (ADR
+            // 0044), so every child is given one. When the row's own
+            // height comes from its content, that is the height of its
+            // tallest child: the row is laid out at its ideal height
+            // (fixedSize) and the filling children stretch to it, as a
+            // CSS row stretches them. Without it the greedy frame of a
+            // filling child would make the row as tall as the screen.
             HStack(alignment: hstackAlignment(), spacing: 12) {
                 ForEach(0..<view.children.count, id: \.self) { i in
                     MarRenderer(view: view.children[i], dispatch: dispatch)
                 }
             }
+            .environment(\.marHeightGiven, true)
+            .fixedSize(horizontal: false,
+                       vertical: !ownHeightGiven && view.children.contains(where: fillsHeight))
 
         case "vstack":
             // Two modes, mirroring the web's align-items handling:
@@ -230,12 +263,19 @@ struct MarRenderer: View {
             //     sit at that cross-axis position (web's align-items:
             //     flex-start/center/flex-end). The stack itself still
             //     spans the full width so the position is meaningful.
+            //
+            // A column gives its children a height only when it has one
+            // of its own (ADR 0044): then a child with `height fill`
+            // takes what the others leave. A column whose height comes
+            // from its content has nothing left over, and a filling
+            // child keeps its own height.
             if let al = vstackAlignment() {
                 VStack(alignment: al, spacing: 8) {
                     ForEach(0..<view.children.count, id: \.self) { i in
                         MarRenderer(view: view.children[i], dispatch: dispatch)
                     }
                 }
+                .environment(\.marHeightGiven, ownHeightGiven)
                 .frame(maxWidth: .infinity,
                        alignment: Alignment(horizontal: al, vertical: .center))
             } else {
@@ -245,6 +285,7 @@ struct MarRenderer: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+                .environment(\.marHeightGiven, ownHeightGiven)
             }
 
         case "textField":
@@ -265,6 +306,12 @@ struct MarRenderer: View {
             // screen Loading / EmptyState views. The child's
             // intrinsic size is preserved; just the surrounding
             // container is stretched.
+            //
+            // It fills the way a view with `width fill` and `height
+            // fill` does (ADR 0044): the height only where its container
+            // gives one, so in a column whose height comes from its
+            // content it is as tall as its child. Its child is given
+            // that same height: a `height fill` child takes all of it.
             Group {
                 if let child = view.children.first {
                     MarRenderer(view: child, dispatch: dispatch)
@@ -272,7 +319,7 @@ struct MarRenderer: View {
                     EmptyView()
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .frame(maxWidth: .infinity, maxHeight: heightGiven ? .infinity : nil, alignment: .center)
 
         case "sheet":
             // iOS page sheet: same modal-from-bottom behavior we get
@@ -331,6 +378,18 @@ struct MarRenderer: View {
         return nil
     }
 
+    /// Whether this stack has a height of its own to give its children:
+    /// it fills its height, and its container gives it one (ADR 0044).
+    private var ownHeightGiven: Bool {
+        heightGiven && marFillsHeight(view)
+    }
+
+    /// Whether a child stretches to the height its container gives it:
+    /// `height fill`, or `centered`, which fills both ways.
+    private func fillsHeight(_ child: MarView) -> Bool {
+        child.tag == "centered" || marFillsHeight(child)
+    }
+
     private func boolAttr(_ name: String) -> Bool {
         for a in view.attrs where a.name == name {
             if case .bool(let b) = a.value { return b }
@@ -361,6 +420,41 @@ struct MarRenderer: View {
     }
 }
 
+/// Whether the container a view sits in gives it a height of its own, the
+/// height a `height fill` there takes (ADR 0044). The page body, a column
+/// with a height of its own, a row (whose height is given to every child,
+/// either its own or that of its tallest child), `centered` with a height,
+/// and a sheet give one; a column whose height comes from its content, a
+/// form, a list and a section's rows do not. The page is a container with
+/// a height, which is why the default is true.
+private struct MarHeightGivenKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var marHeightGiven: Bool {
+        get { self[MarHeightGivenKey.self] }
+        set { self[MarHeightGivenKey.self] = newValue }
+    }
+}
+
+/// Whether a view carries `height fill`.
+func marFillsHeight(_ view: MarView) -> Bool {
+    marFills(view, "height")
+}
+
+/// Whether a view carries `fill` on the named axis ("width" / "height").
+private func marFills(_ view: MarView, _ name: String) -> Bool {
+    for a in view.attrs where a.name == name {
+        if case .record(let fields, _) = a.value,
+           case .string(let unit) = fields["__unit"] ?? .unit,
+           unit == "fill" {
+            return true
+        }
+    }
+    return false
+}
+
 // MarFillSizing applies the universal `width fill` / `height fill`
 // sizing attrs (Size records with __unit == "fill") to any rendered
 // view, SwiftUI's .frame(maxWidth/maxHeight: .infinity), the iOS
@@ -370,12 +464,18 @@ struct MarRenderer: View {
 // centered in its claimed space). chars / lines stay the inputs' own
 // concern (MarUITextField / MarUITextArea read them directly); fill
 // is the only Size unit that means something on arbitrary views.
+//
+// `height fill` takes a height only where the container gives one
+// (marHeightGiven, ADR 0044). The frame is greedy wherever it is, so
+// elsewhere it would take the whole screen; there the view keeps its own
+// height, as in a CSS column whose height comes from its content.
 private struct MarFillSizing: ViewModifier {
     let view: MarView
+    @Environment(\.marHeightGiven) private var heightGiven
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        switch (hasFill("width"), hasFill("height")) {
+        switch (marFills(view, "width"), heightGiven && marFills(view, "height")) {
         case (false, false):
             content
         case (true, false):
@@ -385,17 +485,6 @@ private struct MarFillSizing: ViewModifier {
         case (true, true):
             content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-    }
-
-    private func hasFill(_ name: String) -> Bool {
-        for a in view.attrs where a.name == name {
-            if case .record(let fields, _) = a.value,
-               case .string(let unit) = fields["__unit"] ?? .unit,
-               unit == "fill" {
-                return true
-            }
-        }
-        return false
     }
 }
 
@@ -516,6 +605,11 @@ private struct MarNavigationStack: View {
         // , Form, List, render at their natural height. VStack
         // collapses Form to zero height because Form measures itself
         // against its container's height which VStack doesn't provide.
+        //
+        // The body is a column as tall as the screen below the bar (ADR
+        // 0044): a `height fill` child takes what the others leave, and
+        // what does not fill sits at the top, as on the web. Without the
+        // frame SwiftUI would center a body shorter than the screen.
         Group {
             if view.children.count == 1 {
                 MarRenderer(view: view.children[0], dispatch: dispatch)
@@ -527,6 +621,8 @@ private struct MarNavigationStack: View {
                 }
             }
         }
+        .environment(\.marHeightGiven, true)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .navigationTitle(titleString)
         .toolbar {
             if let leading = leadingView {
@@ -616,12 +712,15 @@ private struct MarUISection: View {
             IdentifiedRow(id: rowIdentity(child, index: i), child: child)
         }
         let onDeleteAttr = readOnDeleteAttr()
+        // A row is as tall as what it shows, so nothing in it is given a
+        // height to fill (ADR 0044).
         Section(
             header: header.map { Text($0) },
             footer: footer.map { Text($0) }
         ) {
             ForEach(identifiedRows) { row in
                 MarRenderer(view: row.child, dispatch: dispatch)
+                    .environment(\.marHeightGiven, false)
             }
             // A closure rather than a method reference: `performMove` is
             // main-actor (it evaluates Mar) and .onMove takes a plain
@@ -771,9 +870,12 @@ private struct MarUISheet: View {
         Color.clear
             .frame(width: 0, height: 0)
             .sheet(isPresented: binding) {
+                // The sheet has the height the system gives it, whatever
+                // the trigger sits in (ADR 0044).
                 ForEach(0..<view.children.count, id: \.self) { i in
                     MarRenderer(view: view.children[i], dispatch: dispatch)
                 }
+                .environment(\.marHeightGiven, true)
             }
     }
 
@@ -1090,13 +1192,19 @@ private func pickerLabel(_ view: MarView, _ value: MarValue) -> String {
 /// field; "" = decorative).
 private struct MarUIImage: View {
     let view: MarView
+    @Environment(\.marHeightGiven) private var heightGiven
 
     var body: some View {
         let declared = imageFrame(view)
         let cover = imagePresent(view, "contentModeCover")
+        // `width fill` / `height fill` make the box take the room offered on
+        // that axis (MarFillSizing lays the wrapper out the way it
+        // does for every view); a height only where the container gives one
+        // (ADR 0044), since the room a stack offers while measuring is not
+        // that.
         MarImageBox(declared: declared,
-                    fillsWidth: imageFills(view, "width"),
-                    fillsHeight: imageFills(view, "height")) {
+                    fillsWidth: marFills(view, "width"),
+                    fillsHeight: heightGiven && marFills(view, "height")) {
             // A root-relative src ("/logo.png", a file in public/) is
             // served by the app's server, the same place the web page
             // loads it from, so it resolves against the server's base URL
@@ -1189,20 +1297,6 @@ private func imageFrame(_ view: MarView) -> CGSize? {
         }
     }
     return nil
-}
-
-/// True when the image carries `width fill` (axis "width") or `height
-/// fill` (axis "height"): its box then takes the room offered on that axis
-/// (MarFillSizing still lays the wrapper out the way it does for every view).
-private func imageFills(_ view: MarView, _ axis: String) -> Bool {
-    for a in view.attrs where a.name == axis {
-        if case .record(let fields, _) = a.value,
-           case .string(let unit) = fields["__unit"] ?? .unit,
-           unit == "fill" {
-            return true
-        }
-    }
-    return false
 }
 
 /// Unwraps a px length-value record ({__unit:"px", amount:N}) to N.

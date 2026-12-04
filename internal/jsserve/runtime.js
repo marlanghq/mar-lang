@@ -10938,12 +10938,15 @@
       // propagating column: #mar-root → .mar-nav-stack →
       // .mar-nav-body all pass the viewport height down) and centers
       // the child in it. No own height: in a parent that hugs (a
-      // section card) it simply centers horizontally at content
-      // height. Used for full-screen Loading / EmptyState / Error.
+      // section card, a column whose height comes from its content)
+      // it is as tall as its child. It fills the way `width fill`
+      // and `height fill` do (ADR 0044), so in a column it shares
+      // what is left with the other filling children.
+      // Used for full-screen Loading / EmptyState / Error.
       '.mar-centered {',
       '  display: flex; flex-direction: column;',
       '  align-items: center; justify-content: center;',
-      '  flex: 1 1 auto;',
+      '  flex: 1 1 0; min-height: min-content;',
       '  align-self: stretch;',
       '  width: 100%;',
       '  text-align: center;',
@@ -10958,16 +10961,26 @@
       // classes (set by applyLayoutAttrs on any view). The rules are
       // contextual because what "fill" means depends on the parent\'s
       // flex direction: on the parent\'s MAIN axis the child grows as
-      // a flex item (min-size 0 so it truncates instead of
+      // a flex item (min-width 0 so a row truncates instead of
       // overflowing); on the CROSS axis it stretches. So
       // `hstack [] [ text [width fill] a, text [width fill] b ]`
-      // yields equal-width columns, and `height fill` in a vstack
-      // creates the slack that spacer / centered distribute.
+      // yields equal-width columns.
+      //
+      // `height fill` (ADR 0044) takes the height the container
+      // gives. A column (a vstack, the page body, the page itself,
+      // and `centered`, whose one child it gives all of its height)
+      // shares what its other children leave among the children
+      // that fill, equally; when the column\'s height comes from its
+      // content nothing is left, and a filling child keeps its own
+      // height (min-content, never 0). A row stretches it to the
+      // row\'s height: the row\'s own, or its tallest child\'s.
       '.mar-hstack > .mar-w-fill,',
       'a.mar-navigation-link > .mar-w-fill { flex: 1 1 0; min-width: 0; }',
       '.mar-vstack > .mar-w-fill { align-self: stretch; }',
       '.mar-vstack > .mar-h-fill,',
-      '.mar-nav-body > .mar-h-fill { flex: 1 1 0; min-height: 0; }',
+      '.mar-nav-body > .mar-h-fill,',
+      '#mar-root > .mar-h-fill,',
+      '.mar-centered > .mar-h-fill { flex: 1 1 0; min-height: min-content; }',
       '.mar-hstack > .mar-h-fill { align-self: stretch; }',
 
       // Cross-axis alignment: the stack `align` attr (classes set

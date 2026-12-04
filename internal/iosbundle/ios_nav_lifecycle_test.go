@@ -433,7 +433,13 @@ func runtimeVersion(id string) []int {
 	return out
 }
 
+// bootedSimulator picks the device the iOS tests run on: MAR_SIMULATOR (a
+// UDID) when it is set, so a run can stay off a simulator someone else is
+// using; otherwise a booted iPhone on the newest runtime, or one it boots.
 func bootedSimulator() (string, error) {
+	if udid := os.Getenv("MAR_SIMULATOR"); udid != "" {
+		return bootSimulator(udid)
+	}
 	out, err := exec.Command("xcrun", "simctl", "list", "devices", "available", "-j").Output()
 	if err != nil {
 		return "", err
@@ -493,18 +499,24 @@ func bootedSimulator() (string, error) {
 	if candidate == "" {
 		return "", errNoSimulator
 	}
-	out, bootErr := exec.Command("xcrun", "simctl", "boot", candidate).CombinedOutput()
+	return bootSimulator(candidate)
+}
+
+// bootSimulator turns a device on unless it already is, and returns it ready
+// for installs.
+func bootSimulator(udid string) (string, error) {
+	out, bootErr := exec.Command("xcrun", "simctl", "boot", udid).CombinedOutput()
 	alreadyRunning := strings.Contains(string(out), "current state: Booted")
 	if bootErr != nil && !alreadyRunning {
 		return "", bootErr
 	}
 	if !alreadyRunning {
 		// We turned it on, so we owe it a shutdown.
-		claimBootedSimulator(candidate)
+		claimBootedSimulator(udid)
 	}
 	// simctl boot returns before the device accepts installs.
-	_ = exec.Command("xcrun", "simctl", "bootstatus", candidate).Run()
-	return candidate, nil
+	_ = exec.Command("xcrun", "simctl", "bootstatus", udid).Run()
+	return udid, nil
 }
 
 type noSimulatorError struct{}

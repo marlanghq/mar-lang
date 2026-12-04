@@ -10,6 +10,7 @@
 		00734AB29E7B4568CD59D2EE /* MarCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79EC36D575AEBC3C182AB484 /* MarCanvas.swift */; };
 		083C9695A949F8618057F9DF /* Discovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = D26C201F6623B7F54954F499 /* Discovery.swift */; };
 		1A4D72D7511BA7F27300525C /* MarChar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53E8BF74D256ADD608450FF1 /* MarChar.swift */; };
+		20168D786624E78C58AF069E /* LayoutProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2C91495A8FC012BCE82353F /* LayoutProbe.swift */; };
 		2A8A24B8F8B7B91BC5FC81E8 /* MarIntRange.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BD25436BE07553942EAB5F8 /* MarIntRange.swift */; };
 		2A971678EACB5020F4613019 /* MarDecimal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E6B24402BFE4C86F6628838 /* MarDecimal.swift */; };
 		2CEBD3F805F7B14B80F13C54 /* MarEnv.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AC6D6C31DA699017A49EC69 /* MarEnv.swift */; };
@@ -76,6 +77,7 @@
 		916A3698EA9B7DF18D0A0E32 /* MarDict.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarDict.swift; sourceTree = "<group>"; };
 		988AC6EEAED196C0A227432B /* MarSoundBuiltins.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarSoundBuiltins.swift; sourceTree = "<group>"; };
 		A0841188545EE6482E82F797 /* AppViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppViewModel.swift; sourceTree = "<group>"; };
+		B2C91495A8FC012BCE82353F /* LayoutProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayoutProbe.swift; sourceTree = "<group>"; };
 		B978C6A4C024308BE99BE1A3 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
 		C316B9C7635C3035FFE027AE /* MarPath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarPath.swift; sourceTree = "<group>"; };
 		C61E3ACA2EB0929474BC1B37 /* MarFailure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarFailure.swift; sourceTree = "<group>"; };
@@ -124,6 +126,7 @@
 				A0841188545EE6482E82F797 /* AppViewModel.swift */,
 				CF2E7793FD50D2411F55A093 /* ContentView.swift */,
 				D26C201F6623B7F54954F499 /* Discovery.swift */,
+				B2C91495A8FC012BCE82353F /* LayoutProbe.swift */,
 				2601D2B11FA17DA79E7C5038 /* MarApp.swift */,
 				698C9F8D49856062A3E6029F /* MarAppContext.swift */,
 				4B8BEE1B6D5036252F0DB880 /* MarBuiltinCtors.swift */,
@@ -237,6 +240,7 @@
 				E6ACB982CD28754600CF3F10 /* AppViewModel.swift in Sources */,
 				DF2886C32E7C23599EFB1A1B /* ContentView.swift in Sources */,
 				083C9695A949F8618057F9DF /* Discovery.swift in Sources */,
+				20168D786624E78C58AF069E /* LayoutProbe.swift in Sources */,
 				A1A11AF07CC0095511A28656 /* MarApp.swift in Sources */,
 				656F035CBE6E9A6854646E6E /* MarAppContext.swift in Sources */,
 				93DA5C31ECED37C399AB2CC9 /* MarBuiltinCtors.swift in Sources */,
