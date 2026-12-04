@@ -777,6 +777,13 @@ func matchInto(pat ast.Pattern, v Value, env *Env) (*Env, bool) {
 		_, ok := v.(VUnit)
 		return env, ok
 	case *ast.PCtor:
+		// True and False are the constructors of Bool to the checker, and a
+		// Bool is a VBool here, not a VCtor. No user type may declare a
+		// constructor with either name, so a Bool is the only value one of
+		// these patterns meets.
+		if bv, isBool := v.(VBool); isBool {
+			return env, len(p.Args) == 0 && boolCtorName(bv.V) == p.Name
+		}
 		cv, ok := v.(VCtor)
 		if !ok || cv.Tag != p.Name || len(cv.Args) != len(p.Args) {
 			return env, false
@@ -844,6 +851,14 @@ func matchInto(pat ast.Pattern, v Value, env *Env) (*Env, bool) {
 		return env, true
 	}
 	return env, false
+}
+
+// boolCtorName is the constructor a Bool value is, by its name in a pattern.
+func boolCtorName(b bool) string {
+	if b {
+		return "True"
+	}
+	return "False"
 }
 
 // missingFieldMessage names the field that is not there and lists the ones

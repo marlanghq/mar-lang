@@ -1542,8 +1542,138 @@ equalityCases =
         ]
 
 
+-- True and False are the constructors of Bool to the checker, which is what
+-- makes a case over them exhaustive. No runtime stores a Bool as a
+-- constructor value, though: each has a Bool kind of its own. The matcher is
+-- where the two meet, so these cases put a Bool pattern at the top of a case
+-- and inside every pattern that can hold one, against Bools that come from a
+-- literal, a comparison, a decoder and a Dict.
+type BoolBox
+    = BoolBox Bool
+
+
+onOff : Bool -> String
+onOff b =
+    case b of
+        True ->
+            "on"
+
+        False ->
+            "off"
+
+
+offOn : Bool -> String
+offOn b =
+    case b of
+        False ->
+            "off"
+
+        True ->
+            "on"
+
+
+onlyTrue : Bool -> String
+onlyTrue b =
+    case b of
+        True ->
+            "true"
+
+        _ ->
+            "other"
+
+
+pairWith : ( Bool, Int ) -> String
+pairWith p =
+    case p of
+        ( True, 3 ) ->
+            "true3"
+
+        ( False, n ) ->
+            "false" ++ String.fromInt n
+
+        _ ->
+            "other"
+
+
+maybeFlag : Maybe Bool -> String
+maybeFlag m =
+    case m of
+        Just True ->
+            "true"
+
+        Just False ->
+            "false"
+
+        Nothing ->
+            "none"
+
+
+flags : List Bool -> String
+flags xs =
+    case xs of
+        [ True, False ] ->
+            "tf"
+
+        True :: _ ->
+            "headTrue"
+
+        _ ->
+            "other"
+
+
+boxed : BoolBox -> String
+boxed box =
+    case box of
+        BoolBox True ->
+            "true"
+
+        BoolBox False ->
+            "false"
+
+
+decodedFlag : Result String Bool -> String
+decodedFlag r =
+    case r of
+        Ok True ->
+            "true"
+
+        Ok False ->
+            "false"
+
+        Err _ ->
+            "err"
+
+
+patternCases : String
+patternCases =
+    String.join ";"
+        [ "trueLiteral=" ++ onOff True
+        , "falseLiteral=" ++ onOff False
+        , "trueComputed=" ++ onOff (1 < 2)
+        , "falseComputed=" ++ onOff (2 < 1)
+        , "reversedTrue=" ++ offOn (1 < 2)
+        , "reversedFalse=" ++ offOn (2 < 1)
+        , "wildcardTrue=" ++ onlyTrue (1 < 2)
+        , "wildcardFalse=" ++ onlyTrue (2 < 1)
+        , "tupleTrue=" ++ pairWith ( 1 < 2, 3 )
+        , "tupleFalse=" ++ pairWith ( 2 < 1, 4 )
+        , "tupleOther=" ++ pairWith ( 1 < 2, 4 )
+        , "justTrue=" ++ maybeFlag (Just (1 < 2))
+        , "justFalse=" ++ maybeFlag (Just (2 < 1))
+        , "nothing=" ++ maybeFlag Nothing
+        , "listExact=" ++ flags [ 1 < 2, 2 < 1 ]
+        , "listHead=" ++ flags [ 1 < 2, 1 < 2 ]
+        , "listOther=" ++ flags [ 2 < 1 ]
+        , "ctorTrue=" ++ boxed (BoolBox (1 < 2))
+        , "ctorFalse=" ++ boxed (BoolBox (2 < 1))
+        , "decodedTrue=" ++ decodedFlag (JSON.decode "true")
+        , "decodedFalse=" ++ decodedFlag (JSON.decode "false")
+        , "fromDict=" ++ maybeFlag (Dict.get 1 (Dict.fromList [ ( 1, 1 < 2 ) ]))
+        ]
+
+
 results =
-    String.join "\n" [ basicsCases, stringCases, textCases, listCases, maybeCases, resultCases, tupleCases, charCases, dictCases, setCases, jsonCases, mathCases, shortCircuitCases, orderingCases, decodeCases, decimalCases, timeCases, dateCases, randomCases, linkCases, equalityCases ]
+    String.join "\n" [ basicsCases, stringCases, textCases, listCases, maybeCases, resultCases, tupleCases, charCases, dictCases, setCases, jsonCases, mathCases, shortCircuitCases, orderingCases, decodeCases, decimalCases, timeCases, dateCases, randomCases, linkCases, equalityCases, patternCases ]
 `
 
 // Entry is the value each runtime is asked to evaluate.
@@ -1590,6 +1720,11 @@ var Blocks = []string{
 	// URL encodings lived side by side.
 	"Link",
 	"Equality",
+	// Pattern is about the matcher rather than a function: a Bool pattern is
+	// a constructor pattern to the checker and meets a value that is not a
+	// constructor in every runtime, so each matcher has to bridge the two
+	// on its own.
+	"Pattern",
 }
 
 // Scope is the set of modules whose meaning must be identical everywhere: pure
@@ -2117,6 +2252,29 @@ ShortCircuit.andSkips=F
 ShortCircuit.orSkips=T
 ShortCircuit.andEvaluates=T
 ShortCircuit.orEvaluates=T
+
+Pattern.trueLiteral=on
+Pattern.falseLiteral=off
+Pattern.trueComputed=on
+Pattern.falseComputed=off
+Pattern.reversedTrue=on
+Pattern.reversedFalse=off
+Pattern.wildcardTrue=true
+Pattern.wildcardFalse=other
+Pattern.tupleTrue=true3
+Pattern.tupleFalse=false4
+Pattern.tupleOther=other
+Pattern.justTrue=true
+Pattern.justFalse=false
+Pattern.nothing=none
+Pattern.listExact=tf
+Pattern.listHead=headTrue
+Pattern.listOther=other
+Pattern.ctorTrue=true
+Pattern.ctorFalse=false
+Pattern.decodedTrue=true
+Pattern.decodedFalse=false
+Pattern.fromDict=true
 ` + decodeExpectations + decimalExpectations + timeExpectations + dateExpectations + randomExpectations + linkExpectations
 
 // Expectations parses the hand-written answers. Blank lines only group them for

@@ -1860,6 +1860,13 @@
       case 'PChar': return v.k === 'Ch' && v.c === pat.value ? env : null;
       case 'PUnit': return v.k === 'U' ? env : null;
       case 'PCtor':
+        // True and False are the constructors of Bool to the checker, and a
+        // Bool is a 'B' value here, not a 'C' one. No user type may declare
+        // a constructor with either name, so a Bool is the only value one of
+        // these patterns meets.
+        if (v.k === 'B') {
+          return pat.args.length === 0 && pat.name === (v.b ? 'True' : 'False') ? env : null;
+        }
         if (v.k !== 'C' || v.tag !== pat.name || v.args.length !== pat.args.length) return null;
         for (let i = 0; i < pat.args.length; i++) {
           env = matchInto(pat.args[i], v.args[i], env);

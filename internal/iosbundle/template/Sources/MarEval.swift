@@ -445,6 +445,13 @@ enum Eval {
             if case .unit = v { return true }
             return false
         case .ctor(let name, let args):
+            // True and False are the constructors of Bool to the checker,
+            // and a Bool is a `.bool` here, not a `.ctor`. No user type may
+            // declare a constructor with either name, so a Bool is the only
+            // value one of these patterns meets.
+            if case .bool(let b) = v {
+                return args.isEmpty && name == (b ? "True" : "False")
+            }
             guard case .ctor(let tag, let vargs) = v,
                   tag == name,
                   vargs.count == args.count else { return false }
