@@ -543,6 +543,8 @@ Computed defaults (a slug from a title, a creation time) belong in the handler, 
 
 Mar uses these codecs at the HTTP boundary (request body, response body, path params, query params) and at the DB boundary. User code never sees JSON or constructs codecs manually.
 
+A key the type does not declare is accepted and dropped. A request typed `{ displayName : String }` reaches the handler holding `displayName` and nothing else, whatever other keys the body carried. The same goes for a response and for `JSON.decode`. An open record type, `{ a | id : Int }`, names only some of the fields, so it keeps the rest.
+
 For external APIs (Stripe, etc.), an explicit `Codec` module may be added later.
 
 ### 4.3 Data access (Repo)

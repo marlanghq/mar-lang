@@ -4,6 +4,8 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+
+	"mar/internal/parityfixture"
 )
 
 // A service request is the one value the type system did not produce. These
@@ -267,5 +269,92 @@ func TestCtorRejectsATagTheTypeDoesNotDeclare(t *testing.T) {
 	}
 	if err := CheckWire(VString{V: "Sent"}, s); err == nil {
 		t.Fatal("a bare string is not a constructor on the wire")
+	}
+}
+
+// The check lets an undeclared key through; the coercion must not hand it on.
+// A handler that passes its request to Repo.update writes every field it holds,
+// so `role` riding along in a `{ displayName : String }` request is a member
+// making themselves Admin.
+func TestCoerceDropsAKeyTheRecordDoesNotDeclare(t *testing.T) {
+	s := shape(WireRecord, WireField{Name: "displayName", Shape: WireShape{Kind: WireString}})
+	in := rec("displayName", VString{V: "Alice"}, "role", VCtor{Tag: "Admin"}, "email", VString{V: "boss@corp.com"})
+	if err := CheckWire(in, s); err != nil {
+		t.Fatalf("an unknown key is accepted: %v", err)
+	}
+	out := CoerceWire(in, s).(VRecord)
+	if len(out.Fields) != 1 || len(out.Order) != 1 || out.Order[0] != "displayName" {
+		t.Fatalf("want only displayName, got fields %v order %v", out.Fields, out.Order)
+	}
+	if !equalValues(out, rec("displayName", VString{V: "Alice"})) {
+		t.Fatal("the coerced request must equal a record built from its declared field")
+	}
+}
+
+// The same rule at every depth: a record inside a list, a Just and a
+// constructor argument is a record of its declared type too.
+func TestCoerceDropsUndeclaredKeysAtEveryDepth(t *testing.T) {
+	inner := shape(WireRecord, WireField{Name: "x", Shape: WireShape{Kind: WireInt}})
+	s := shape(WireRecord,
+		WireField{Name: "items", Shape: WireShape{Kind: WireList, Elem: &inner}},
+		WireField{Name: "maybe", Shape: WireShape{Kind: WireMaybe, Elem: &inner}},
+		WireField{Name: "boxed", Shape: WireShape{Kind: WireCtor, Tags: []string{"Box"}, Args: [][]WireShape{{inner}}}},
+	)
+	extra := rec("x", VInt{V: 1}, "admin", VBool{V: true})
+	in := rec(
+		"items", VList{Elements: []Value{extra}},
+		"maybe", VCtor{Tag: "Just", Args: []Value{extra}},
+		"boxed", VCtor{Tag: "Box", Args: []Value{extra}},
+	)
+	if err := CheckWire(in, s); err != nil {
+		t.Fatal(err)
+	}
+	out := CoerceWire(in, s).(VRecord)
+	want := rec("x", VInt{V: 1})
+	for name, got := range map[string]Value{
+		"items": out.Fields["items"].(VList).Elements[0],
+		"maybe": out.Fields["maybe"].(VCtor).Args[0],
+		"boxed": out.Fields["boxed"].(VCtor).Args[0],
+	} {
+		if !equalValues(got, want) {
+			t.Errorf("%s: got %s, want %s", name, got.Display(), want.Display())
+		}
+	}
+}
+
+// An open record type, `{ a | id : Int }`, says "at least these fields", so
+// what it does not name stays for the code that reads it further on.
+func TestCoerceKeepsWhatAnOpenRecordDoesNotName(t *testing.T) {
+	s := WireShape{Kind: WireRecord, Open: true, Fields: []WireField{{Name: "id", Shape: WireShape{Kind: WireInt}}}}
+	out := CoerceWire(rec("id", VInt{V: 1}, "name", VString{V: "a"}), s).(VRecord)
+	if _, kept := out.Fields["name"]; !kept {
+		t.Fatalf("an open record keeps what it does not name, got %v", out.Order)
+	}
+}
+
+// An object passes the check for `()`, and every key in it is one the type
+// does not have, so the handler gets `()`.
+func TestCoerceTurnsAnObjectIntoUnit(t *testing.T) {
+	if out := CoerceWire(rec("anything", VInt{V: 1}), WireShape{Kind: WireUnit}); out != (VUnit{}) {
+		t.Fatalf("a `()` request must reach the handler as (), got %#v", out)
+	}
+}
+
+// The shared program pins what JSON.decode makes of an undeclared key on all
+// three runtimes; the browser and phone tests compare themselves to this one,
+// so this is where the answers themselves are held.
+func TestTheSharedProgramDropsWhatAClosedRecordDoesNotDeclare(t *testing.T) {
+	loaded := checkAndLoad(t, parityfixture.Source)
+	for name, want := range map[string]string{
+		"extraFields":      `{"id":1,"name":"a"} equal`,
+		"openKeepsTheRest": "ok a",
+	} {
+		v, err := loaded.Get(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := v.(VString).V; got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
 	}
 }

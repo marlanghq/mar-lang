@@ -31,6 +31,9 @@ final class MarWireShape: @unchecked Sendable {
     /// The canonical type name a Ctor shape came from, and the one a Ref
     /// points back at.
     private(set) var name: String = ""
+    /// A record type with a tail, `{ r | x : Int }`: it names some fields and
+    /// says nothing about the rest, so `coerce` keeps what it does not name.
+    private(set) var open: Bool = false
 
     init(kind: String) {
         self.kind = kind
@@ -44,6 +47,7 @@ final class MarWireShape: @unchecked Sendable {
               let kind = dict["kind"] as? String else { return nil }
         let shape = MarWireShape(kind: kind)
         shape.name = dict["name"] as? String ?? ""
+        shape.open = dict["open"] as? Bool ?? false
         if let elem = dict["elem"] {
             shape.elem = MarWireShape.decode(elem)
         }
@@ -274,6 +278,7 @@ enum MarWire {
             }
             // Extra fields are allowed on purpose: a newer client sending a
             // field this build does not know about should not be a rejection.
+            // Allowed is not kept: `coerce` drops them.
             return nil
 
         default:
@@ -343,16 +348,37 @@ enum MarWire {
             return .ctor(tag: tag,
                          args: carried.enumerated().map { coerce($1, s.args[i][$0], seen) })
 
+        case "()":
+            // An object passes the check for `()`, and every key in it is
+            // one the type does not have.
+            if case .record = v { return .unit }
+            return v
+
         case "Record":
-            guard case .record(var fields, var order) = v else { return v }
+            // A key the type does not declare is dropped: the check lets it
+            // through so a newer sender is not refused, and the code was
+            // checked against the declared type, so a record carrying more is
+            // not one. An open record type promises only the fields it names,
+            // so it keeps the rest.
+            guard case .record(let given, let givenOrder) = v else { return v }
+            let declared = Set(s.fields.map { $0.name })
+            var fields: [String: MarValue] = [:]
+            var order: [String] = []
+            for k in givenOrder where fields[k] == nil {
+                if let val = given[k], s.open || declared.contains(k) {
+                    fields[k] = val
+                    order.append(k)
+                }
+            }
             for f in s.fields {
-                guard let sub = fields[f.name] else {
+                guard let sub = given[f.name] else {
                     if f.shape.kind == "Maybe" {
                         fields[f.name] = .ctor(tag: "Nothing", args: [])
                         order.append(f.name)
                     }
                     continue
                 }
+                if fields[f.name] == nil { order.append(f.name) }
                 fields[f.name] = coerce(sub, f.shape, seen)
             }
             return .record(fields: fields, order: order)

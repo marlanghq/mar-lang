@@ -2125,6 +2125,7 @@
         }
         // Extra fields are allowed on purpose: a newer client sending a
         // field this build does not know about should not be a rejection.
+        // Allowed is not kept: coerceWire drops them.
         return null;
       }
     }
@@ -2188,19 +2189,38 @@
           value: coerceWire(p.value, members[1], seen),
         })));
       }
+      case '()':
+        // An object passes the check for `()`, and every key in it is one
+        // the type does not have.
+        return v.k === 'R' ? VUnit() : v;
       case 'Record': {
         if (v.k !== 'R') return v;
-        const fields = Object.assign({}, v.fields);
-        const order = v.order.slice();
+        // A key the type does not declare is dropped: the check lets it
+        // through so a newer sender is not refused, and the code was checked
+        // against the declared type, so a record carrying more is not one.
+        // An open record type promises only the fields it names, so it
+        // keeps the rest.
+        const own = (k) => Object.prototype.hasOwnProperty.call(v.fields, k);
+        const declared = new Set((s.fields || []).map((f) => f.name));
+        const fields = {};
+        const order = [];
+        for (const k of v.order) {
+          if (Object.prototype.hasOwnProperty.call(fields, k)) continue;
+          if (own(k) && (s.open || declared.has(k))) {
+            fields[k] = v.fields[k];
+            order.push(k);
+          }
+        }
         for (const f of (s.fields || [])) {
-          if (!Object.prototype.hasOwnProperty.call(fields, f.name)) {
+          if (!own(f.name)) {
             if (f.shape.kind === 'Maybe') {
               fields[f.name] = VCtor('Nothing', []);
               order.push(f.name);
             }
             continue;
           }
-          fields[f.name] = coerceWire(fields[f.name], f.shape, seen);
+          if (!Object.prototype.hasOwnProperty.call(fields, f.name)) order.push(f.name);
+          fields[f.name] = coerceWire(v.fields[f.name], f.shape, seen);
         }
         return VRecord(fields, order);
       }

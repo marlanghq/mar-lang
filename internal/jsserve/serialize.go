@@ -108,6 +108,9 @@ func serializeWireShape(s ast.WireShape) map[string]any {
 	if s.Elem != nil {
 		m["elem"] = serializeWireShape(*s.Elem)
 	}
+	if s.Open {
+		m["open"] = true
+	}
 	if len(s.Fields) > 0 {
 		fields := make([]any, 0, len(s.Fields))
 		for _, f := range s.Fields {

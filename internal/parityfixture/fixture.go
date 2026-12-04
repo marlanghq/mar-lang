@@ -55,6 +55,43 @@ notAnObject =
     say "[1,2]"
 
 
+-- A key the type does not declare is dropped on the way in, so the value is a
+-- { id : Int, name : String } and nothing more: it encodes without the key, and
+-- it equals the record built from its two fields.
+extraFields : String
+extraFields =
+    case parse "{\"id\":1,\"name\":\"a\",\"role\":\"Admin\"}" of
+        Ok r ->
+            JSON.encode r
+                ++ (if r == { id = 1, name = "a" } then
+                        " equal"
+
+                    else
+                        " different"
+                   )
+
+        Err e ->
+            "err " ++ e
+
+
+-- An open record type names some fields and says nothing about the rest, so
+-- what it does not name stays: the caller reads the name field, which the
+-- decode site never mentions.
+parseAtLeastId : String -> Result String { a | id : Int }
+parseAtLeastId s =
+    JSON.decode s
+
+
+openKeepsTheRest : String
+openKeepsTheRest =
+    case parseAtLeastId "{\"id\":1,\"name\":\"a\"}" of
+        Ok r ->
+            "ok " ++ r.name
+
+        Err e ->
+            "err " ++ e
+
+
 -- A document that is not JSON. This one carried Foundation's message on the
 -- phone until recently, and Foundation's message changes with the language the
 -- phone is set to.
@@ -479,6 +516,8 @@ var Names = []string{
 	"wrongType",
 	"missingField",
 	"notAnObject",
+	"extraFields",
+	"openKeepsTheRest",
 	"notJSONAtAll",
 	"numNotation",
 	"numRefusals",

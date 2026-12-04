@@ -36,6 +36,13 @@ type WireShape struct {
 	// inside another instantiation of itself (a Result of a Result) is a
 	// different type, not a cycle.
 	Name string
+
+	// Open marks a record type with a tail, `{ r | x : Int }`. A closed
+	// record type says the value has exactly its fields, so a decoded value
+	// keeps only those; an open one says "at least these", so the rest of
+	// what arrived stays. Only a JSON.decode result can be open: a contract
+	// with a tail is refused by the checker.
+	Open bool
 }
 
 type WireKind string

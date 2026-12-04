@@ -324,6 +324,8 @@ func checkWireIn(v Value, s WireShape, path string, seen map[string]WireShape) e
 		}
 		// Extra fields are allowed on purpose: a newer client sending a
 		// field this build does not know about should not be a 400.
+		// Allowed is not kept: CoerceWire drops them, so the handler
+		// gets a record of the declared type and nothing else.
 	}
 	return nil
 }
@@ -548,19 +550,48 @@ func coerceWireIn(v Value, s WireShape, seen map[string]WireShape) Value {
 		}
 		return rebuilt
 
+	case WireUnit:
+		// CheckWire lets an object stand for `()`, and every key in it is
+		// one the type does not have, so what the handler gets is `()`.
+		if _, ok := v.(VRecord); ok {
+			return VUnit{}
+		}
+
 	case WireRecord:
 		rec, ok := v.(VRecord)
 		if !ok {
 			return v
 		}
-		fields := make(map[string]Value, len(rec.Fields))
-		for k, val := range rec.Fields {
-			fields[k] = val
-		}
-		order := append([]string(nil), rec.Order...)
+		// A key the type does not declare is dropped. The check lets it
+		// through so a newer client is not refused, but the handler was
+		// checked against the declared type, and a record that carries more
+		// is not one: `Repo.update users user.id edit` writes every field of
+		// `edit`, so a `role` riding along in a `{ displayName : String }`
+		// request is a member making themselves Admin. It also breaks `==`
+		// against a record built from the declared fields. An open record
+		// type promises only the fields it names, so it keeps the rest.
+		declared := make(map[string]bool, len(s.Fields))
 		for _, f := range s.Fields {
-			sub, present := fields[f.Name]
-			if !present {
+			declared[f.Name] = true
+		}
+		fields := make(map[string]Value, len(rec.Fields))
+		order := make([]string, 0, len(rec.Order))
+		for _, k := range rec.Order {
+			if _, placed := fields[k]; placed {
+				continue
+			}
+			if val, ok := rec.Fields[k]; ok && (s.Open || declared[k]) {
+				fields[k] = val
+				order = append(order, k)
+			}
+		}
+		for _, f := range s.Fields {
+			sub, present := rec.Fields[f.Name]
+			if present {
+				if _, placed := fields[f.Name]; !placed {
+					order = append(order, f.Name)
+				}
+			} else {
 				// A declared optional field that nobody sent still has to
 				// BE there: the handler reads `req.note` whether or not the
 				// client wrote it, and a record without the key is not a

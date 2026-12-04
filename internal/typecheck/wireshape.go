@@ -152,17 +152,19 @@ func wireShapeOf(t Type, depth int, path *shapePath, tags CtorLookup) ast.WireSh
 		return ast.WireShape{Kind: ast.WireTuple, Members: members}
 
 	case TRecord:
-		// An OPEN record ({ r | x : Int }) constrains the fields it names and
-		// nothing else, which is what checking a named field at a time already
-		// does, so it needs no special case.
-		fields := make([]ast.WireField, 0, len(n.Order))
-		for _, name := range n.Order {
+		// Unification can leave a row as a chain, `{ x | { y | tail } }`, and
+		// every link names fields the value has, so the chain is read whole.
+		// What is left at the end decides the rest: no tail is a closed record
+		// (exactly these fields), a variable is an open one (at least these).
+		named, order, tail := flattenRecord(n)
+		fields := make([]ast.WireField, 0, len(order))
+		for _, name := range order {
 			fields = append(fields, ast.WireField{
 				Name:  name,
-				Shape: wireShapeOf(n.Fields[name], depth+1, path, tags),
+				Shape: wireShapeOf(named[name], depth+1, path, tags),
 			})
 		}
-		return ast.WireShape{Kind: ast.WireRecord, Fields: fields}
+		return ast.WireShape{Kind: ast.WireRecord, Fields: fields, Open: tail != nil}
 
 	case TCon:
 		switch n.Name {

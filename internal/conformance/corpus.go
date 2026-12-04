@@ -861,7 +861,9 @@ ddu r =
             e
 
 
-dkeyed : Result String { a : Int } -> String
+-- Open, so the decoded record keeps the keys it does not name: those keys are
+-- what the case reads.
+dkeyed : Result String { r | a : Int } -> String
 dkeyed r =
     case r of
         Ok v ->
