@@ -511,8 +511,22 @@ func fillTimestampsForSignup(entity VEntity, rec VRecord) (VRecord, error) {
 	return out, nil
 }
 
-// LookupUserID returns the id of the user whose `identify` projection
-// equals the given email, or an error if no such row.
+// FoldEmail is the one rule for when two spellings of an address are the same
+// person signing in: surrounding space is ignored and letters are compared
+// without case. The sign-in endpoints fold what was typed, and LookupUserID
+// folds what is stored by the same function, so `Dana@Corp.com` saved by an
+// invite and `dana@corp.com` typed at sign-in reach one account.
+func FoldEmail(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// LookupUserID returns the id of the user whose `identify` column holds the
+// given email, compared by FoldEmail on both sides, or an error if no such row.
+//
+// The app writes that column itself (an invite, an admin form), as it was
+// typed, so a stored address can differ from the folded one in case. When two
+// stored addresses fold to the same one, the oldest row is the account, so the
+// answer does not change from one sign-in to the next.
 func LookupUserID(cfg VAuth, email string) (int64, error) {
 	// The same door every Repo.* call goes through: a cache hit once the
 	// boot pass has run, the real migrator otherwise. This used to issue its
@@ -528,8 +542,10 @@ func LookupUserID(cfg VAuth, email string) (int64, error) {
 	}
 	idCol := idColumnName(cfg.Entity)
 	row := db.QueryRow(
-		"SELECT "+quoteIdent(idCol)+" FROM "+quoteIdent(cfg.Entity.Table)+" WHERE "+quoteIdent(emailCol)+" = ? LIMIT 1",
-		email,
+		"SELECT "+quoteIdent(idCol)+" FROM "+quoteIdent(cfg.Entity.Table)+
+			" WHERE "+foldEmailSQL+"("+quoteIdent(emailCol)+") = ?"+
+			" ORDER BY "+quoteIdent(idCol)+" LIMIT 1",
+		FoldEmail(email),
 	)
 	var id int64
 	if err := row.Scan(&id); err != nil {

@@ -346,7 +346,7 @@ func handleRequestCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email, _ := body["email"].(string)
-	email = strings.TrimSpace(strings.ToLower(email))
+	email = runtime.FoldEmail(email)
 	if email == "" {
 		writeAuthError(w, http.StatusBadRequest, "missing_email")
 		return
@@ -470,7 +470,7 @@ func handleVerifyCode(w http.ResponseWriter, r *http.Request) {
 	}
 	email, _ := body["email"].(string)
 	codeStr, _ := body["code"].(string)
-	email = strings.TrimSpace(strings.ToLower(email))
+	email = runtime.FoldEmail(email)
 	codeStr = strings.TrimSpace(codeStr)
 	if email == "" || codeStr == "" {
 		writeAuthError(w, http.StatusBadRequest, "missing_fields")

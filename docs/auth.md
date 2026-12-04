@@ -127,6 +127,7 @@ Field by field:
 
 - **`entity`**: the user table. Row type must contain at least `{ id : a.id, email : String }` (Mar's row polymorphism enforces this).
 - **`identify`**: projects the email out of the user record. Always `user -> String`.
+  Addresses are compared without case, on both sides: a row your app saved as `Dana@Corp.com` (an invite, say) is the account someone typing `dana@corp.com` signs in to. If two rows hold the same address in different case, the oldest one is the account.
 - **`email`**: sender address and subject line of the code email. The body is fixed by the framework (see §4.2).
 - **`signup`**: called when `request-code` arrives for an email not in the table. Returns the user record minus `id` (which the entity assigns). The framework persists it via `Repo.create` and proceeds with the code flow. To refuse signups today, raise an error from inside this function (a dedicated `invitationOnly` policy may come back if the pattern is common).
 - **`sessionDuration`**: how long a session stays valid after a successful `verify-code`. Genuine product decision: 15 minutes for a banking app, 30 days for a consumer SaaS, 1 year for "remember me forever" social apps. Affects both the cookie's `Max-Age` and the server-side `auth_sessions.expires_at`. After the duration elapses the session is hard-expired (no refresh; the user signs in again).

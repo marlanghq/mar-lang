@@ -2,11 +2,32 @@ package runtime
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"sync"
 
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
+
+// foldEmailSQL is FoldEmail, callable from a query. The sign-in lookup folds
+// each stored address with it, so the stored side and the typed side are
+// compared by one rule. SQLite's own lower() and NOCASE fold ASCII letters
+// only: `ÉLODIE@exemple.fr` stored and `élodie@exemple.fr` typed would not
+// meet.
+const foldEmailSQL = "mar_fold_email"
+
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction(foldEmailSQL, 1,
+		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+			switch v := args[0].(type) {
+			case string:
+				return FoldEmail(v), nil
+			case []byte:
+				return FoldEmail(string(v)), nil
+			}
+			return args[0], nil
+		})
+}
 
 // SQLite is a runtime-managed resource: user code interacts with the
 // database only through `Entity` / `Repo`, never with raw connections.
