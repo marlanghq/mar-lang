@@ -62,8 +62,27 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// compares all three. The wire round trip (parityfixture.WireCases)
 	// compares them on the way in.
 	//
-	// `pathParamRefusal` (browser and phone) is the newest: the `{name:Type}`
-	// values Service.call will not put in a URL (empty, "." and ".."), and the
+	// `segmentText` (browser and phone) reads one segment of a URL path the
+	// way the server's unescapeSegment does: percent-decoded, or as it came
+	// when it does not decode to UTF-8. Static paths and the literal segments
+	// of a `{name:Type}` path are compared through it, so "/caf%C3%A9" names
+	// the page "/café" on all three. What compares the two is behaviour:
+	// parityfixture.PathMatchCases, with the same answers from the browser's
+	// router (internal/jsserve path_match_router_test.go), the phone's
+	// matchers (internal/iosbundle path_match_test.go) and the server's
+	// (internal/runtime path_match_parity_test.go).
+	//
+	// `tooMuchRecursion` (browser and phone) is the recursion guard's error.
+	// The phone raises it for both of its limits, the 512-call count every
+	// client shares and the stack its thread has left (an iPhone's main
+	// thread has 1 MB), so it is written once there, as in the browser. What
+	// compares them: TestTheSentencesAUserReadsAreWrittenTheSameThreeTimes
+	// holds the server, the browser and the phone to the sentence, and
+	// internal/iosbundle recursion_test.go holds the phone's whole message,
+	// the 512 included, on an 8 MB stack.
+	//
+	// `pathParamRefusal` (browser and phone) holds the `{name:Type}` values
+	// Service.call will not put in a URL (empty, "." and ".."), and the
 	// sentence it answers with instead of sending anything.
 	// parityfixture.ServicePathCases compares them by behaviour: the browser's
 	// Service.call against a fake fetch (internal/jsserve
@@ -172,8 +191,8 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// had it, left the name count unmoved and the test silent. Measured, not
 	// reasoned -- the sabotage was supposed to fail and did not.
 	const (
-		pairs           = 113
-		implementations = 268
+		pairs           = 115
+		implementations = 272
 	)
 
 	js := namesIn(t, []string{"../jsserve/runtime.js"},

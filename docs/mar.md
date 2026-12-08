@@ -395,6 +395,10 @@ Cmd.perform : (a -> msg) -> Task a -> Cmd msg   -- run a Task, deliver its value
 
 `Cmd.perform` is the bridge from a `Task` to the frontend loop (Elm's `Task.perform`): it runs the `Task` and hands the produced value to `update` as a `Msg`. It is the only way a Task's result reaches the frontend. `Time.now` is the same `Task Time` on both sides; the frontend reaches the loop with `Cmd.perform GotNow Time.now`, and reads the person's day with `Cmd.perform GotToday Date.today`.
 
+The `Cmd`s an `update` returns all start as it returns, and what they hand back, a message or a navigation, lands after that, in the order the batch lists them: `Cmd.batch [ Cmd.perform A Time.now, Cmd.perform B Time.now ]` delivers `A` and then `B`, and a `Cmd` that `A`'s `update` returns lands after `B`. `Random.generate` and `Auth.logout` answer the same way, and a navigation (`Nav.*`, `Auth.completeSignIn`) waits its turn too, so `Cmd.batch [ Cmd.perform Got Time.now, Nav.push "/next" ]` hands `Got` to the page while it is still on screen. The browser and the phone agree on this order. A message that waits on the network (`Service.call`, `Http.get`) lands when the answer comes. `Cmd.toShared` does not wait: the store takes its message while the batch runs, before any message of that batch reaches the page.
+
+Elm also hands a message to `update` only after the batch that asked for it has started, and also lines up what later updates ask for behind it, but within one batch Elm 0.19.1 does not keep the written order: the example above arrives as `B`, then `A`, then what `A`'s `update` asked for, and a `Random.generate` and a `Task.perform` in one batch arrive grouped by kind. Elm's `Cmd.batch` promises no order. Mar keeps the order the batch is written in.
+
 The two types stay separate on purpose. They used to be one `Effect a` that carried both algebras, and the overlap let a real bug compile: a value-producing effect like `Time.now` returned straight from a frontend `update` silently did nothing, because the loop only delivers messages. Now `Task` is a value and `Cmd` is a message: returning a `Task` where a `Cmd Msg` is expected is a compile error, so the footgun is gone.
 
 Neither type carries an error index. On the backend a `Task` aborts with `Task.fail`, whose String becomes the `Err` the frontend receives; reserve it for genuine failures and keep matchable domain errors in the service's response value (a typed union) instead. On the frontend a failure travels inside the value: a `Service.call` delivers `Result Service.Error resp`, where `Service.Error` is a union (`Offline` / `Unauthorized` / `ServerError String`) the frontend cases on.
@@ -748,7 +752,7 @@ home       = "/"
 verifyCode = "/sign-in/verify/{email:String}"
 ```
 
-The placeholder values are parsed and delivered to `init` as a record (`{ email : String }`). A URL shows the page whose static path equals it, or else the first dynamic page, in the order of `pages`, whose placeholders all read as their types, by the same rule as services (section 4.4): `/issues/new` is not taken by `"/issues/{id:Int}"`. A static page is chosen before any dynamic one, wherever each is listed.
+The placeholder values are parsed and delivered to `init` as a record (`{ email : String }`). A URL shows the page whose static path equals it once each of its segments is percent-decoded (a page at `"/café"` is the one a browser shows as `/caf%C3%A9`, and a literal segment of a dynamic path is compared the same way), or else the first dynamic page, in the order of `pages`, whose placeholders all read as their types, by the same rule as services (section 4.4): `/issues/new` is not taken by `"/issues/{id:Int}"`. A static page is chosen before any dynamic one, wherever each is listed.
 
 `Page.sheet` wraps any of them and changes one thing: how the page is
 SHOWN. Navigating to it leaves the page you came from on screen and lays
@@ -885,7 +889,7 @@ AddClicked id ->
     ( model, Cmd.toShared Frontend.Global.def (Frontend.Global.Added id) )
 ```
 
-Pages never assign the shared model; the shared module owns its own `update`, with the usual exhaustive `case`. `Cmd.toShared` is an ordinary `Cmd`, so it batches with `Cmd.batch` and composes with `Cmd.perform`.
+Pages never assign the shared model; the shared module owns its own `update`, with the usual exhaustive `case`. `Cmd.toShared` is a `Cmd`, so it batches with `Cmd.batch` and composes with `Cmd.perform`. Unlike the messages other `Cmd`s hand back, it does not wait its turn (section 3.6): the store's `update` takes it while the batch runs.
 
 There is no registration step: `Main` does not mention the store, and the runtime finds it through the pages that use it. Every use site names the same `def`, which is what makes them agree on `Model` and `Msg` at compile time (ADR-0026).
 

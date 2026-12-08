@@ -84,7 +84,7 @@ enum MarPath {
     }
 
     static func tryParse(_ source: String) throws -> MarPathPattern {
-        let parts = source.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        let parts = segments(source, omittingEmpty: true)
         var segs: [MarPathSegment] = []
         var seen = Set<String>()
         for part in parts {
@@ -116,18 +116,62 @@ enum MarPath {
         return MarPathPattern(source: source, segments: segs)
     }
 
+    /// The segments of a path, cut at every "/" scalar, as the server cuts
+    /// its bytes and the browser its UTF-16 units. Splitting the String
+    /// itself would cut at Characters, and a "/" followed by a combining
+    /// mark is one Character, so that slash would stay inside a segment.
+    static func segments(_ path: String, omittingEmpty: Bool) -> [String] {
+        path.unicodeScalars
+            .split(separator: "/", omittingEmptySubsequences: omittingEmpty)
+            .map { String(Substring($0)) }
+    }
+
+    /// The text of one URL segment: percent-decoded, or as it came when it
+    /// does not decode to UTF-8. A literal in a route is compared with this,
+    /// and a param is read from it, so `/café` and `/caf%C3%A9` are one URL.
+    /// The browser (segmentText in runtime.js) and the server
+    /// (unescapeSegment) read a segment by the same rule.
+    static func segmentText(_ raw: String) -> String {
+        raw.removingPercentEncoding ?? raw
+    }
+
+    /// Two texts are one when their bytes are, as on the server and in the
+    /// browser. Swift's `==` on String also equates canonically equivalent
+    /// text (a precomposed "é" and "e" with a combining accent), which the
+    /// other two runtimes keep apart.
+    private static func sameText(_ a: String, _ b: String) -> Bool {
+        a.utf8.elementsEqual(b.utf8)
+    }
+
+    /// Whether `url` names the static page at `path`: the page's path equals
+    /// the URL with each segment read by segmentText. Only segments are
+    /// decoded, and the slashes between them stay where they are: a segment
+    /// that decodes to a slash ("a%2Fb") is one segment, so no static path
+    /// equals that URL, and "/notes/" is not "/notes". Mirrors staticPageAt
+    /// in runtime.js.
+    static func namesStaticPage(_ url: String, path: String) -> Bool {
+        var parts: [String] = []
+        for raw in segments(url, omittingEmpty: false) {
+            let text = segmentText(raw)
+            if text.unicodeScalars.contains("/") { return false }
+            parts.append(text)
+        }
+        return sameText(parts.joined(separator: "/"), path)
+    }
+
     /// Match a URL path against a parsed pattern. Returns the typed
     /// params record on success, nil on miss (count mismatch, literal
-    /// mismatch, or type-decode failure).
+    /// mismatch, or type-decode failure). A literal is compared with the
+    /// decoded segment (segmentText).
     static func match(_ urlPath: String, pattern: MarPathPattern) -> MarValue? {
-        let urlSegs = urlPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        let urlSegs = segments(urlPath, omittingEmpty: true)
         guard urlSegs.count == pattern.segments.count else { return nil }
         var fields: [String: MarValue] = [:]
         var order: [String] = []
         for (seg, raw) in zip(pattern.segments, urlSegs) {
             switch seg {
             case .literal(let lit):
-                if lit != raw { return nil }
+                if !sameText(lit, segmentText(raw)) { return nil }
             case .param(let name, let type):
                 guard let v = decode(raw, type: type) else { return nil }
                 fields[name] = v
@@ -165,7 +209,7 @@ enum MarPath {
     // MARK: - Per-type codec
 
     private static func decode(_ raw: String, type: String) -> MarValue? {
-        let decoded = raw.removingPercentEncoding ?? raw
+        let decoded = segmentText(raw)
         switch type {
         case "String":
             return .string(decoded)

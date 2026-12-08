@@ -427,7 +427,7 @@ final class AppViewModel {
         // The page mounted for a url. Dynamic pages mount under their
         // pattern, so the url is resolved the way RouteView resolves it.
         func live(_ url: String) -> PageRuntime? {
-            let page = pages.first { !$0.isDynamic && $0.path == url }
+            let page = pages.first { !$0.isDynamic && $0.matchURL(url) != nil }
                 ?? pages.first { $0.isDynamic && $0.matchURL(url) != nil }
             guard let page else { return nil }
             return MarLiveRuntimes.stack.last { $0.path == page.path }

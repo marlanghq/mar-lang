@@ -344,8 +344,8 @@ private struct RouteView: View {
     /// instead of silently mounting the wrong page.
     private func matchPath(_ url: String) -> PageMatch? {
         for pg in pages where !pg.isDynamic {
-            if pg.path == url {
-                return PageMatch(page: pg, params: .record(fields: [:], order: []))
+            if let params = pg.matchURL(url) {
+                return PageMatch(page: pg, params: params)
             }
         }
         for pg in pages where pg.isDynamic {

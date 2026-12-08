@@ -442,7 +442,7 @@ extension Array where Element == DecodedPage {
     @MainActor
     func isSheetRoute(_ url: String) -> Bool {
         for pg in self where !pg.isDynamic {
-            if pg.path == url { return pg.isSheet }
+            if pg.matchURL(url) != nil { return pg.isSheet }
         }
         for pg in self where pg.isDynamic {
             if pg.matchURL(url) != nil { return pg.isSheet }
@@ -528,7 +528,8 @@ struct DecodedPage: Identifiable {
 
     /// Match a candidate URL against this page's path pattern.
     /// Returns the captured params record (typed per `{name:Type}`)
-    /// on success, nil on miss. Static pages match by exact equality.
+    /// on success, nil on miss. A static page matches the URL whose
+    /// segments, decoded, spell its path (MarPath.namesStaticPage).
     /// Type-mismatch on a typed segment (e.g. `/notes/abc` against
     /// `{id:Int}`) returns nil so the router can fall through to
     /// the next page.
@@ -538,7 +539,7 @@ struct DecodedPage: Identifiable {
     @MainActor
     func matchURL(_ urlPath: String) -> MarValue? {
         if !isDynamic {
-            return urlPath == path ? MarValue.record(fields: [:], order: []) : nil
+            return MarPath.namesStaticPage(urlPath, path: path) ? MarValue.record(fields: [:], order: []) : nil
         }
         let pattern = MarPath.parse(path)
         return MarPath.match(urlPath, pattern: pattern)

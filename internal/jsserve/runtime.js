@@ -1504,14 +1504,22 @@
     }
     return { source: p, segments: segs };
   }
+  // The text of one URL segment: percent-decoded, or as it came when it does
+  // not decode to UTF-8. A literal in a route is compared with this, and a
+  // param is read from it, so `/café` and the `/caf%C3%A9` a browser shows
+  // for it are one URL. The server (unescapeSegment) and the phone
+  // (MarPath.segmentText) read a segment by the same rule.
+  function segmentText(raw) {
+    if (raw.indexOf('%') < 0) return raw;
+    try { return decodeURIComponent(raw); } catch (_) { return raw; }
+  }
   // Decode a single URL segment per its declared type. Returns
   // VString / VInt / VCtor on success, null on type mismatch
   // (e.g. "abc" against `{id:Int}`, or "foo" against `{role:Role}`
   // where Role has no `Foo` ctor). Match failure surfaces as null
   // further up: the matcher tries the next page.
   function decodePathSegment(raw, type) {
-    let decoded = raw;
-    try { decoded = decodeURIComponent(raw); } catch (_) {}
+    const decoded = segmentText(raw);
     if (type === 'String') return VString(decoded);
     if (type === 'Int') {
       // An optional sign and ASCII digits, the text Elm's Url.Parser.int
@@ -1588,7 +1596,8 @@
   // Match a URL against a parsed pattern. Returns a VRecord with
   // typed fields on success, null on miss. Segment count must
   // match exactly, '/notes/{id:Int}' won't match '/notes' or
-  // '/notes/abc/edit', and '/notes/abc' will miss '{id:Int}'.
+  // '/notes/abc/edit', and '/notes/abc' will miss '{id:Int}'. A literal is
+  // compared with the decoded segment (segmentText).
   function matchPathPattern(urlPath, pattern) {
     const urlSegs = urlPath.split('/').filter(s => s !== '');
     if (urlSegs.length !== pattern.segments.length) return null;
@@ -1598,7 +1607,7 @@
       const seg = pattern.segments[i];
       const us = urlSegs[i];
       if (seg.kind === 'lit') {
-        if (seg.value !== us) return null;
+        if (seg.value !== segmentText(us)) return null;
         continue;
       }
       const v = decodePathSegment(us, seg.type);
@@ -2854,7 +2863,7 @@
   //
   // Whether the issuer is covered is decided once, when its effects start to
   // run, as the phone does: `Cmd.batch [ Nav.push b, Sound.play s ]` from the
-  // page on screen plays the sound, though the push already ran.
+  // page on screen plays the sound, and the push goes ahead too.
   let effectIssuer = null;
   let effectCovered = false;
   function runEffectAs(issuer, eff) {
@@ -2862,7 +2871,81 @@
     const prevCovered = effectCovered;
     effectIssuer = issuer;
     effectCovered = issuerIsCovered(issuer);
-    try { runEffect(eff); } finally { effectIssuer = prev; effectCovered = prevCovered; }
+    effectRunDepth++;
+    try { runEffect(eff); } finally { effectIssuer = prev; effectCovered = prevCovered; effectRunDepth--; }
+    if (effectRunDepth === 0 && !drainingEffectOutputs) drainEffectOutputs();
+  }
+
+  // What a Cmd hands back to the program, a message or a navigation, waits
+  // until every effect that is running has started, and then lands in the
+  // order the effects ran. That is the phone's order, where each is a task
+  // queued on the main actor: `Cmd.batch [ Cmd.perform A t, Cmd.perform B t ]`
+  // delivers A and then B, and a Cmd that A's update returns lands after B. A
+  // navigation waits in the same line, so `Cmd.batch [ Cmd.perform A t,
+  // Nav.push b ]` hands A to the page that asked while it is still on screen.
+  // Cmd.toShared does not wait: the store takes its message while the batch
+  // runs, on the phone too.
+  //
+  // Elm 0.19.1 also takes a message only after the update that returned its
+  // Cmd and after every Cmd of that batch has started, and also lines up
+  // what later updates return behind what is waiting. Within one batch its
+  // order differs: _Platform_insert conses each Cmd onto its effect
+  // manager's list, so the Task manager gets the batch last first and
+  // delivers B, then A, then C; each manager takes the Cmds of its own kind
+  // in a turn of its own, so a Random.generate and a Task.perform in one
+  // batch arrive by manager, not as written; and Cmd.batch promises no
+  // order at all. Mar delivers in the order the batch is written.
+  //
+  // afterEffects queues one step: the delivery of a message (deliverLater), or
+  // a navigation, which its effect has already allowed or refused (covered is
+  // decided when the effect runs). The line is emptied when the outermost
+  // effect run returns. What a step runs (an update, a render, a page's init)
+  // queues behind the steps already waiting. A step outside any effect run (a
+  // test running a Cmd directly) lands at once.
+  //
+  // One turn runs at most EFFECT_STEPS_PER_TURN steps and leaves the rest to
+  // the next task, so an update that answers every message with another Cmd
+  // keeps the page responsive instead of holding the tab forever.
+  const EFFECT_STEPS_PER_TURN = 10000;
+  let effectOutputs = [];
+  let effectOutputsHead = 0;
+  let effectRunDepth = 0;
+  let drainingEffectOutputs = false;
+  function afterEffects(step) {
+    effectOutputs.push(step);
+    if (effectRunDepth === 0 && !drainingEffectOutputs) drainEffectOutputs();
+  }
+  function deliverLater(issuer, msg) {
+    afterEffects(() => deliverFrom(issuer, msg));
+  }
+  // Several effect runs that start together, as one: their steps wait until
+  // the last of them has started.
+  function runEffectsAsOne(body) {
+    effectRunDepth++;
+    try { body(); } finally { effectRunDepth--; }
+    if (effectRunDepth === 0 && !drainingEffectOutputs) drainEffectOutputs();
+  }
+  function drainEffectOutputs() {
+    drainingEffectOutputs = true;
+    let ran = 0;
+    try {
+      while (effectOutputsHead < effectOutputs.length) {
+        if (ran === EFFECT_STEPS_PER_TURN) {
+          setTimeout(() => {
+            if (effectRunDepth === 0 && !drainingEffectOutputs) drainEffectOutputs();
+          }, 0);
+          return;
+        }
+        const step = effectOutputs[effectOutputsHead];
+        effectOutputs[effectOutputsHead++] = null;
+        ran++;
+        try { step(); } catch (e) { console.error('effect failed:', e); }
+      }
+      effectOutputs = [];
+      effectOutputsHead = 0;
+    } finally {
+      drainingEffectOutputs = false;
+    }
   }
   // Set by mountPages: delivers to a page's stack entry, on screen or covered.
   let pageDeliverHook = null;
@@ -3169,12 +3252,18 @@
   // event.code values that scroll / activate the page: preventDefault these so
   // a game holding arrows or space doesn't also scroll. Everything else passes.
   const KEY_PREVENT_DEFAULT = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+  //
+  // A key that goes DOWN in a form field or a contenteditable is typing, so it
+  // is left to the field and not recorded. A key that comes UP is released
+  // wherever the focus is: a key held on the page and let go after a click or
+  // a Tab into a field is in the set, and no other event takes it out. Inside
+  // a field nothing is prevented, so the field keeps its own keys.
   function makeKeyListener(type, onCode) {
     const handler = (e) => {
-      // Don't hijack typing: ignore when a form field / contenteditable is focused.
       const tag = (e.target && e.target.tagName) || '';
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
-      if (KEY_PREVENT_DEFAULT.has(e.code)) e.preventDefault();
+      const inField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(e.target && e.target.isContentEditable);
+      if (inField && type !== 'keyup') return;
+      if (!inField && KEY_PREVENT_DEFAULT.has(e.code)) e.preventDefault();
       onCode(e.code);
     };
     if (typeof window !== 'undefined') window.addEventListener(type, handler);
@@ -6770,18 +6859,26 @@
     // get attached to globalThis.__marNav at mount time. Calling them
     // before mountPages has run is a no-op (effect runs but has nothing
     // to navigate within).
-    def('navPush', native(1, ([url]) => VEffect(() => {
+    //
+    // A navigation effect decides, when it runs, whether its page may move
+    // the person (a covered page may not: refusedFromCovered), and the move
+    // itself waits its turn behind the effects running with it
+    // (afterEffects), as on the phone, where it is a task on the main actor.
+    const navEffect = (what, go) => () => {
+      if (refusedFromCovered(what)) return VUnit();
+      afterEffects(go);
+      return VUnit();
+    };
+    def('navPush', native(1, ([url]) => VEffect(navEffect('Nav.push', () => {
       const nav = globalThis.__marNav;
       if (nav) nav.push(url.s);
-      return VUnit();
-    }, 'navPush')));
+    }), 'navPush')));
     def('Nav.push', envLookup(env, 'navPush'));
 
-    def('navReplace', native(1, ([url]) => VEffect(() => {
+    def('navReplace', native(1, ([url]) => VEffect(navEffect('Nav.replace', () => {
       const nav = globalThis.__marNav;
       if (nav) nav.replace(url.s);
-      return VUnit();
-    }, 'navReplace')));
+    }), 'navReplace')));
     def('Nav.replace', envLookup(env, 'navReplace'));
 
     // Nav.dismiss : Cmd msg, close a route that is being presented
@@ -6793,15 +6890,13 @@
     // app's first entry it does nothing, so a sheet route opened cold
     // (full-screen, nothing behind it) cannot walk the reader off the
     // site.
-    def('navDismiss', VEffect(() => {
-      if (refusedFromCovered('Nav.dismiss')) return VUnit();
+    def('navDismiss', VEffect(navEffect('Nav.dismiss', () => {
       if (globalThis.__marPresentedActive && globalThis.__marPresentedActive()) {
         globalThis.__marDismissPresented();
       } else if (currentNavDepth() > 0) {
         history.back();
       }
-      return VUnit();
-    }, 'navDismiss'));
+    }), 'navDismiss'));
     def('Nav.dismiss', envLookup(env, 'navDismiss'));
 
     // Auth.completeSignIn : Cmd ()
@@ -6821,9 +6916,9 @@
     // cleanup (resetting the auth-expired redirect coalescer) with
     // the navigation step. Nav.* stays focused on pure navigation;
     // Auth.* owns the post-login transition end-to-end.
-    def('authCompleteSignIn', VEffect(() => {
+    def('authCompleteSignIn', VEffect(navEffect('Auth.completeSignIn', () => {
       const nav = globalThis.__marNav;
-      if (!nav) return VUnit();
+      if (!nav) return;
       let target = '/';
       try {
         const params = new URLSearchParams(window.location.search);
@@ -6847,8 +6942,7 @@
       // user. Resetting depth to 0 reflects that this is a fresh
       // starting point.
       nav.replaceFresh(target);
-      return VUnit();
-    }, 'authCompleteSignIn'));
+    }), 'authCompleteSignIn'));
     def('Auth.completeSignIn', envLookup(env, 'authCompleteSignIn'));
 
     // isSafeReturnPath validates that a `?next=` value is a same-
@@ -6912,11 +7006,10 @@
       }
       const pattern = parsePathCached(pathV.s);
       const url = buildPathURL(pattern, params);
-      return VEffect(() => {
+      return VEffect(navEffect('Nav.push', () => {
         const nav = globalThis.__marNav;
         if (nav) nav.push(url);
-        return VUnit();
-      }, 'navPushTo');
+      }), 'navPushTo');
     }));
     def('Nav.pushTo', envLookup(env, 'navPushTo'));
 
@@ -6926,11 +7019,10 @@
       }
       const pattern = parsePathCached(pathV.s);
       const url = buildPathURL(pattern, params);
-      return VEffect(() => {
+      return VEffect(navEffect('Nav.replace', () => {
         const nav = globalThis.__marNav;
         if (nav) nav.replace(url);
-        return VUnit();
-      }, 'navReplaceTo');
+      }), 'navReplaceTo');
     }));
     def('Nav.replaceTo', envLookup(env, 'navReplaceTo'));
 
@@ -7162,11 +7254,12 @@
     def('randomSeed', randomSeed); def('Random.seed', randomSeed);
 
     // Random.generate : (a -> msg) -> Generator a -> Cmd msg, seeds from
-    // entropy, steps once, dispatches the value as a Msg.
+    // entropy, steps once, and hands the value back as a Msg, in line with
+    // the other effects (afterEffects).
     const randomGenerate = native(2, ([toMsg, g]) => VEffect(() => {
       const issuer = effectIssuer;
       const [v] = runGen(g, entropySeed());
-      deliverFrom(issuer, apply(toMsg, v));
+      deliverLater(issuer, apply(toMsg, v));
       return VUnit();
     }, 'randomGenerate'));
     def('randomGenerate', randomGenerate); def('Random.generate', randomGenerate);
@@ -7240,11 +7333,12 @@
     // Cmd.perform : (a -> msg) -> Task a -> Cmd msg
     // The Task->Cmd bridge (Elm's Task.perform): run the task and deliver
     // its produced value to the MVU loop as a msg. The only way a Task
-    // (Time.now, future client reads) reaches `update` on the frontend.
+    // (Time.now, future client reads) reaches `update` on the frontend. The
+    // task runs at once; its message waits its turn (afterEffects).
     const cmdPerformImpl = native(2, ([toMsg, task]) => VEffect(() => {
       const issuer = effectIssuer;
       const v = task.run();
-      deliverFrom(issuer, apply(toMsg, v));
+      deliverLater(issuer, apply(toMsg, v));
       return VUnit();
     }, 'perform'));
     def('cmdPerform', cmdPerformImpl);
@@ -7920,10 +8014,11 @@
         const verb = svc.verb || 'POST';
         const built = buildServiceRequest(verb, svc.path || '/', req);
         if (built.refused) {
-          // Nothing is sent (see pathParamRefusal). The answer arrives like
-          // any other, after this effect has returned.
-          Promise.resolve().then(() => deliverFrom(issuer,
-            apply(toMsg, VCtor('Err', [VCtor('ServerError', [VString(built.refused)])]))));
+          // Nothing is sent (see pathParamRefusal). The answer waits its
+          // turn among the effects that run with this one (afterEffects), as
+          // on the phone, where it is a task on the main actor.
+          deliverLater(issuer,
+            apply(toMsg, VCtor('Err', [VCtor('ServerError', [VString(built.refused)])])));
           return VUnit();
         }
         const init = { method: verb, credentials: 'same-origin', headers: {} };
@@ -8258,6 +8353,7 @@
 
     def('authLogout', native(1, ([toMsg]) => {
       // Optimistic logout: dispatch the result message IMMEDIATELY
+      // (in its turn among the effects that run with it, see afterEffects)
       // and fire the server request in the background as
       // fire-and-forget. This is what production webapps
       // (Gmail / Slack / Twitter) do: logout is fundamentally
@@ -8281,10 +8377,6 @@
       // just swallows the error so it doesn't surface in console.
       return VEffect(() => {
         const issuer = effectIssuer;
-        // Forget the cached user here rather than leaving it to whatever
-        // navigation the app does next: signing out is the moment the
-        // answer to "who is this" changes, so it is the moment to drop it.
-        if (globalThis.__marAuthForget) globalThis.__marAuthForget();
         fetch('/_auth/logout', {
           method: 'POST',
           credentials: 'same-origin',
@@ -8293,7 +8385,17 @@
           headers: { 'Content-Type': 'application/json' },
         }).catch(() => { /* fire-and-forget: server-side cleanup is best-effort */ });
         const msg = apply(toMsg, VCtor('Ok', [VUnit()]));
-        deliverFrom(issuer, msg);
+        // The cached user is forgotten in the same step that hands back
+        // the answer, rather than left to whatever navigation the app does
+        // next: signing out is the moment the answer to "who is this"
+        // changes. Both wait their turn (afterEffects), so a message an
+        // earlier Cmd of the batch hands back still reaches a protected
+        // page with its user, as on the phone, where Auth.logout forgets
+        // the user in the task it queues for its reply.
+        afterEffects(() => {
+          if (globalThis.__marAuthForget) globalThis.__marAuthForget();
+          deliverFrom(issuer, msg);
+        });
       }, 'authLogout');
     }));
     def('Auth.logout', envLookup(env, 'authLogout'));
@@ -14331,14 +14433,33 @@
 
     let initEffectsRun = {};
 
+    // The static page a URL names: the page whose path equals the URL with
+    // each segment read by segmentText, so the `/caf%C3%A9` a browser shows
+    // for `/café` names the page at `/café`. Only segments are decoded, and
+    // the slashes between them stay where they are: a segment that decodes to
+    // a slash ("a%2Fb") is one segment, so no static path equals that URL,
+    // and "/notes/" is not "/notes". The phone (MarPath.namesStaticPage)
+    // answers by the same rule.
+    function staticPageAt(urlPath) {
+      if (urlPath.indexOf('%') < 0) return pages[urlPath] || null;
+      const parts = urlPath.split('/');
+      for (let i = 0; i < parts.length; i++) {
+        const text = segmentText(parts[i]);
+        if (text.indexOf('/') >= 0) return null;
+        parts[i] = text;
+      }
+      return pages[parts.join('/')] || null;
+    }
+
     // Resolve the URL to a page entry. Side effect: stamps
     // entry.activeKey + entry.params so the rest of the runtime sees
     // a per-URL model slot (dynamic pages) and the right Params record.
     function currentPage() {
       const urlPath = window.location.pathname;
       // 1) literal match
-      if (pages[urlPath]) {
-        const pg = pages[urlPath];
+      const literal = staticPageAt(urlPath);
+      if (literal) {
+        const pg = literal;
         pg.activeKey = pg.path + '#' + curEntryId();
         pg.params = null;
         return pg;
@@ -14395,7 +14516,8 @@
     // params onto the page it returns, and doing that to a page we are only
     // asking about would hand the renderer a half-selected route.
     function routeAt(urlPath) {
-      if (pages[urlPath]) return pages[urlPath];
+      const literal = staticPageAt(urlPath);
+      if (literal) return literal;
       for (const dp of dynamicPages) {
         if (matchPathPattern(urlPath, dp.pattern) !== null) return dp.page;
       }
@@ -15221,11 +15343,7 @@
     // dynamic pattern. Used by the link interceptor so /notes/abc gets
     // SPA-routed instead of full-reloading.
     function matchesAnyPage(href) {
-      if (pages[href]) return true;
-      for (const dp of dynamicPages) {
-        if (matchPathPattern(href, dp.pattern) !== null) return true;
-      }
-      return false;
+      return routeAt(href) !== null;
     }
 
     // pushNav / replaceNav wrap history.pushState / replaceState
@@ -15295,16 +15413,16 @@
 
     // Expose programmatic navigation so Nav.push / Nav.replace can
     // reach into this closure. Last call wins: successive mountPages
-    // (e.g. hot-reload) replace the table.
+    // (e.g. hot-reload) replace the table. These move the person
+    // unconditionally: whether a page may ask for a move is its effect's
+    // question (navEffect), answered when the effect runs.
     globalThis.__marNav = {
       push: (path) => {
-        if (refusedFromCovered('Nav.push')) return;
         pendingNavKind = 'push';
         pushNav(path);
         render();
       },
       replace: (path) => {
-        if (refusedFromCovered('Nav.replace')) return;
         pendingNavKind = 'replace';
         replaceNav(path);
         // DROPPING THE CACHED USER HERE IS LOAD-BEARING, and it is worth
@@ -15337,7 +15455,6 @@
       // where "going back" makes no sense (you'd land on a page you
       // either can't access yet, or that you just finished with).
       replaceFresh: (path) => {
-        if (refusedFromCovered('Auth.completeSignIn')) return;
         pendingNavKind = 'replaceFresh';
         adoptPendingSheetEntry();
         history.replaceState({ marDepth: 0, prevTitle: '', marEntry: newEntryId() }, '', path);
@@ -16296,10 +16413,14 @@
     }
     // The stores' init Cmds run only now. init happens while pages are being
     // built, before there is a dispatch to deliver a result to, so a
-    // Service.call fired there would resolve into nothing.
+    // Service.call fired there would resolve into nothing. They start as one
+    // run, as on the phone (MarSharedRegistry.drainInitEffects): what one
+    // store's Cmd hands back lands after every store's Cmd has started.
     const cmds = pendingSharedCmds;
     pendingSharedCmds = [];
-    for (const c of cmds) runEffectAs({ shared: c.def }, c.cmd);
+    runEffectsAsOne(() => {
+      for (const c of cmds) runEffectAs({ shared: c.def }, c.cmd);
+    });
     return VUnit();
   }
 

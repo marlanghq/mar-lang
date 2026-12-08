@@ -143,6 +143,8 @@ subscriptions model =
 
 A page that subscribes to nothing returns `Sub.none` — the common case, so most pages write `subscriptions = \_ -> Sub.none` (and protected/dynamic pages thread the same leading args as `view`, e.g. `\_ _ -> Sub.none`).
 
+`Keyboard.watch` hands the tagger the keys that are down, as one record, on every change. A key that comes up leaves the set wherever the focus is, so a key held on the page and let go after a click or a Tab into a field is released. In the browser, a key that goes down while a text field has focus is typing, not play, and stays out of the set.
+
 ## Backend services
 
 Backend access is explicit and typed. A `Service req resp` is the contract; a handler turns a request into a `Task` that produces the response.

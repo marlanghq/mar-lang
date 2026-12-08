@@ -384,14 +384,19 @@ if args.count >= 4, args[1] == "--wire-batch" {
 }
 
 // The page router's matcher (parityfixture.PathMatchCases): for each pattern
-// and URL pair after the flag, print one line with the params MarPath.match
-// reads, as `id=I5;name=S[a b]`, or `no match`.
+// and URL pair after the flag, print one line with the params the router
+// reads, as `id=I5;name=S[a b]`, or `no match`. A pattern with a `{name:Type}`
+// segment is a dynamic page, matched by MarPath.match; one without is a static
+// page, matched by MarPath.namesStaticPage, as DecodedPage.matchURL does.
 if args.count >= 4, args[1] == "--path-match" {
     MainActor.assumeIsolated {
         var i = 2
         while i + 1 < args.count {
             let pattern = MarPath.parse(args[i])
-            if case .record(let fields, let order)? = MarPath.match(args[i + 1], pattern: pattern) {
+            let matched: MarValue? = args[i].contains("{")
+                ? MarPath.match(args[i + 1], pattern: pattern)
+                : (MarPath.namesStaticPage(args[i + 1], path: args[i]) ? .record(fields: [:], order: []) : nil)
+            if case .record(let fields, let order)? = matched {
                 let parts = order.map { name -> String in
                     switch fields[name] {
                     case .int(let n)?: return "\(name)=I\(n)"
@@ -407,6 +412,65 @@ if args.count >= 4, args[1] == "--path-match" {
         }
     }
     exit(0)
+}
+
+// The order in which a page's Cmds hand their messages back
+// (parityfixture.CmdOrderCases). A page's update loop over the real builtins
+// and dispatcher, as MarPageRuntime.dispatch runs it: update, keep the model,
+// run the Cmd with the page as the issuer. For each message after the update
+// function, start from the empty log, and once nothing more is delivered
+// print the log the page holds, one line per message.
+@MainActor var orderUpdate: MarValue = .unit
+@MainActor var orderModel: MarValue = .string("")
+@MainActor var orderDelivered = 0
+
+@MainActor
+func orderDispatch(_ msg: MarValue) {
+    do {
+        let result = try Eval.apply(try Eval.apply(orderUpdate, msg), orderModel)
+        guard case .tuple(let xs) = result, xs.count == 2 else {
+            throw MarRuntimeError.message("update did not return (model, Cmd)")
+        }
+        orderModel = xs[0]
+        orderDelivered += 1
+        if case .effect(let eff) = xs[1] {
+            _ = try MarDispatcher.shared.issuing({ m in orderDispatch(m) }) { try eff.run() }
+        }
+    } catch {
+        FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+        exit(1)
+    }
+}
+
+if args.count >= 5, args[1] == "--update-order" {
+    Task { @MainActor in
+        do {
+            let program = try MarJSONCodec.decodeProgram(try Data(contentsOf: URL(fileURLWithPath: args[2])))
+            let env = MarBuiltins.makeEnv()
+            for module in program.modules { try MarLoader.load(module: module, into: env) }
+            guard let update = env.lookup(args[3]) else { throw MarRuntimeError.message("not bound: \(args[3])") }
+            orderUpdate = update
+            for name in args.dropFirst(4) {
+                guard let msg = env.lookup(name) else { throw MarRuntimeError.message("not bound: \(name)") }
+                orderModel = .string("")
+                orderDispatch(msg)
+                // Settled when several turns of the main actor go by with
+                // nothing delivered.
+                var quiet = 0
+                while quiet < 5 {
+                    let before = orderDelivered
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                    quiet = orderDelivered == before ? quiet + 1 : 0
+                }
+                if case .string(let log) = orderModel { print(log) } else { print("\(orderModel)") }
+            }
+            exit(0)
+        } catch {
+            FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+            exit(1)
+        }
+    }
+    dispatchMain()
 }
 
 // The rule for whom the phone gives its session: for a server URL and each

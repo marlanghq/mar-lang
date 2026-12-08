@@ -9,9 +9,10 @@ import (
 	"mar/internal/parityfixture"
 )
 
-// The phone's half of parityfixture.PathMatchCases: MarPath.match, the
-// matcher the page router (ContentView's matchPath) takes a dynamic page's
-// params from, run on the host through the Swift core.
+// The phone's half of parityfixture.PathMatchCases: the matchers the page
+// router (ContentView's matchPath, through DecodedPage.matchURL) resolves a
+// URL with, MarPath.match for a dynamic page and MarPath.namesStaticPage for
+// a static one, run on the host through the Swift core.
 func TestThePhoneMatchesPathsAsTheServerDoes(t *testing.T) {
 	swiftc, err := exec.LookPath("swiftc")
 	if err != nil {
@@ -41,7 +42,9 @@ func TestThePhoneMatchesPathsAsTheServerDoes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("driver: %v\n%s", err, out)
 	}
-	lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+	// One line per case, and a match with no params is an empty line, so
+	// only the final newline is taken off.
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
 	if len(lines) != len(parityfixture.PathMatchCases) {
 		t.Fatalf("the driver answered %d cases of %d:\n%s", len(lines), len(parityfixture.PathMatchCases), out)
 	}
