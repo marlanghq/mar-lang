@@ -420,6 +420,6 @@ func elaborateModuleDicts(mod *ast.Module, s *Subst, exprTypes map[ast.Expr]Type
 // inferred.
 func ElaborateExpr(e ast.Expr, s *Subst, tags CtorLookup) {
 	exprTypes := s.ExtractExprTypes()
-	Elaborate(exprTypes, tags)
+	Elaborate(exprTypes, tags, exprWireSites(e, s, exprTypes))
 	newDictElab(s, func(x ast.Expr) Type { return exprTypes[x] }).run(nil, []ast.Expr{e})
 }

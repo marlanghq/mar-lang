@@ -569,7 +569,8 @@ func coerceWireIn(v Value, s WireShape, seen map[string]WireShape) Value {
 		// `edit`, so a `role` riding along in a `{ displayName : String }`
 		// request is a member making themselves Admin. It also breaks `==`
 		// against a record built from the declared fields. An open record
-		// type promises only the fields it names, so it keeps the rest.
+		// type, a tail the caller chose (ast.WireShape.Open), names only some
+		// of the fields the caller reads, so it keeps the rest.
 		declared := make(map[string]bool, len(s.Fields))
 		for _, f := range s.Fields {
 			declared[f.Name] = true

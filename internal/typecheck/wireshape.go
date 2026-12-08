@@ -102,14 +102,48 @@ func StripForall(t Type) Type {
 // with its own arms. So the key is the type with its arguments (shapeKey),
 // and a Ref, which the runtimes resolve by that key, names exactly the
 // instantiation it stands for.
+//
+// A record type with a row variable reduces to a CLOSED record here: the value
+// keeps exactly the fields the type names. That is right for a type nobody
+// varies, and wireShapeAt is the one place that knows when somebody does.
 func WireShapeOf(t Type, tags CtorLookup) ast.WireShape {
-	return wireShapeOf(t, 0, &shapePath{open: map[string]bool{}, perName: map[string]int{}}, tags)
+	return wireShapeAt(t, tags, nil)
+}
+
+// wireShapeAt is WireShapeOf at one occurrence in a checked module, where it
+// is known which variables the definitions around the occurrence are
+// polymorphic in (moduleWireSites).
+//
+// A record's rest stays open only when such a definition is polymorphic in it:
+// a `Service.call` inside a helper over `{ r | id : Int }` hands its caller a
+// record whose other fields the caller chose, so the response keeps them. A
+// rest nobody chooses is the empty row, so the record is closed and the value
+// holds exactly the fields its type names (see decode_rows.go). A JSON.decode
+// never gets an open record: checkDecodeTargets refuses the polymorphic case.
+func wireShapeAt(t Type, tags CtorLookup, quantified map[int]polyOwner) ast.WireShape {
+	return wireShapeOf(t, 0, &shapePath{open: map[string]bool{}, perName: map[string]int{}, quantified: quantified}, tags)
 }
 
 // shapePath is the unions currently being expanded, outermost first.
 type shapePath struct {
 	open    map[string]bool // by shapeKey: entering one again is a cycle
 	perName map[string]int  // instantiations of each union still open
+
+	// quantified is every variable a definition around the occurrence is
+	// polymorphic in. A record whose rest is one of them keeps the fields it
+	// does not name.
+	quantified map[int]polyOwner
+}
+
+// keepsRest reports whether a record whose rest is tail keeps the fields it
+// does not name.
+func (p *shapePath) keepsRest(tail Type) bool {
+	v, ok := tail.(TVar)
+	if !ok {
+		return false
+	}
+	_, varies := p.quantified[v.ID]
+	return varies
 }
 
 // maxSameUnion bounds how many instantiations of ONE union may be open at
@@ -155,7 +189,9 @@ func wireShapeOf(t Type, depth int, path *shapePath, tags CtorLookup) ast.WireSh
 		// Unification can leave a row as a chain, `{ x | { y | tail } }`, and
 		// every link names fields the value has, so the chain is read whole.
 		// What is left at the end decides the rest: no tail is a closed record
-		// (exactly these fields), a variable is an open one (at least these).
+		// (exactly these fields), and so is a variable nobody chooses. Only a
+		// variable a definition is polymorphic in is an open one (at least
+		// these, and the rest is the caller's).
 		named, order, tail := flattenRecord(n)
 		fields := make([]ast.WireField, 0, len(order))
 		for _, name := range order {
@@ -164,7 +200,7 @@ func wireShapeOf(t Type, depth int, path *shapePath, tags CtorLookup) ast.WireSh
 				Shape: wireShapeOf(named[name], depth+1, path, tags),
 			})
 		}
-		return ast.WireShape{Kind: ast.WireRecord, Fields: fields, Open: tail != nil}
+		return ast.WireShape{Kind: ast.WireRecord, Fields: fields, Open: path.keepsRest(tail)}
 
 	case TCon:
 		switch n.Name {

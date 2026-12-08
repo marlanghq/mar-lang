@@ -37,11 +37,14 @@ type WireShape struct {
 	// different type, not a cycle.
 	Name string
 
-	// Open marks a record type with a tail, `{ r | x : Int }`. A closed
-	// record type says the value has exactly its fields, so a decoded value
-	// keeps only those; an open one says "at least these", so the rest of
-	// what arrived stays. Only a JSON.decode result can be open: a contract
-	// with a tail is refused by the checker.
+	// Open marks a record type whose tail a definition lets each use choose,
+	// `{ r | x : Int }` inside a helper polymorphic in `r`. A closed record
+	// type says the value has exactly its fields, so a decoded value keeps
+	// only those; an open one says "at least these, and the caller chose the
+	// rest", so the rest of what arrived stays. A tail nobody chooses is
+	// closed by the checker. Only a Service.call or Auth response read inside
+	// such a helper can be open: a contract with a tail is refused, and so is
+	// a JSON.decode whose type a definition around it varies.
 	Open bool
 }
 

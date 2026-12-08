@@ -543,7 +543,13 @@ Computed defaults (a slug from a title, a creation time) belong in the handler, 
 
 Mar uses these codecs at the HTTP boundary (request body, response body, path params, query params) and at the DB boundary. User code never sees JSON or constructs codecs manually.
 
-A key the type does not declare is accepted and dropped. A request typed `{ displayName : String }` reaches the handler holding `displayName` and nothing else, whatever other keys the body carried. The same goes for a response and for `JSON.decode`. An open record type, `{ a | id : Int }`, names only some of the fields, so it keeps the rest.
+A key the type does not declare is accepted and dropped. A request typed `{ displayName : String }` reaches the handler holding `displayName` and nothing else, whatever other keys the body carried. The same goes for a response and for `JSON.decode`: a value read from outside holds exactly the fields its type names.
+
+`JSON.decode` takes its type from how the result is used. In `case JSON.decode raw of Ok edit -> Repo.update users user.id edit`, nothing names a field of `edit` (a Repo write takes any record), so `edit` holds no field at all, and a `role` or an `email` in `raw` never reaches the row. Read `edit.displayName` first, and `edit` holds `displayName` and nothing else. A decoded value that nothing looks inside, one only handed to `JSON.encode` for example, keeps what arrived.
+
+A decode whose type each caller chooses is refused by `mar check`. `parse : String -> Result String a` with `parse s = JSON.decode s` cannot know which fields its callers read, and neither can `{ a | id : Int }` in its place, nor `parse s = JSON.decode s` with no annotation at all. Write the type out instead: `parse : String -> Result String Profile`. A `let` binding is the same: in `let parsed = JSON.decode raw in ...`, each use of `parsed` chooses its type, and a `let` cannot carry an annotation, so decode right where the value is used (`case JSON.decode raw of ...`) or in a top-level function that has one.
+
+`JSON.decode` is always written that way. It learns the type to decode into from the place it is written, so `mar check` refuses `decode` brought in by `import JSON exposing (decode)`, and any other name for the same function. The same goes for `Service.call`, `Auth.verifyCode` and `Auth.me`, which check what the server sent against the type they are written at.
 
 For external APIs (Stripe, etc.), an explicit `Codec` module may be added later.
 

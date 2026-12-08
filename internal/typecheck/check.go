@@ -183,15 +183,13 @@ func CheckModuleWith(
 		}
 		modName := strings.Join(imp.Module, ".")
 		if imp.Exposing.All {
-			for name, t := range valueEnv.ExportsOf(modName) {
-				valueEnv.bindHere(name, t)
+			for name := range valueEnv.ExportsOf(modName) {
+				valueEnv.bindImported(name, modName+"."+name)
 			}
 		}
 		for _, item := range imp.Exposing.Items {
 			qual := modName + "." + item.Name
-			if t, ok := valueEnv.Lookup(qual); ok {
-				valueEnv.bindHere(item.Name, t)
-			}
+			valueEnv.bindImported(item.Name, qual)
 			// Type names: naming a type in an `exposing` list binds its bare
 			// form. The loops above already bound every imported type's bare
 			// tail, so this is only about being explicit: the lookup is by
@@ -611,11 +609,17 @@ func CheckModuleWith(
 	//
 	// Asked here rather than in the shape lint because this is where the
 	// decode's own result type is already in hand, one line below.
-	if err := checkDecodeTargets(res.ExprTypes, CtorsFromEnv(valueEnv)); err != nil {
+	//
+	// The same pass refuses a decode whose type a definition around it is
+	// polymorphic in, and the shapes stamped below close every record rest
+	// nobody chooses: a value read from outside holds exactly the fields its
+	// type names (decode_rows.go).
+	sites := moduleWireSites(mod, s, res.ExprTypes, annotationVars, placeholders, res.ValueTypes)
+	if err := checkDecodeTargets(sites, CtorsFromEnv(valueEnv)); err != nil {
 		return nil, err
 	}
 
-	Elaborate(res.ExprTypes, CtorsFromEnv(valueEnv))
+	Elaborate(res.ExprTypes, CtorsFromEnv(valueEnv), sites)
 	elaborateModuleDicts(mod, s, res.ExprTypes, annotationVars, placeholders, res.ValueTypes)
 
 	// Everything the runtimes cannot re-derive is now written into the
@@ -629,6 +633,9 @@ func CheckModuleWith(
 // Elaborate writes the checker's per-node decisions back onto the tree: an
 // integer literal whose context typed it as Decimal, and the shape a wire
 // boundary (JSON.decode, Service.call, Auth) expects at this occurrence.
+// sites are those occurrences, each with the variables the definitions around
+// it are polymorphic in (moduleWireSites): a record rest outside them is
+// closed in the shape.
 //
 // A literal whose type is still a variable is left to the dictionary pass
 // (numdict.go): it sits in a definition that is polymorphic over `number`, and
@@ -641,35 +648,27 @@ func CheckModuleWith(
 // `+: expected Int` on `1 + 1.50`. The module checker calls this and the
 // dictionary pass itself; a lone expression, as the REPL checks one, goes
 // through ElaborateExpr, which does both.
-func Elaborate(exprTypes map[ast.Expr]Type, tags CtorLookup) {
+func Elaborate(exprTypes map[ast.Expr]Type, tags CtorLookup, sites []*wireSite) {
 	for e, t := range exprTypes {
-		switch n := e.(type) {
-		case *ast.EInt:
-			if isDecimalType(t) {
-				n.AsDecimal = true
-			}
-		case *ast.EQualified:
-			switch joinName(n.Module, n.Name) {
-			case "JSON.decode":
-				n.Wire = decodeShapeFor(t, tags)
-			case "Service.call":
-				n.Wire = responseShapeFor(t, tags)
-			case "Auth.verifyCode":
-				n.Wire = authUserShapeFor(t, tags, 1)
-			case "Auth.me":
-				n.Wire = authUserShapeFor(t, tags, 0)
-			}
+		if n, ok := e.(*ast.EInt); ok && isDecimalType(t) {
+			n.AsDecimal = true
+		}
+	}
+	for _, site := range sites {
+		n := site.node
+		switch site.builtin {
+		case "JSON.decode":
+			n.Wire = decodeShapeFor(site.typ, tags, site.owners)
+		case "Service.call":
+			n.Wire = responseShapeFor(site.typ, tags, site.owners)
+		case "Auth.verifyCode":
+			n.Wire = authUserShapeFor(site.typ, tags, site.owners, 1)
+		case "Auth.me":
+			n.Wire = authUserShapeFor(site.typ, tags, site.owners, 0)
 		}
 	}
 }
 
-// decodeShapeFor reads the result type off this occurrence of JSON.decode.
-//
-// The reference's own type is the instantiated arrow, `String -> Result String
-// a`, and `a` is whatever the call site pinned it to. When nothing pinned it —
-// `JSON.decode` passed around as a value, or a result nobody looked at — the
-// shape reduces to WireAny and there is nothing worth carrying, so the node
-// stays bare and the runtimes behave exactly as they did before this existed.
 // responseShapeFor reads the declared RESPONSE type off this occurrence of
 // Service.call.
 //
@@ -685,7 +684,7 @@ func Elaborate(exprTypes map[ast.Expr]Type, tags CtorLookup) {
 //
 // The occurrence type is the instantiated arrow, and its first argument is
 // `Service req resp`, so the response type is sitting right there.
-func responseShapeFor(t Type, tags CtorLookup) *ast.WireShape {
+func responseShapeFor(t Type, tags CtorLookup, quantified map[int]polyOwner) *ast.WireShape {
 	arrow, ok := t.(TArrow)
 	if !ok {
 		return nil
@@ -694,7 +693,7 @@ func responseShapeFor(t Type, tags CtorLookup) *ast.WireShape {
 	if !ok || svc.Name != "Service" || len(svc.Args) != 2 {
 		return nil
 	}
-	s := WireShapeOf(svc.Args[1], tags)
+	s := wireShapeAt(svc.Args[1], tags, quantified)
 	if s.Kind == ast.WireAny {
 		return nil
 	}
@@ -715,7 +714,7 @@ func responseShapeFor(t Type, tags CtorLookup) *ast.WireShape {
 //
 // skip is how many arguments come before the callback: verifyCode takes the
 // request first, Auth.me takes only the callback.
-func authUserShapeFor(t Type, tags CtorLookup, skip int) *ast.WireShape {
+func authUserShapeFor(t Type, tags CtorLookup, quantified map[int]polyOwner, skip int) *ast.WireShape {
 	for i := 0; i < skip; i++ {
 		arrow, ok := t.(TArrow)
 		if !ok {
@@ -744,14 +743,23 @@ func authUserShapeFor(t Type, tags CtorLookup, skip int) *ast.WireShape {
 	if carrier.Name != "Auth.VerifyOutcome" && carrier.Name != "Maybe" {
 		return nil
 	}
-	s := WireShapeOf(carrier.Args[0], tags)
+	s := wireShapeAt(carrier.Args[0], tags, quantified)
 	if s.Kind == ast.WireAny {
 		return nil
 	}
 	return &s
 }
 
-func decodeShapeFor(t Type, tags CtorLookup) *ast.WireShape {
+// decodeShapeFor reads the result type off this occurrence of JSON.decode.
+//
+// The reference's own type is the instantiated arrow, `String -> Result String
+// a`, and `a` is whatever the call site pinned it to. A record type whose rest
+// nobody chose reduces to a closed record, so the value keeps exactly the
+// fields the type names. When nothing pinned `a` at all (a result nobody
+// looked at, or one only handed to `JSON.encode`) the shape reduces to
+// WireAny and there is nothing worth carrying, so the node stays bare and the
+// runtimes decode without a type: no typed code reads inside that value.
+func decodeShapeFor(t Type, tags CtorLookup, quantified map[int]polyOwner) *ast.WireShape {
 	arrow, ok := t.(TArrow)
 	if !ok {
 		return nil
@@ -760,7 +768,7 @@ func decodeShapeFor(t Type, tags CtorLookup) *ast.WireShape {
 	if !ok || res.Name != "Result" || len(res.Args) != 2 {
 		return nil
 	}
-	s := WireShapeOf(res.Args[1], tags)
+	s := wireShapeAt(res.Args[1], tags, quantified)
 	if s.Kind == ast.WireAny {
 		return nil
 	}

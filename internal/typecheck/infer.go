@@ -85,19 +85,28 @@ func doInfer(e ast.Expr, env *TypeEnv, s *Subst) (Type, error) {
 	case *ast.EUnit:
 		return TUnit{}, nil
 	case *ast.EVar:
-		t, ok := env.Lookup(n.Name)
+		t, builtin, ok := env.lookupRef(n.Name)
 		if !ok {
 			return nil, errorf(n.Pos, "unknown identifier: %s", n.Name)
+		}
+		if err := s.noteWireRef(n, n.Pos, n.Name, builtin); err != nil {
+			return nil, err
 		}
 		return s.instantiateRef(n, t), nil
 	case *ast.EQualified:
 		// Look up "Module.name": for now, flatten to a single key.
 		key := joinName(n.Module, n.Name)
-		if t, ok := env.Lookup(key); ok {
+		if t, builtin, ok := env.lookupRef(key); ok {
+			if err := s.noteWireRef(n, n.Pos, key, builtin); err != nil {
+				return nil, err
+			}
 			return s.instantiateRef(n, t), nil
 		}
 		// Fall back to bare name
-		if t, ok := env.Lookup(n.Name); ok {
+		if t, builtin, ok := env.lookupRef(n.Name); ok {
+			if err := s.noteWireRef(n, n.Pos, key, builtin); err != nil {
+				return nil, err
+			}
 			return s.instantiateRef(n, t), nil
 		}
 		return nil, errorf(n.Pos, "unknown qualified name: %s", key)

@@ -2,7 +2,6 @@ package typecheck
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 
 	"mar/internal/ast"
@@ -180,51 +179,47 @@ func hasTypeVar(t Type) bool {
 	return false
 }
 
-// checkDecodeTargets refuses a `JSON.decode` whose result type is concrete and
-// still reduces to "check nothing".
+// checkDecodeTargets refuses a `JSON.decode` that the decoder cannot hold to
+// its type, in two ways.
 //
-// An UNPINNED decode — passed around as a value, or a result nobody looked at —
-// also reduces to WireAny, and that one is fine: nothing was promised, so the
-// runtimes behave as they did before shapes existed. What is not fine is a
-// decode pinned to a type the guard cannot check, because there the program
-// DID promise something and the guard will wave any document through.
-func checkDecodeTargets(exprTypes map[ast.Expr]Type, tags CtorLookup) error {
-	// Sorted so the error is the same one on every run: the map's order is not.
-	type site struct {
-		pos ast.Pos
-		typ Type
-	}
-	var sites []site
-	for e, t := range exprTypes {
-		q, ok := e.(*ast.EQualified)
-		if !ok || joinName(q.Module, q.Name) != "JSON.decode" {
+// A decode whose type a definition around it is polymorphic in: `parse :
+// String -> Result String a` with the decode in its body lets every use
+// choose `a`, and a decoded value holds exactly the fields its type names, so
+// the decode would have to know fields that only the uses know
+// (decode_rows.go). The message names the definition and the annotation to
+// write.
+//
+// A decode pinned to a type the guard cannot check: there the program DID
+// promise something, and the guard would wave any document through. A decode
+// that is not pinned at all, a result nobody looked at or one only handed to
+// `JSON.encode`, also reduces to WireAny, and that one is fine: nothing was
+// promised, and no typed code reads inside the value.
+//
+// sites come in source order, so the error is the same one on every run.
+func checkDecodeTargets(sites []*wireSite, tags CtorLookup) error {
+	for _, site := range sites {
+		if site.builtin != "JSON.decode" {
 			continue
 		}
-		res := StripForall(t)
-		arrow, ok := res.(TArrow)
+		arrow, ok := StripForall(site.typ).(TArrow)
 		if !ok {
 			continue
 		}
-		sites = append(sites, site{pos: q.Pos, typ: arrow.To})
-	}
-	sort.Slice(sites, func(i, j int) bool {
-		if sites[i].pos.Line != sites[j].pos.Line {
-			return sites[i].pos.Line < sites[j].pos.Line
+		result := arrow.To
+		if vars := quantifiedIn(result, site.owners); len(vars) > 0 {
+			return polymorphicDecode(site.node.Pos, result, site.owners[vars[0]], vars)
 		}
-		return sites[i].pos.Column < sites[j].pos.Column
-	})
-
-	for _, s := range sites {
-		// `Result String a` with `a` unpinned: nothing was promised.
-		if hasTypeVar(s.typ) {
+		// A variable nobody chose: that part of the value is unpinned, and
+		// a record rest is closed by the shape.
+		if hasTypeVar(result) {
 			continue
 		}
-		decoded := s.typ
+		decoded := result
 		if con, ok := StripForall(decoded).(TCon); ok && con.Name == "Result" && len(con.Args) == 2 {
 			decoded = con.Args[1]
 		}
 		if where := uncheckableInside(WireShapeOf(decoded, tags), ""); where != "" {
-			return errorf(s.pos, "this `JSON.decode` is typed to produce a value with no wire form (%s: %s).\n"+
+			return errorf(site.node.Pos, "this `JSON.decode` is typed to produce a value with no wire form (%s: %s).\n"+
 				"  The decoder checks a document against the type it was asked for, and this type reduces to "+
 				"\"check nothing\": every document would decode, including one that has nothing to do with it. "+
 				"`View`, `Shape`, `Sound`, `Attr` and `Page` are built by a runtime for itself and hold closures.\n"+
@@ -233,6 +228,34 @@ func checkDecodeTargets(exprTypes map[ast.Expr]Type, tags CtorLookup) error {
 		}
 	}
 	return nil
+}
+
+// polymorphicDecode is the refusal of a decode whose type the definition
+// around it lets each use choose. It names that definition and shows the
+// annotation to write, with the type written out. A `let` binding cannot carry
+// an annotation, so for one the example is a top-level function.
+func polymorphicDecode(pos ast.Pos, typ Type, owner polyOwner, vars []int) error {
+	var hint string
+	switch {
+	case owner.let:
+		helper := "decode" + strings.ToUpper(owner.name[:1]) + owner.name[1:]
+		hint = fmt.Sprintf("  A `let` binding cannot carry a type annotation, so decode in a top-level function "+
+			"that has one, for example `%s : String -> %s`, or decode right where the value is used",
+			helper, Pretty(namingEveryField(typ, vars)))
+	case owner.typ != nil && owner.annotated:
+		hint = fmt.Sprintf("  Write the type out in full in the annotation of `%s`, for example `%s : %s`",
+			owner.name, owner.name, Pretty(namingEveryField(owner.typ, vars)))
+	case owner.typ != nil:
+		hint = fmt.Sprintf("  Give `%s` an annotation with the type written out in full, for example `%s : %s`",
+			owner.name, owner.name, Pretty(namingEveryField(owner.typ, vars)))
+	default:
+		hint = fmt.Sprintf("  Give `%s` an annotation with the type written out in full", owner.name)
+	}
+	return errorf(pos, "this `JSON.decode` reads a value whose type each use of `%s` chooses (`%s`).\n"+
+		"  A decoded value holds exactly the fields its type names, so the type has to be known where "+
+		"the text is read. Here it is not: one use could read fields another never names, and the "+
+		"decoder cannot tell which keys to keep.\n%s",
+		owner.name, Pretty(typ), hint)
 }
 
 // uncheckableInside finds a position in a reduced wire shape that asserts

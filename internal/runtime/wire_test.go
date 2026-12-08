@@ -322,8 +322,11 @@ func TestCoerceDropsUndeclaredKeysAtEveryDepth(t *testing.T) {
 	}
 }
 
-// An open record type, `{ a | id : Int }`, says "at least these fields", so
-// what it does not name stays for the code that reads it further on.
+// An open record shape, `{ a | id : Int }` with `a` chosen by each use of a
+// helper, says "at least these fields": a Service.call inside such a helper
+// hands every caller the fields it chose, so what the shape does not name
+// stays for the code that reads it further on. A JSON.decode never gets one:
+// the checker closes a rest nobody chooses and refuses one a helper varies.
 func TestCoerceKeepsWhatAnOpenRecordDoesNotName(t *testing.T) {
 	s := WireShape{Kind: WireRecord, Open: true, Fields: []WireField{{Name: "id", Shape: WireShape{Kind: WireInt}}}}
 	out := CoerceWire(rec("id", VInt{V: 1}, "name", VString{V: "a"}), s).(VRecord)
@@ -346,8 +349,8 @@ func TestCoerceTurnsAnObjectIntoUnit(t *testing.T) {
 func TestTheSharedProgramDropsWhatAClosedRecordDoesNotDeclare(t *testing.T) {
 	loaded := checkAndLoad(t, parityfixture.Source)
 	for name, want := range map[string]string{
-		"extraFields":      `{"id":1,"name":"a"} equal`,
-		"openKeepsTheRest": "ok a",
+		"extraFields":       `{"id":1,"name":"a"} equal`,
+		"restNobodyChooses": `{"id":1}`,
 	} {
 		v, err := loaded.Get(name)
 		if err != nil {

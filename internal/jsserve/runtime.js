@@ -2220,8 +2220,9 @@
         // A key the type does not declare is dropped: the check lets it
         // through so a newer sender is not refused, and the code was checked
         // against the declared type, so a record carrying more is not one.
-        // An open record type promises only the fields it names, so it
-        // keeps the rest.
+        // An open record type, a tail the caller chose (see
+        // ast.WireShape.Open), names only some of the fields the caller
+        // reads, so it keeps the rest.
         const own = (k) => Object.prototype.hasOwnProperty.call(v.fields, k);
         const declared = new Set((s.fields || []).map((f) => f.name));
         const fields = {};

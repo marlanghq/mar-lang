@@ -74,22 +74,22 @@ extraFields =
             "err " ++ e
 
 
--- An open record type names some fields and says nothing about the rest, so
--- what it does not name stays: the caller reads the name field, which the
--- decode site never mentions.
-parseAtLeastId : String -> Result String { a | id : Int }
-parseAtLeastId s =
-    JSON.decode s
-
-
-openKeepsTheRest : String
-openKeepsTheRest =
-    case parseAtLeastId "{\"id\":1,\"name\":\"a\"}" of
+-- A record type whose rest nobody chooses names every field the program can
+-- read, so the decoded value holds exactly those: the role a client slipped in
+-- is gone before anything could store it.
+restNobodyChooses : String
+restNobodyChooses =
+    case JSON.decode "{\"id\":1,\"role\":\"Admin\"}" of
         Ok r ->
-            "ok " ++ r.name
+            JSON.encode (atLeastId r)
 
         Err e ->
             "err " ++ e
+
+
+atLeastId : { a | id : Int } -> { a | id : Int }
+atLeastId r =
+    r
 
 
 -- A document that is not JSON. This one carried Foundation's message on the
@@ -517,7 +517,7 @@ var Names = []string{
 	"missingField",
 	"notAnObject",
 	"extraFields",
-	"openKeepsTheRest",
+	"restNobodyChooses",
 	"notJSONAtAll",
 	"numNotation",
 	"numRefusals",

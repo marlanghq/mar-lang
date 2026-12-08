@@ -861,9 +861,9 @@ ddu r =
             e
 
 
--- Open, so the decoded record keeps the keys it does not name: those keys are
--- what the case reads.
-dkeyed : Result String { r | a : Int } -> String
+-- Unpinned, so the decoded value keeps every key it arrived with: those keys
+-- are what the case reads. A record type would keep only the fields it names.
+dkeyed : Result String a -> String
 dkeyed r =
     case r of
         Ok v ->

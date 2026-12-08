@@ -163,9 +163,10 @@ r = Service.declare GET "/api/r"
 // something the renderer would try to draw.
 //
 // An UNPINNED decode reduces to the same "check nothing" and stays allowed:
-// nothing was promised there, and refusing it would break passing
-// `JSON.decode` around as a value. The rule is the pair — concrete AND
-// uncheckable.
+// nothing was promised there, and no typed code reads inside the value. The
+// rule is the pair: concrete AND uncheckable. (A decode whose type a
+// definition lets each use choose is refused for a reason of its own; see
+// decode_rows_test.go.)
 func TestADecodeCannotBeTypedToWhatTheDecoderCannotCheck(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -196,9 +197,14 @@ parse s =
 		{"not pinned at all", `module M exposing (..)
 
 
-parse : String -> Result String a
-parse s =
-    JSON.decode s
+out : String
+out =
+    case JSON.decode "{}" of
+        Ok _ ->
+            "ok"
+
+        Err e ->
+            e
 `, false},
 		{"pinned by the use site", `module M exposing (..)
 

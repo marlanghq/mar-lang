@@ -31,8 +31,10 @@ final class MarWireShape: @unchecked Sendable {
     /// The canonical type name a Ctor shape came from, and the one a Ref
     /// points back at.
     private(set) var name: String = ""
-    /// A record type with a tail, `{ r | x : Int }`: it names some fields and
-    /// says nothing about the rest, so `coerce` keeps what it does not name.
+    /// A record type whose tail the caller chose, `{ r | x : Int }` inside a
+    /// helper polymorphic in `r`: it names some fields and the caller's type
+    /// names the rest, so `coerce` keeps what it does not name. A tail nobody
+    /// chooses arrives closed (see ast.WireShape.Open).
     private(set) var open: Bool = false
 
     init(kind: String) {
@@ -358,8 +360,8 @@ enum MarWire {
             // A key the type does not declare is dropped: the check lets it
             // through so a newer sender is not refused, and the code was
             // checked against the declared type, so a record carrying more is
-            // not one. An open record type promises only the fields it names,
-            // so it keeps the rest.
+            // not one. An open record type, a tail the caller chose, names
+            // only some of the fields the caller reads, so it keeps the rest.
             guard case .record(let given, let givenOrder) = v else { return v }
             let declared = Set(s.fields.map { $0.name })
             var fields: [String: MarValue] = [:]

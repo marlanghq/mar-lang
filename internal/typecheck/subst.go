@@ -28,6 +28,12 @@ type Subst struct {
 	refs map[ast.Expr]schemeUse
 	lets map[*ast.LetBinding][]int
 
+	// wireRefs holds every reference to a builtin that reads its type where
+	// it is written (wireBuiltins), by the builtin's user-facing name: the
+	// occurrences Elaborate writes a wire shape onto. Recorded by what the
+	// name resolved to, not by how it is spelled.
+	wireRefs map[ast.Expr]string
+
 	// resolved memoises Apply per variable while ExtractExprTypes runs,
 	// and is nil at every other time. It is only sound there: nothing is
 	// bound between the first lookup and the last, so a variable's fully
@@ -49,6 +55,7 @@ func (s *Subst) EnableExprTracking() {
 		s.exprTypes = map[ast.Expr]Type{}
 		s.refs = map[ast.Expr]schemeUse{}
 		s.lets = map[*ast.LetBinding][]int{}
+		s.wireRefs = map[ast.Expr]string{}
 	}
 }
 

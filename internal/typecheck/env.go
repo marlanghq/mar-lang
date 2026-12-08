@@ -52,6 +52,13 @@ type TypeEnv struct {
 	// recorded then. A nil map means nothing is free, which is the
 	// steady state for the whole base and module chain.
 	free map[int]bool
+
+	// builtins says, for a name this frame binds to a builtin, which one:
+	// its internal name (`jsonDecode` for `JSON.decode`, for `jsonDecode`,
+	// and for a `decode` an `import JSON exposing (decode)` brought in). Only
+	// the builtin frame and a module frame with such an import carry it. A
+	// name it does not hold is bound to something the program defines.
+	builtins map[string]string
 }
 
 // Names returns every binding visible from this frame, sorted and deduped.
@@ -113,6 +120,19 @@ func (e *TypeEnv) Lookup(name string) (Type, bool) {
 	return nil, false
 }
 
+// lookupRef is Lookup that also reports which builtin the binding found is,
+// by its internal name, or "" when the name is bound to something else. A
+// local or a top-level definition of the same name hides the builtin, as it
+// does for Lookup.
+func (e *TypeEnv) lookupRef(name string) (Type, string, bool) {
+	for cur := e; cur != nil; cur = cur.parent {
+		if t, ok := cur.bindings[name]; ok {
+			return t, cur.builtins[name], true
+		}
+	}
+	return nil, "", false
+}
+
 // Bind returns a new env extending this one with name -> t. Original is
 // not mutated.
 func (e *TypeEnv) Bind(name string, t Type) *TypeEnv {
@@ -140,6 +160,25 @@ func (e *TypeEnv) Scope() *TypeEnv {
 func (e *TypeEnv) bindHere(name string, t Type) {
 	e.bindings[name] = t
 	e.free = extendFree(e.free, t)
+	delete(e.builtins, name)
+}
+
+// bindImported binds the bare name an `exposing` list brings in to what
+// qual is bound to, keeping which builtin it is when it is one: `decode`
+// after `import JSON exposing (decode)` is the builtin JSON.decode. A qual
+// that is not bound binds nothing.
+func (e *TypeEnv) bindImported(name, qual string) {
+	t, builtin, ok := e.lookupRef(qual)
+	if !ok {
+		return
+	}
+	e.bindHere(name, t)
+	if builtin != "" {
+		if e.builtins == nil {
+			e.builtins = map[string]string{}
+		}
+		e.builtins[name] = builtin
+	}
 }
 
 // extendFree returns the free-variable set for a frame binding t under
@@ -199,6 +238,7 @@ func (e *TypeEnv) ExportsOf(modName string) map[string]Type {
 // contexts (REPL, module setup) where state must persist across calls.
 func (e *TypeEnv) Define(name string, t Type) {
 	e.bindings[name] = t
+	delete(e.builtins, name)
 }
 
 // BaseEnv returns the initial environment populated with built-in functions
@@ -227,11 +267,18 @@ func buildBaseFrame() {
 	flat := baseBindings()
 	aliases := qualifiedAliases(flat)
 	bindings := make(map[string]Type, len(flat)+len(aliases))
+	builtins := make(map[string]string, len(flat)+len(aliases))
 	for name, t := range flat {
 		bindings[name] = t
+		builtins[name] = name
 	}
 	for name, t := range aliases {
 		bindings[name] = t
+	}
+	for q, f := range stdnames.QualifiedAliases() {
+		if _, ok := flat[f]; ok {
+			builtins[q] = f
+		}
 	}
 	for name, t := range bindings {
 		if extendFree(nil, t) != nil {
@@ -241,7 +288,7 @@ func buildBaseFrame() {
 	// Built-in custom types, so the exhaustiveness check on case expressions
 	// can see their variants. Without these, `case (x : Maybe a)` branches
 	// that omit one of `Just`/`Nothing` would compile silently.
-	baseFrame = &TypeEnv{bindings: bindings, customs: builtinCustomTypes()}
+	baseFrame = &TypeEnv{bindings: bindings, customs: builtinCustomTypes(), builtins: builtins}
 }
 
 // AllQualifiedSymbols returns EVERY user-facing name that carries a module
