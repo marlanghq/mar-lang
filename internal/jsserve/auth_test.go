@@ -68,13 +68,19 @@ func authTestServerFor(t *testing.T, users runtime.VEntity, signup runtime.VFn) 
 			return email, nil
 		},
 	}
-	runtime.RegisterAuth(runtime.VAuth{
+	// The registration is process-wide: start from none, and leave none
+	// behind for the tests that run next.
+	runtime.ResetAuth()
+	t.Cleanup(runtime.ResetAuth)
+	if err := runtime.RegisterAuth(runtime.VAuth{
 		Entity:          users,
 		Identify:        identify,
 		EmailSubject:    "Sign in",
 		Signup:          signup,
 		SessionDuration: 3600,
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	mux := http.NewServeMux()
 	mountAuthHandlers(mux)
