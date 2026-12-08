@@ -339,11 +339,11 @@ func runFromPath(path string) error {
 	jsserve.SetAdminBuildInfo("dev") // production fills this via ldflags later
 	jsserve.SetAdminRequestBufferSize(project.ResolvedRecentRequestsSize(manifest))
 
-	// Gateway rate limiter: always on, per-IP, configured via
-	// mar.json["rateLimit"]. validateRateLimit already ran during
-	// LoadManifest above; here we just resolve the policy. Rate is
-	// converted from per-minute (operator-friendly) to per-second
-	// (token-bucket internal unit).
+	// Gateway rate limiter: always on, per client network,
+	// configured via mar.json["rateLimit"]. validateRateLimit already
+	// ran during LoadManifest above; here we just resolve the policy.
+	// Rate is converted from per-minute (operator-friendly) to
+	// per-second (token-bucket internal unit).
 	var rateLimitCfg *project.RateLimitConfig
 	if manifest != nil {
 		rateLimitCfg = manifest.RateLimit

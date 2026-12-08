@@ -23,7 +23,10 @@ func backendFiles(name string) map[string]string {
 -- declares. From the shell:
 --
 --     curl http://localhost:3000/entries
---     curl http://localhost:3000/entries -d '{"name":"hello"}'
+--     curl http://localhost:3000/entries -H 'Content-Type: application/json' -d '{"name":"hello"}'
+--
+-- A POST has to say it is JSON: the server refuses one that does not,
+-- because a form on any web page could send it.
 --
 -- The same contracts can be called by a Mar frontend (App.frontend),
 -- an iOS app, or anything that speaks JSON over HTTP.

@@ -1,7 +1,7 @@
 package jsserve
 
 // HTTP middleware shared by the dev/prod server. Currently houses the
-// per-IP rate limiter that fronts the request-handling routes
+// per-client-network rate limiter that fronts the request-handling routes
 // (/api/*, /services/*, /_mar/admin/api/*, /_auth/*). Tighter per-route
 // limiters in auth.go / admin.go (e.g. emailLimiter, adminIPLimiter)
 // run *inside* their handlers and apply on top of this gateway:
@@ -150,8 +150,9 @@ func (t *commitTracker) ReadFrom(src io.Reader) (int64, error) {
 
 func (t *commitTracker) Unwrap() http.ResponseWriter { return t.ResponseWriter }
 
-// rateLimit wraps next with the gateway per-IP rate limiter. When the
-// limit is exceeded, responds with:
+// rateLimit wraps next with the gateway rate limiter, counting each client
+// network (clientNetwork) separately. When the limit is exceeded, responds
+// with:
 //
 //	HTTP 429 Too Many Requests
 //	Retry-After: <seconds>
@@ -171,7 +172,7 @@ func rateLimit(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
-		ok, retry := l.Allow(clientIP(r))
+		ok, retry := l.Allow(clientNetwork(r))
 		if ok {
 			next(w, r)
 			return

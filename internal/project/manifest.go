@@ -21,7 +21,7 @@ func readSecure(buf []byte) (int, error) {
 }
 
 // RateLimitConfig is the `rateLimit` block in mar.json. Tunes the
-// per-IP token-bucket rate limiter that wraps the service routes,
+// per-client token-bucket rate limiter that wraps the service routes,
 // /_mar/admin/api/*, /_auth/whoami, /_auth/logout. Rate limit is
 // always on, no opt-out, but the values can stretch from very
 // strict to very permissive within hard bounds.
@@ -32,13 +32,13 @@ func readSecure(buf []byte) (int, error) {
 //	burst             = 60
 //
 // The /_auth/request-code endpoint keeps its own stricter limit
-// (3/h/email + 20/h/IP) regardless of this block: it triggers
-// SMTP sends which are expensive and the standard email-flood
-// vector.
+// (3/h per email, 20/h per client network) regardless of this
+// block: it triggers SMTP sends which are expensive and the
+// standard email-flood vector.
 type RateLimitConfig struct {
-	// RequestsPerMinute is the sustained per-IP rate. e.g. 600
-	// means the bucket refills 10 tokens per second. Must be in
-	// [1, 100000].
+	// RequestsPerMinute is the sustained rate per client network
+	// (an IPv4 address or an IPv6 /64). e.g. 600 means the bucket
+	// refills 10 tokens per second. Must be in [1, 100000].
 	RequestsPerMinute int `json:"requestsPerMinute,omitempty"`
 
 	// Burst is the bucket capacity: both the initial state for
@@ -378,8 +378,8 @@ type ServerConfig struct {
 	MaxBodyBytes int64 `json:"maxBodyBytes,omitempty"`
 
 	// TrustedProxies controls when the X-Forwarded-For and
-	// X-Forwarded-Proto headers are believed, which decides the per-IP
-	// rate-limit key and the cookie Secure flag. Spoofable headers from
+	// X-Forwarded-Proto headers are believed, which decides the client
+	// address the rate limits count under and the cookie Secure flag. Spoofable headers from
 	// an untrusted peer must not set them.
 	//
 	//   - omitted (nil): trust the headers only when the connecting peer

@@ -50,11 +50,10 @@ func TestRateLimit_NoLimiterInstalled(t *testing.T) {
 	}
 }
 
-// TestRateLimit_AllowsWithinBudget: under the per-IP budget,
+// TestRateLimit_AllowsWithinBudget: under the per-client budget,
 // every request reaches the inner handler.
 func TestRateLimit_AllowsWithinBudget(t *testing.T) {
 	l := ratelimit.New(ratelimit.Policy{Rate: 100, Burst: 5})
-	defer l.Stop()
 	withInstalledLimiter(t, l)
 
 	for i := 0; i < 5; i++ {
@@ -73,7 +72,6 @@ func TestRateLimit_AllowsWithinBudget(t *testing.T) {
 func TestRateLimit_RejectsBeyondBudget(t *testing.T) {
 	// Rate=0.001/s effectively pins the bucket empty after burst.
 	l := ratelimit.New(ratelimit.Policy{Rate: 0.001, Burst: 1})
-	defer l.Stop()
 	withInstalledLimiter(t, l)
 
 	// Drain the bucket.
@@ -119,7 +117,6 @@ func TestRateLimit_RejectsBeyondBudget(t *testing.T) {
 // block requests from a different IP.
 func TestRateLimit_KeysPerIP(t *testing.T) {
 	l := ratelimit.New(ratelimit.Policy{Rate: 0.001, Burst: 1})
-	defer l.Stop()
 	withInstalledLimiter(t, l)
 
 	// Drain IP A.
@@ -152,7 +149,6 @@ func TestRateLimit_KeysPerIP(t *testing.T) {
 // collapse every user into one bucket.
 func TestRateLimit_RespectsXForwardedFor(t *testing.T) {
 	l := ratelimit.New(ratelimit.Policy{Rate: 0.001, Burst: 1})
-	defer l.Stop()
 	withInstalledLimiter(t, l)
 
 	// Both requests come through the same proxy RemoteAddr but

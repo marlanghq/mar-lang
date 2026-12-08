@@ -178,7 +178,8 @@ Identical idiom to the app's email-code flow, just on isolated endpoints:
 A few intentional details:
 
 - **No email enumeration.** If the email isn't in `_mar_admins`, request-code returns the same 200 OK as the success path. The attacker can't probe who's admin by error message.
-- **Rate-limited request-code.** Same per-IP limiter the app's `/_auth/request-code` uses (already implemented).
+- **Rate-limited request-code.** 20 requests per client network per hour (an IPv4 address, or an IPv6 `/64`), a separate budget from the app's `/_auth/request-code`, so a flood of app sign-ins does not lock admins out. See [auth.md](auth.md) 8.4.
+- **JSON only.** Every `POST` to `/_mar/admin/auth/*` has to carry `Content-Type: application/json`, sign-out included, as for the app's `/_auth/*` ([auth.md](auth.md) 8.6): another site's form cannot sign a browser into the panel or out of it.
 - **Sessions short by default.** 12 hours, vs the app's 30 days. Admins typically open the panel, do what they need, and close it, there's no value in a long-lived session, and the security cost of a stolen cookie is much higher than for a normal user. 12h covers a single working day without forcing re-auth in the middle of an incident; anything longer leaks risk.
 - **DB-per-request session validation, not cookie-only.** The cookie carries an opaque session ID; the row lives in `_mar_admin_sessions`. Every authenticated request looks up that row before the handler runs. This means deleting the row (sync, logout, manual `DELETE`) revokes the session **immediately, at the next request**, without any cache invalidation or cross-machine signaling. It's the property that makes admin removal in §4.1a actually immediate.
 
@@ -593,6 +594,7 @@ The full security boundary, top to bottom:
 | Anyone hits `/_mar/admin`         | Login form renders. No data fetched. (Hiding the URL is not the gate.) |
 | Email submitted to request-code  | If email ∉ `_mar_admins`, no code is sent. Generic 200 OK either way. |
 | Code submitted                   | Constant-time compare against hashed code. Wrong code → fail without leaking which part was wrong. |
+| A form on another site posts to `/_mar/admin/auth/*` | Refused: the endpoints take only `Content-Type: application/json`, which a form cannot send. |
 | Cookie present on subsequent req | Middleware loads admin session, gates `/_mar/admin/api/*`. Missing/expired cookie → 401. |
 | `_mar_admins` table tampered with directly | Next boot's sync overwrites it from `mar.json`. Persistence requires editing config. |
 | `mar.json` modified by attacker  | Out of scope, same trust level as modifying any source file. Git review is the control. |

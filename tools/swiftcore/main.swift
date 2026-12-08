@@ -267,6 +267,24 @@ if args.count >= 6, args[1] == "--service-request" {
     exit(0)
 }
 
+// The request the phone sends its own server, as URLSession is handed it:
+// MarHTTP.appRequest, which Service.call, the Auth commands and sign-out all
+// build theirs with. Prints the method, the Content-Type header and the body,
+// one per line, for a method, a URL and an optional body. The server's write
+// gate is what has to accept them.
+if args.count >= 4, args[1] == "--app-request" {
+    guard let url = URL(string: args[3]) else {
+        FileHandle.standardError.write("error: --app-request: not a URL: \(args[3])\n".data(using: .utf8)!)
+        exit(2)
+    }
+    let body = args.count >= 5 ? Data(args[4].utf8) : nil
+    let req = MarHTTP.appRequest(method: args[2], url: url, body: body)
+    print(req.httpMethod ?? "")
+    print(req.value(forHTTPHeaderField: "Content-Type") ?? "")
+    print(req.httpBody.map { String(decoding: $0, as: UTF8.self) } ?? "")
+    exit(0)
+}
+
 // Seventh mode: the wire round trip (parityfixture.WireCases). One process for
 // the whole table, because it is a few hundred probes:
 //

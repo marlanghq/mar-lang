@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -9,7 +10,6 @@ import (
 // always succeeds (bucket starts at full burst).
 func TestAllow_FirstHitGetsThrough(t *testing.T) {
 	l := New(Policy{Rate: 10, Burst: 5})
-	defer l.Stop()
 
 	ok, retry := l.Allow("ip-1")
 	if !ok {
@@ -21,7 +21,6 @@ func TestAllow_FirstHitGetsThrough(t *testing.T) {
 // (Burst+1)th rejects with a positive retry duration.
 func TestAllow_BurstThenReject(t *testing.T) {
 	l := New(Policy{Rate: 1, Burst: 3}) // 1 token/sec, 3 burst
-	defer l.Stop()
 
 	for i := 0; i < 3; i++ {
 		if ok, _ := l.Allow("ip"); !ok {
@@ -41,7 +40,6 @@ func TestAllow_BurstThenReject(t *testing.T) {
 // doesn't affect another IP's bucket.
 func TestAllow_KeysAreIsolated(t *testing.T) {
 	l := New(Policy{Rate: 1, Burst: 2})
-	defer l.Stop()
 
 	l.Allow("ip-A")
 	l.Allow("ip-A")
@@ -58,7 +56,6 @@ func TestAllow_KeysAreIsolated(t *testing.T) {
 // (1000/s) so the test runs in millis, not seconds.
 func TestAllow_RefillsOverTime(t *testing.T) {
 	l := New(Policy{Rate: 1000, Burst: 2})
-	defer l.Stop()
 
 	// Drain the bucket.
 	l.Allow("ip")
@@ -77,7 +74,6 @@ func TestAllow_RefillsOverTime(t *testing.T) {
 // rejecting matches roughly the time until 1 token refills.
 func TestAllow_RetryAfterIsAccurate(t *testing.T) {
 	l := New(Policy{Rate: 2, Burst: 1}) // 2/s, burst 1
-	defer l.Stop()
 
 	l.Allow("ip") // consume the only token
 	ok, retry := l.Allow("ip")
@@ -92,37 +88,92 @@ func TestAllow_RetryAfterIsAccurate(t *testing.T) {
 	}
 }
 
-// TestEviction_DropsIdleKeys: keys that fully refilled and went
-// idle past the threshold get evicted, freeing the map.
-func TestEviction_DropsIdleKeys(t *testing.T) {
-	l := New(Policy{Rate: 1000, Burst: 100})
-	defer l.Stop()
-
+// A key whose bucket has refilled completely is dropped on a later call:
+// it is indistinguishable from a key never seen, so keeping it is memory spent
+// on nothing.
+func TestARefilledKeyIsForgotten(t *testing.T) {
+	clock := newFakeClock()
+	l := newLimiter(Policy{Rate: 1, Burst: 5}, clock.now) // refills in 5 s
 	l.Allow("idle-1")
 	l.Allow("idle-2")
-	if l.numKeys() != 2 {
-		t.Fatalf("expected 2 keys after Allow; got %d", l.numKeys())
+	if n := l.numKeys(); n != 2 {
+		t.Fatalf("expected 2 keys after Allow; got %d", n)
 	}
-
-	// Manually invoke eviction with a faked "now" 2 hours later.
-	// Buckets should be fully refilled (Rate=1000 over 2h = way
-	// past Burst) AND past the 1h idle threshold.
-	l.evict(time.Now().Add(2 * time.Hour))
-	if l.numKeys() != 0 {
-		t.Errorf("expected eviction to drop both keys; got %d", l.numKeys())
+	clock.advance(5 * time.Second)
+	l.Allow("fresh")
+	if n := l.numKeys(); n != 1 {
+		t.Errorf("the two refilled keys should be gone; %d keys left", n)
 	}
 }
 
-// TestEviction_KeepsActiveKeys: a key that was hit recently is
-// kept regardless of bucket level.
-func TestEviction_KeepsActiveKeys(t *testing.T) {
-	l := New(Policy{Rate: 1, Burst: 5})
-	defer l.Stop()
-
-	l.Allow("active")
-	// Run eviction "now": under 1h since last access, key stays.
-	l.evict(time.Now())
-	if l.numKeys() != 1 {
-		t.Errorf("expected active key to survive eviction; got %d", l.numKeys())
+// A key still refilling stays, whatever else happens: dropping it would hand
+// it a full bucket early.
+func TestARefillingKeyIsKept(t *testing.T) {
+	clock := newFakeClock()
+	l := newLimiter(Policy{Rate: 1, Burst: 5}, clock.now)
+	for range 5 {
+		l.Allow("busy")
+	}
+	clock.advance(4 * time.Second)
+	for i := range 10 {
+		l.Allow(fmt.Sprintf("other-%d", i))
+	}
+	// 4 tokens refilled: four more pass, the fifth does not.
+	for i := range 4 {
+		if ok, _ := l.Allow("busy"); !ok {
+			t.Fatalf("hit %d after 4 s should pass", i+1)
+		}
+	}
+	if ok, _ := l.Allow("busy"); ok {
+		t.Error("the bucket was forgotten and handed out a full burst")
 	}
 }
+
+// However many distinct keys arrive, the limiter holds at most MaxKeys of
+// them: the reviewer's live server grew to 314 MB on 1.3 million keys.
+func TestTheLimiterHoldsAtMostMaxKeys(t *testing.T) {
+	l := New(Policy{Rate: 1, Burst: 60, MaxKeys: 1000})
+	for i := range 100_000 {
+		l.Allow(fmt.Sprintf("2001:db8:%x::/64", i))
+	}
+	if n := l.numKeys(); n != 1000 {
+		t.Errorf("%d keys held, want the cap, 1000", n)
+	}
+}
+
+// With the default policy the cap is DefaultMaxKeys.
+func TestTheDefaultCap(t *testing.T) {
+	l := New(Policy{Rate: 10, Burst: 60})
+	for i := range DefaultMaxKeys + 5000 {
+		l.Allow(fmt.Sprintf("k%d", i))
+	}
+	if n := l.numKeys(); n != DefaultMaxKeys {
+		t.Errorf("%d keys held, want %d", n, DefaultMaxKeys)
+	}
+}
+
+// A full table forgets the key used least recently, never the one being
+// limited right now.
+func TestAFullTableForgetsTheLeastRecentlyUsedKey(t *testing.T) {
+	l := New(Policy{Rate: 0.001, Burst: 1, MaxKeys: 3})
+	l.Allow("a")
+	l.Allow("b")
+	l.Allow("c")
+	if ok, _ := l.Allow("a"); ok { // a is now the most recently used
+		t.Fatal("a should be limited")
+	}
+	l.Allow("d") // the table is full: b goes
+	if ok, _ := l.Allow("a"); ok {
+		t.Error("a was forgotten, though it was used after b")
+	}
+	if ok, _ := l.Allow("b"); !ok {
+		t.Error("b should have been forgotten and start over")
+	}
+}
+
+type fakeClock struct{ t time.Time }
+
+func newFakeClock() *fakeClock { return &fakeClock{t: time.Unix(1_700_000_000, 0)} }
+
+func (c *fakeClock) now() time.Time          { return c.t }
+func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }

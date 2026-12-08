@@ -1206,11 +1206,11 @@ func runDev(path string, noOpen bool) int {
 	jsserve.SetAdminBuildInfo(version)
 	jsserve.SetAdminRequestBufferSize(project.ResolvedRecentRequestsSize(manifest))
 
-	// Gateway rate limiter: always on, per-IP, configured via
-	// mar.json["rateLimit"]. validateRateLimit already ensured the
-	// values are in bounds (or applied defaults). Rate is converted
-	// from per-minute (the operator-friendly unit) to per-second
-	// (the token-bucket internal unit).
+	// Gateway rate limiter: always on, per client network,
+	// configured via mar.json["rateLimit"]. validateRateLimit already
+	// ensured the values are in bounds (or applied defaults). Rate is
+	// converted from per-minute (the operator-friendly unit) to
+	// per-second (the token-bucket internal unit).
 	var rateLimitCfg *project.RateLimitConfig
 	if manifest != nil {
 		rateLimitCfg = manifest.RateLimit

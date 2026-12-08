@@ -177,12 +177,7 @@ enum MarHTTP {
                 dispatchServiceErr(toMsg, message: "invalid service path: \(request.url)", reply: reply)
                 return
             }
-            var req = URLRequest(url: url)
-            req.httpMethod = method
-            if let body = request.body {
-                req.httpBody = body.data(using: .utf8)
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            }
+            var req = appRequest(method: method, url: url, body: request.body.map { Data($0.utf8) })
             attachBearer(&req)
             sendService(req, toMsg: toMsg, responseShape: responseShape, reply: reply)
         }
@@ -450,12 +445,8 @@ enum MarHTTP {
                 dispatchServiceErr(toMsg, message: "invalid auth path: \(path)", reply: reply)
                 return
             }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            if let body {
-                req.httpBody = (try? MarJSONCodec.jsonText(body)).map { Data($0.utf8) }
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            }
+            let payload = body.flatMap { (try? MarJSONCodec.jsonText($0)).map { Data($0.utf8) } }
+            var req = appRequest(method: "POST", url: url, body: payload)
             attachBearer(&req)
             session.dataTask(with: req) { data, response, error in
                 if let http = response as? HTTPURLResponse,

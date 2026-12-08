@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"mar/internal/auth"
 	"mar/internal/parityfixture"
@@ -85,8 +84,8 @@ func authTestServerFor(t *testing.T, users runtime.VEntity, signup runtime.VFn) 
 		// Reset rate limiters between tests so independent runs
 		// don't carry over budget exhaustion from earlier tests.
 		// Defaults match what initialization in auth.go uses.
-		emailLimiter = auth.NewLimiter(3, time.Hour)
-		ipLimiter = auth.NewLimiter(20, time.Hour)
+		emailLimiter = newEmailLimiter()
+		ipLimiter = newNetworkLimiter()
 	}
 	return server, cleanup
 }
@@ -139,9 +138,9 @@ func postJSON(t *testing.T, client *http.Client, url string, body any) (*http.Re
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
+	// Every POST the framework's clients send says it is JSON, a body or
+	// none (refuseUnsafeWrite).
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("post: %v", err)
@@ -653,6 +652,7 @@ func TestBearerLogoutRevokesSession(t *testing.T) {
 
 	// Bearer-credentialed logout.
 	logoutReq, _ := http.NewRequest(http.MethodPost, server.URL+"/_auth/logout", nil)
+	logoutReq.Header.Set("Content-Type", "application/json")
 	logoutReq.Header.Set("Authorization", "Bearer "+tok)
 	resp, err := client.Do(logoutReq)
 	if err != nil {

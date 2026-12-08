@@ -31,8 +31,8 @@ import (
 // endpoints.
 func mountAdminBackupHandlers(mux *http.ServeMux) {
 	// Both endpoints sit behind the gateway rate limiter
-	// (mar.json["rateLimit"], per-IP). Backup download is bandwidth-
-	// heavy so the gateway is doubly useful here.
+	// (mar.json["rateLimit"], per client network). Backup download is
+	// bandwidth-heavy so the gateway is doubly useful here.
 	mux.HandleFunc("/_mar/admin/api/database-backups", rateLimit(handleAdminListBackups))
 	mux.HandleFunc("/_mar/admin/api/database-backup/", rateLimit(handleAdminBackupAction))
 }

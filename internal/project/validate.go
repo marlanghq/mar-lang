@@ -111,9 +111,17 @@ var emailRegex = regexp.MustCompile(`^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-
 // passes here. The SMTP send step is what actually proves
 // deliverability: this just blocks the garbage that would never
 // have a chance.
+//
+// An address longer than MaxEmailLength is refused too: mail cannot be
+// delivered to it, and a handler that took one would carry it, up to the
+// whole request body, into the users table and the sign-in limits.
 func IsValidEmail(s string) bool {
-	return emailRegex.MatchString(s)
+	return len(s) <= MaxEmailLength && emailRegex.MatchString(s)
 }
+
+// MaxEmailLength is the longest address mail can be sent to: SMTP allows a
+// path of 256 octets, angle brackets included (RFC 5321 4.5.3.1.3).
+const MaxEmailLength = 254
 
 // httpsURLRegex matches https://host[:port][/path]. Used to validate
 // ios.serverUrl. The check is shape-only: DNS resolution and

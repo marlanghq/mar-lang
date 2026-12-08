@@ -15,6 +15,7 @@ import (
 
 	"mar/internal/auth"
 	"mar/internal/project"
+	"mar/internal/ratelimit"
 	"mar/internal/runtime"
 )
 
@@ -27,9 +28,9 @@ var (
 	authSecret   string
 	authSMTPCfg  auth.SMTPConfig
 	authCodeTTL  = 10 * time.Minute
-	authSessTTL  = 30 * 24 * time.Hour            // overridden by Auth.config sessionDuration
-	emailLimiter = auth.NewLimiter(3, time.Hour)  // per-email
-	ipLimiter    = auth.NewLimiter(20, time.Hour) // per-IP
+	authSessTTL  = 30 * 24 * time.Hour // overridden by Auth.config sessionDuration
+	emailLimiter = newEmailLimiter()   // per email address
+	ipLimiter    = newNetworkLimiter() // per client network (clientNetwork)
 	cookieName   = "mar_session"
 
 	// sweeperOnce ensures the background expired-sessions/codes sweeper
@@ -38,6 +39,25 @@ var (
 	// cheap and prevents a leaked goroutine if the contract changes).
 	sweeperOnce sync.Once
 )
+
+// signInKeys caps how many keys each sign-in limiter remembers, so their
+// memory has a ceiling however many addresses or networks a flood brings,
+// and however long they are: at 150 to 300 bytes a key, key included, 2 to
+// 3 MB each (ratelimit.Window). Past the cap the key used least recently is
+// forgotten and starts over.
+const signInKeys = 10_000
+
+// newEmailLimiter is the per-address sign-in limit: 3 codes per hour.
+func newEmailLimiter() *ratelimit.Window {
+	return ratelimit.NewWindow(3, time.Hour, signInKeys)
+}
+
+// newNetworkLimiter is the per-client sign-in limit: 20 code requests per
+// hour from one client network (clientNetwork). User sign-in and admin
+// sign-in each have one.
+func newNetworkLimiter() *ratelimit.Window {
+	return ratelimit.NewWindow(20, time.Hour, signInKeys)
+}
 
 // sweepInterval is the cadence at which expired auth codes and sessions
 // are deleted. Var (not const) so tests can shrink it.
@@ -153,15 +173,16 @@ func maybeVerifySMTP() error {
 // forbids user routes under /_auth).
 func mountAuthHandlers(mux *http.ServeMux) {
 	// All /_auth/* endpoints sit behind the gateway rate limiter
-	// (per-IP, configured via mar.json["rateLimit"]). request-code and
-	// verify-code also have tighter per-endpoint limiters inside the
-	// handler (emailLimiter, ipLimiter): the gateway one is the
-	// cheap, broad first cut; the inner ones are the strict, auth-
-	// specific second cut. Both layers apply.
-	mux.HandleFunc("/_auth/request-code", rateLimit(handleRequestCode))
-	mux.HandleFunc("/_auth/verify-code", rateLimit(handleVerifyCode))
-	mux.HandleFunc("/_auth/logout", rateLimit(handleLogout))
-	mux.HandleFunc("/_auth/whoami", rateLimit(handleWhoami))
+	// (per client network, configured via mar.json["rateLimit"]).
+	// request-code also has tighter limiters inside the handler
+	// (emailLimiter, ipLimiter): the gateway one is the cheap, broad first
+	// cut; the inner ones are the strict, auth-specific second cut. Both
+	// layers apply. Every one also refuses a POST that does not say it is
+	// JSON (jsonWrites): no other site can submit one.
+	mux.HandleFunc("/_auth/request-code", rateLimit(jsonWrites(handleRequestCode)))
+	mux.HandleFunc("/_auth/verify-code", rateLimit(jsonWrites(handleVerifyCode)))
+	mux.HandleFunc("/_auth/logout", rateLimit(jsonWrites(handleLogout)))
+	mux.HandleFunc("/_auth/whoami", rateLimit(jsonWrites(handleWhoami)))
 	startAuthSweeper()
 }
 
@@ -264,13 +285,23 @@ func writeAuthError(w http.ResponseWriter, status int, code string) {
 	writeJSON(w, status, map[string]string{"error": code})
 }
 
-// clientIP returns the address used as the per-IP rate-limit key. The
-// X-Forwarded-For header is honored only when the connecting peer is a
-// trusted proxy (isTrustedProxy); otherwise a caller could spoof the
-// header and rotate their own key, defeating every per-IP limiter. When
-// honored, the list is walked right-to-left to the first non-trusted
-// hop: the real client even if a malicious upstream prepended a forged
-// entry at the head.
+// clientNetwork is the key every per-client limit counts under: the client's
+// address (clientIP) grouped into the network one client controls, an IPv6
+// /64 or a single IPv4 address (ratelimit.Network). Keyed by the bare
+// address, an IPv6 client would get a fresh budget from each of the 2^64
+// addresses of its /64.
+func clientNetwork(r *http.Request) string {
+	return ratelimit.Network(clientIP(r))
+}
+
+// clientIP returns the client's address. The X-Forwarded-For header is
+// honored only when the connecting peer is a trusted proxy
+// (isTrustedProxy); otherwise a caller could spoof the header and rotate
+// their own key, defeating every per-client limiter. When honored, the list
+// is walked right-to-left to the first non-trusted hop: the real client even
+// if a malicious upstream prepended a forged entry at the head.
+//
+// A limiter counts under clientNetwork, not under this address.
 func clientIP(r *http.Request) string {
 	peer := hostOnly(r.RemoteAddr)
 	xff := r.Header.Get("X-Forwarded-For")
@@ -361,25 +392,38 @@ func handleRequestCode(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusBadRequest, "invalid_email")
 		return
 	}
-	// Rate limit before any DB / email work.
-	if ok, retry := emailLimiter.Allow(email); !ok {
+	// Rate limit before any DB / email work. The client's network pays for
+	// every request that gets this far, refused or not: it is the one
+	// asking. The address pays only for a code that is actually sent to it,
+	// so the network limit comes first, and the address's event is given
+	// back on every refusal below. Charged the other way round, a client
+	// over its own limit would still spend the victim's three codes an hour
+	// while no mail went out, and keep that person from signing in
+	// (S6 in docs/security-review-2026-12-03.md).
+	if ok, retry := ipLimiter.Allow(clientNetwork(r)); !ok {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"error": "rate_limited", "retryAfterSeconds": int(retry.Seconds()),
 		})
 		return
 	}
-	if ok, retry := ipLimiter.Allow(clientIP(r)); !ok {
+	charge, ok, retry := emailLimiter.Reserve(email)
+	if !ok {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"error": "rate_limited", "retryAfterSeconds": int(retry.Seconds()),
 		})
 		return
 	}
+	sent := false
+	defer func() {
+		if !sent {
+			charge.Cancel()
+		}
+	}()
 	db, err := dbHandle()
 	if err != nil {
 		writeAuthError(w, http.StatusServiceUnavailable, "no_database")
 		return
 	}
-	_ = db
 	// Ensure user exists, if not, run the signup hook to create one.
 	// Log the underlying error server-side so operators can diagnose
 	// it; the client only ever sees the stable code. Without this
@@ -398,10 +442,16 @@ func handleRequestCode(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().Unix()
 	exp := now + int64(authCodeTTL.Seconds())
-	if _, err := db.Exec(
+	stored, err := db.Exec(
 		`INSERT INTO _mar_auth_codes (email, code_hash, expires_at, created_at) VALUES (?, ?, ?, ?)`,
 		email, auth.Hash(secret, code), exp, now,
-	); err != nil {
+	)
+	if err != nil {
+		writeAuthError(w, http.StatusInternalServerError, "store_failed")
+		return
+	}
+	codeID, err := stored.LastInsertId()
+	if err != nil {
 		writeAuthError(w, http.StatusInternalServerError, "store_failed")
 		return
 	}
@@ -440,9 +490,14 @@ func handleRequestCode(w http.ResponseWriter, r *http.Request) {
 		// user's UI doesn't end up showing "EOF" or "535 auth
 		// failed" or whatever the upstream returned.
 		fmt.Fprintf(os.Stderr, "[mar auth] send failed for %s: %v\n", email, err)
+		// A code nobody received is not left behind to be guessed at: the
+		// address was not charged for it, so it must not count as one of
+		// the address's live codes either.
+		_, _ = db.Exec(`DELETE FROM _mar_auth_codes WHERE id = ?`, codeID)
 		writeAuthError(w, http.StatusInternalServerError, "send_failed")
 		return
 	}
+	sent = true
 	// Constant-ish minimum delay to mask whether the email existed.
 	time.Sleep(150 * time.Millisecond)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -682,19 +737,23 @@ func handleWhoami(w http.ResponseWriter, r *http.Request) {
 // but if a misbehaving proxy were to inject a stale cookie alongside a
 // fresh Authorization header, the header is the source of truth.
 func extractSessionToken(r *http.Request) string {
-	if h := r.Header.Get("Authorization"); h != "" {
-		// Header is "Bearer <token>" (case-insensitive scheme per
-		// RFC 7235). Trim the scheme, accept the rest as the token.
-		const prefix = "bearer "
-		if len(h) > len(prefix) && strings.EqualFold(h[:len(prefix)], prefix) {
-			tok := strings.TrimSpace(h[len(prefix):])
-			if tok != "" {
-				return tok
-			}
-		}
+	if tok := bearerToken(r); tok != "" {
+		return tok
 	}
 	if c, err := r.Cookie(cookieName); err == nil && c.Value != "" {
 		return c.Value
+	}
+	return ""
+}
+
+// bearerToken returns the token of an `Authorization: Bearer <token>`
+// header, or "" when the request has none. The scheme is case-insensitive
+// (RFC 7235).
+func bearerToken(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	const prefix = "bearer "
+	if len(h) > len(prefix) && strings.EqualFold(h[:len(prefix)], prefix) {
+		return strings.TrimSpace(h[len(prefix):])
 	}
 	return ""
 }

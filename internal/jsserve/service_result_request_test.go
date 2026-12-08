@@ -20,9 +20,10 @@ import (
 //
 //	invalid request: `r` should be one of `Ok`, `Err`, got a whole number
 //
-// The request is read off a stubbed fetch and handed to the server's own
-// dispatcher with the request shape stamped the way internal/project does it,
-// so the assertion is what the SERVER accepts, not what this file expects.
+// The request, headers included, is read off a stubbed fetch and handed to
+// the server's own dispatcher with the request shape stamped the way
+// internal/project does it, so the assertion is what the SERVER accepts, not
+// what this file expects.
 func TestTheBrowserSendsAResultTheServerAccepts(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -92,7 +93,7 @@ const fs = require('fs');
 let asked = null;
 globalThis.window = globalThis; globalThis.document = undefined;
 globalThis.fetch = (url, init) => {
-  asked = { url, body: (init && init.body) || '' };
+  asked = { url, body: (init && init.body) || '', headers: (init && init.headers) || {} };
   return Promise.resolve({ ok: true, status: 200, headers: { get: () => null },
                            text: () => Promise.resolve('1') });
 };
@@ -131,11 +132,17 @@ process.stdout.write(JSON.stringify(asked));
 			if err != nil {
 				t.Fatalf("node: %v\n%s", err, out)
 			}
-			var asked struct{ URL, Body string }
+			var asked struct {
+				URL, Body string
+				Headers   map[string]string
+			}
 			if err := json.Unmarshal(out, &asked); err != nil {
 				t.Fatalf("driver output %q: %v", out, err)
 			}
 			r := httptest.NewRequest(c.verb, asked.URL, strings.NewReader(asked.Body))
+			for k, v := range asked.Headers {
+				r.Header.Set(k, v)
+			}
 			w := httptest.NewRecorder()
 			if !dispatchBackend(routes, r.URL.Path, w, r) {
 				t.Fatalf("%s %s matched no route", c.verb, asked.URL)

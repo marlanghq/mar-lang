@@ -49,6 +49,7 @@ func TestServiceDispatchVerbAndPathParams(t *testing.T) {
 		} else {
 			r = httptest.NewRequest(method, target, strings.NewReader(body))
 		}
+		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		if !dispatchBackend(routes, r.URL.Path, w, r) {
 			return 0, "<unmatched>"

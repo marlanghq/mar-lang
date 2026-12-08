@@ -7835,9 +7835,15 @@
           return VUnit();
         }
         const init = { method: verb, credentials: 'same-origin', headers: {} };
+        // A request that can change something says it is JSON, with a body
+        // or without one (a DELETE): the server refuses one that does not,
+        // because that is a request any other site's form could send
+        // (refuseUnsafeWrite in internal/jsserve).
+        if (verb !== 'GET' && verb !== 'HEAD') {
+          init.headers['Content-Type'] = 'application/json';
+        }
         if (built.body != null) {
           init.body = built.body;
-          init.headers['Content-Type'] = 'application/json';
         }
         fetch(built.url, init)
           // Read the server's identity here, while the Response still
@@ -7990,7 +7996,9 @@
           method: 'POST',
           credentials: 'same-origin',
           body: body == null ? null : JSON.stringify(body),
-          headers: body == null ? {} : { 'Content-Type': 'application/json' },
+          // Even with no body (sign-out): the server refuses a POST that
+          // does not say it is JSON (refuseUnsafeWrite in internal/jsserve).
+          headers: { 'Content-Type': 'application/json' },
         })
           .then(r => r.text().then(t => ({ ok: r.ok, body: t, status: r.status })))
           .then(r => {
@@ -8080,7 +8088,9 @@
           method: 'POST',
           credentials: 'same-origin',
           body: body == null ? null : JSON.stringify(body),
-          headers: body == null ? {} : { 'Content-Type': 'application/json' },
+          // Even with no body (sign-out): the server refuses a POST that
+          // does not say it is JSON (refuseUnsafeWrite in internal/jsserve).
+          headers: { 'Content-Type': 'application/json' },
         })
           .then(r => r.text().then(t => ({ ok: r.ok, body: t, status: r.status })))
           .then(r => {
@@ -8186,6 +8196,9 @@
         fetch('/_auth/logout', {
           method: 'POST',
           credentials: 'same-origin',
+          // No body, and still JSON: the server refuses a POST that does
+          // not say so (refuseUnsafeWrite in internal/jsserve).
+          headers: { 'Content-Type': 'application/json' },
         }).catch(() => { /* fire-and-forget: server-side cleanup is best-effort */ });
         const msg = apply(toMsg, VCtor('Ok', [VUnit()]));
         deliverFrom(issuer, msg);
@@ -8239,10 +8252,24 @@
     }
     def('Auth.me', envLookup(env, 'authMe'));
 
+    // A post to the app's own server says its body is JSON, as the iPhone's
+    // Http.post does: the server refuses a POST that does not, because that
+    // is a request any other site's form could send (refuseUnsafeWrite in
+    // internal/jsserve). A post to another server goes as the browser sends
+    // it by default, text/plain, so it needs no CORS preflight there.
+    const isOwnServer = (url) => {
+      try {
+        return new URL(url, location.href).origin === location.origin;
+      } catch (_) {
+        return false;
+      }
+    };
     def('httpPost', native(3, ([url, body, toMsg]) => {
       return VEffect(() => {
         const issuer = effectIssuer;
-        fetch(url.s, { method: 'POST', body: body.s })
+        const init = { method: 'POST', body: body.s };
+        if (isOwnServer(url.s)) init.headers = { 'Content-Type': 'application/json' };
+        fetch(url.s, init)
           .then(r => r.text().then(t => ({ ok: r.ok, body: t, status: r.status })))
           .then(r => {
             const result = r.ok

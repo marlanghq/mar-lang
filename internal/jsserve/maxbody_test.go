@@ -102,7 +102,7 @@ func TestDispatchBackend_Rejects413OverLimit(t *testing.T) {
 	defer srv.Close()
 
 	big := bytes.Repeat([]byte("x"), 2048) // 2 KiB > 1 KiB cap
-	resp, err := srv.Client().Post(srv.URL+"/echo", "text/plain", bytes.NewReader(big))
+	resp, err := srv.Client().Post(srv.URL+"/echo", "application/json", bytes.NewReader(big))
 	if err != nil {
 		t.Fatalf("post: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestDispatchBackend_AllowsUnderLimit(t *testing.T) {
 	defer srv.Close()
 
 	small := []byte("hello")
-	resp, err := srv.Client().Post(srv.URL+"/echo", "text/plain", bytes.NewReader(small))
+	resp, err := srv.Client().Post(srv.URL+"/echo", "application/json", bytes.NewReader(small))
 	if err != nil {
 		t.Fatalf("post: %v", err)
 	}

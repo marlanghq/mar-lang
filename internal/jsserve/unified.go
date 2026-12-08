@@ -70,6 +70,11 @@ func dispatchBackend(routes []runtime.Value, urlPath string, w http.ResponseWrit
 		if !matchPath(splitPath(path.V), reqSegs) {
 			continue
 		}
+		// A service that changes something takes only a JSON request: one
+		// another site cannot submit (refuseUnsafeWrite).
+		if refuseUnsafeWrite(w, req) {
+			return true
+		}
 		// Cap the body. http.MaxBytesReader returns *http.MaxBytesError
 		// once the limit is hit; we surface that as 413 and bail. Without
 		// this cap, a single client sending Content-Length: 10GB would

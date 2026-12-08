@@ -260,6 +260,12 @@ When the app provides an `Auth.config` (section 4), the runtime auto-registers t
 
 The `/_auth/*` prefix is reserved, like `/_mar/*`: a service declared at one of those paths is rejected at compile time. Frontend code never calls these paths directly; it goes through the `Auth.*` commands in section 7.
 
+Every `POST` has to carry `Content-Type: application/json`, the body-less `logout` included, unless it carries its session as `Authorization: Bearer <token>`. One without either is refused with `415` and `{"error":"json_required"}`, and one the browser marks `Sec-Fetch-Site: cross-site` with `403` and `{"error":"cross_site_request"}` (section 8.6). The web and iOS runtimes send the header; a hand-written client, such as `curl`, has to send it too:
+
+```sh
+curl -X POST localhost:3000/_auth/logout -H 'Content-Type: application/json' -b cookies.txt
+```
+
 ### 6.2 Protecting a service
 
 A service is made authenticated by wrapping its handler with `Auth.protect`:
@@ -347,7 +353,7 @@ Err, exactly like a `Service.call`.
 ```elm
 type Auth.RequestOutcome
     = CodeSent          -- never reveals whether the email has an account
-    | InvalidEmail      -- malformed address (format only)
+    | InvalidEmail      -- malformed address, or longer than 254 characters
     | RateLimited
 
 type Auth.VerifyOutcome user
@@ -445,17 +451,20 @@ The framework owns these concerns; the user does not need to think about them.
 
 ### 8.4 Brute force
 - **Per-code attempts:** `auth_codes.attempts` counter; after 5 wrong attempts (fixed) `locked_at` is set, the code becomes unusable, and `TooManyAttempts` is returned for any further attempt.
-- **Per-email request rate:** 3 codes per email per hour (fixed). Sliding window in memory (no extra DB pressure); restarting the server resets it. `RateLimited` carries `retryAfter` in the body.
-- **Per-IP request rate:** 20 codes per IP per hour (fixed). Same mechanism. IP is read from `X-Forwarded-For` if `mar.json` has `server.trustProxyHeaders: true`, otherwise from the connection.
+- **Per-client request rate:** 20 code requests per client network per hour (fixed), counted on every request that gets past the email-shape check. A client network is an IPv4 address, or the `/64` of an IPv6 address: a `/64` is the smallest block a provider hands out, and its owner can use any of its 2^64 addresses, so counting addresses one by one would give such a client a fresh budget per address. The address is the connection's, or the `X-Forwarded-For` hop when the connection comes from a trusted proxy (`server.trustedProxies`). Sliding window in memory (no extra DB pressure); restarting the server resets it. `RateLimited` carries `retryAfter` in the body.
+- **Per-email request rate:** 3 codes per email per hour (fixed), same mechanism. It is checked after the per-client limit, and an address is charged only for a code that is actually sent to it: a request refused for any reason (the client's own limit, a failed send) costs the address nothing. A code whose mail could not be sent is deleted.
+- **What a stranger can still do to an address.** Anyone may ask for codes for any address, so someone else can use up an address's 3 codes for the hour, and with 5 wrong guesses on each, lock all three; until the hour is over that person cannot get a new code. It takes 3 requests from the attacker's own per-client budget per address, it sends the owner real mail they can see (and sign in with, until the guesses lock the codes), and sessions already open keep working. The limit counts per address on purpose: counted per address and client, every new client network would bring 3 more codes and 15 more guesses against the same account.
+- **Memory.** Each of these limits, and the gateway limit in front of every request (`rateLimit` in `mar.json`), counts per client network too, and remembers at most a fixed number of keys: 10,000 for each sign-in limit, 50,000 for the gateway. A key longer than 64 bytes is kept as its SHA-256, and an address longer than 254 characters, which no mail can reach, is refused as `InvalidEmail` before any limit sees it. So a full limit takes about 2 MB (per address), 3 MB (per client network) or 8 MB (the gateway), however many keys arrive and however long they are. Past the cap, the key used least recently is forgotten and starts over.
+- **What a flood of other addresses does.** Because a full limit forgets its least recently used key, someone who has used up an address's 3 codes and then asks for codes for 10,000 other addresses within the hour gets that address's budget reset. That takes 10,000 sent codes, from at least 500 client networks at 20 an hour each, and buys 15 more guesses at a 6-digit code: the per-address limit slows guessing down, the per-code attempt limit is what stops it.
 
 ### 8.5 Session hygiene
 - **Token entropy:** 32 random bytes from `crypto/rand`, base64url-encoded.
-- **Cookie attributes:** `HttpOnly; SameSite=Lax; Path=/`. `Secure` is added automatically when the request was over HTTPS (or `server.publicUrl` starts with `https://`). `Lax` is fixed (not configurable), it blocks classic CSRF on cross-site POSTs while still letting legitimate top-level navigations (clicking a link in an email pointing back to the app) carry the cookie. Apps that need `Strict` would have to opt into a more conservative posture explicitly; that knob isn't shipped in v1.
+- **Cookie attributes:** `HttpOnly; SameSite=Lax; Path=/`. `Secure` is added automatically when the request was over HTTPS (or `server.publicUrl` starts with `https://`). `Lax` is fixed (not configurable): a cross-site POST does not carry the cookie, while a legitimate top-level navigation (clicking a link in an email pointing back to the app) does. It does not stop a cross-site form from *setting* a cookie, or a sibling subdomain from sending one; section 8.6 covers those. Apps that need `Strict` would have to opt into a more conservative posture explicitly; that knob isn't shipped in v1.
 - **Rotation:** on every login (verify-code), the token is fresh, even if the same user logs in twice in parallel, neither knows the other's token. There is no "token refresh"; sessions live for `session.duration` and then expire absolutely. `last_used_at` is purely informational (for an eventual "your active sessions" UI).
 - **Logout invalidation:** `auth_sessions` row is deleted server-side, so a stolen cookie stops working at the moment of logout. Cookie is also overwritten with `Max-Age=0` to clear the browser store.
 
 ### 8.6 What the framework does NOT do (intentionally)
-- **No CSRF token for `/_auth/*`:** verify-code requires knowing both the email and the unguessable code, which already serves as a per-request authenticator. logout is idempotent and reading-only side effects don't matter for auth state. (For ordinary service calls the existing CSRF policy applies, see [`mar.md`](./mar.md).)
+- **No CSRF token.** The code does not stand in for one: it proves the request knows a code, not that the browser sending it is the owner's. An attacker can request a code for their own address and have the victim's browser submit it, from an auto-submitting `<form method=POST enctype=text/plain>` whose one field is named so that the body reads as JSON. The answer is a top-level navigation, so its `Set-Cookie` replaces the victim's session, and whatever the victim enters next lands in the attacker's account (login CSRF). The same form can sign a visitor out, and from a sibling subdomain, whose requests are same-site and carry the `Lax` cookie, it reaches any service. What the framework does instead: every request that can change something, to `/_auth/*`, to `/_mar/admin/auth/*` and to every `POST`/`PUT`/`PATCH`/`DELETE` service, has to say `Content-Type: application/json` (parameters such as `charset` allowed), with or without a body. A form cannot send that type, and a page on another origin can only send it through `fetch` after a CORS preflight, which the server never approves. A request that carries its session as `Authorization: Bearer <token>` passes without it, for the same reason: a browser never adds a bearer token on its own (only the schemes it answers a `401` with, such as Basic), and another origin can only set one through `fetch`, after the preflight. The iPhone app carries one on every request once signed in, so an iPhone app built with an earlier Mar, whose sign-out and body-less `DELETE`s carry no `Content-Type`, keeps working against this server. (Such an app's body-less request made while signed out, a public `DELETE` say, is refused until the app is rebuilt.) A request the browser marks `Sec-Fetch-Site: cross-site` is refused as well. `GET` and `HEAD` are not checked: they change nothing.
 - **No password reset flow:** there are no passwords.
 - **No email-change confirmation:** out of scope for v1; user-facing apps can implement it on top of the user entity.
 

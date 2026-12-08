@@ -48,7 +48,7 @@ func adminTestServer(t *testing.T, seedAdmins []string) (*httptest.Server, func(
 		server.Close()
 		// Reset rate limiter so subsequent tests don't inherit
 		// budget exhaustion.
-		adminIPLimiter = auth.NewLimiter(20, time.Hour)
+		adminIPLimiter = newNetworkLimiter()
 	}
 	return server, cleanup
 }
@@ -204,6 +204,7 @@ func TestAdminLogout_RevokesSession(t *testing.T) {
 
 	// Now log out, sending the cookie back.
 	req, _ := http.NewRequest(http.MethodPost, server.URL+"/_mar/admin/auth/logout", nil)
+	req.Header.Set("Content-Type", "application/json")
 	req.AddCookie(&http.Cookie{Name: "mar_admin_session", Value: token})
 	resp, err := client.Do(req)
 	if err != nil {

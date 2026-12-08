@@ -4,8 +4,8 @@
 // Routes mounted by mountAdminHandlers (full list documented inline
 // at that function: auth, static assets, services, page shell).
 //
-// All endpoints are rate-limited per-IP (separate buckets from
-// /_auth/* so an attacker pounding user-auth doesn't block admin
+// All endpoints are rate-limited per client network (separate buckets
+// from /_auth/* so an attacker pounding user-auth doesn't block admin
 // login). Cookies are HMAC-signed using the same auth.sessionSecret
 // the user-auth uses (see docs/admin-panel.md §3.2a).
 
@@ -37,11 +37,11 @@ const (
 )
 
 // adminIPLimiter is a separate rate bucket from ipLimiter (which
-// covers /_auth/*). Admin login is rare; 20/hour is generous for
-// genuine ops use and tight enough that brute-forcing the
-// 6-digit code over the wire is infeasible (10^6 / 20 per hour ≈
-// 50000 hours).
-var adminIPLimiter = auth.NewLimiter(20, time.Hour)
+// covers /_auth/*), with the same shape: 20 code requests per hour per
+// client network. Admin login is rare; 20/hour is generous for genuine ops
+// use and tight enough that brute-forcing the 6-digit code over the wire is
+// infeasible (10^6 / 20 per hour ≈ 50000 hours).
+var adminIPLimiter = newNetworkLimiter()
 
 // mountAdminHandlers registers all /_mar/admin/* routes on mux.
 // Called from ServeLive once the admin schema is ready. Routes:
@@ -61,12 +61,15 @@ var adminIPLimiter = auth.NewLimiter(20, time.Hour)
 //	     (/login, /table/*) load on direct nav / reload.
 func mountAdminHandlers(mux *http.ServeMux) {
 	// All /_mar/admin/auth/* and /_mar/admin/api/* endpoints sit
-	// behind the gateway rate limiter (per-IP, mar.json["rateLimit"]).
-	// /_mar/admin/auth/request-code additionally has adminIPLimiter
-	// (20/h) running inside the handler: see comment on that limiter.
-	mux.HandleFunc("/_mar/admin/auth/request-code", rateLimit(handleAdminRequestCode))
-	mux.HandleFunc("/_mar/admin/auth/verify-code", rateLimit(handleAdminVerifyCode))
-	mux.HandleFunc("/_mar/admin/auth/logout", rateLimit(handleAdminLogout))
+	// behind the gateway rate limiter (per client network,
+	// mar.json["rateLimit"]). /_mar/admin/auth/request-code additionally
+	// has adminIPLimiter (20/h) running inside the handler: see comment on
+	// that limiter. The sign-in endpoints refuse a POST that does not say
+	// it is JSON (jsonWrites), as /_auth/* does; the /api/* ones answer
+	// GET only.
+	mux.HandleFunc("/_mar/admin/auth/request-code", rateLimit(jsonWrites(handleAdminRequestCode)))
+	mux.HandleFunc("/_mar/admin/auth/verify-code", rateLimit(jsonWrites(handleAdminVerifyCode)))
+	mux.HandleFunc("/_mar/admin/auth/logout", rateLimit(jsonWrites(handleAdminLogout)))
 
 	// /_mar/admin/api/mar/*: introspection serialized in the frontend Mar
 	// wire format (runtime.EncodeValueJSON ↔ jsToMar, so a typed Dict
@@ -178,7 +181,7 @@ func handleAdminRequestCode(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusServiceUnavailable, "admin not configured")
 		return
 	}
-	if ok, retry := adminIPLimiter.Allow(clientIP(r)); !ok {
+	if ok, retry := adminIPLimiter.Allow(clientNetwork(r)); !ok {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"error": "rate_limited", "retryAfterSeconds": int(retry.Seconds()),
 		})

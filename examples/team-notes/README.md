@@ -42,12 +42,14 @@ curl -X POST localhost:3000/team-notes \
   -d '{"body":"hello"}' -b /tmp/alice.cookie
 
 # 3. Try to delete it as alice — 403, members can't delete.
-curl -X DELETE localhost:3000/team-notes/1 -b /tmp/alice.cookie
+curl -X DELETE localhost:3000/team-notes/1 \
+  -H 'Content-Type: application/json' -b /tmp/alice.cookie
 
 # 4. Promote alice to admin and retry — 200.
 sqlite3 examples/team-notes/team-notes.db \
   "UPDATE users SET role='Admin' WHERE email='alice@team.com';"
-curl -X DELETE localhost:3000/team-notes/1 -b /tmp/alice.cookie
+curl -X DELETE localhost:3000/team-notes/1 \
+  -H 'Content-Type: application/json' -b /tmp/alice.cookie
 
 # 5. Try to write a bogus role directly via SQL — DB rejects.
 sqlite3 examples/team-notes/team-notes.db \

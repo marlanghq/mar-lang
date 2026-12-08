@@ -367,7 +367,11 @@ func TestIsValidEmail(t *testing.T) {
 		"trailing-space@x.com ",
 		" leading-space@x.com",
 		"newline@x.com\nBcc: attacker@evil.com",
+		// One character past the longest address SMTP can deliver to.
+		strings.Repeat("a", 64) + "@" + strings.Repeat("b", 186) + ".com",
 	}
+	// The longest address SMTP can deliver to is still an address.
+	good = append(good, strings.Repeat("a", 64)+"@"+strings.Repeat("b", 185)+".com")
 	for _, s := range good {
 		if !IsValidEmail(s) {
 			t.Errorf("good email %q rejected", s)
