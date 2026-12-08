@@ -2177,7 +2177,9 @@ func stdlibBindings() map[string]Type {
 		// and any composite unique constraints. The `columns` sub-
 		// record is fully polymorphic; the runtime cross-checks at
 		// first Repo call that the schema's keys/types are compatible
-		// with the row record. Trade-off documented in mar.md.
+		// with the row record. Trade-off documented in mar.md. Each
+		// reference to `Entity.define` also ties its `a` to the record its
+		// `b` describes, one field per column (entity_row.go).
 		//
 		// `uniques` is required even when empty (`[]`): Mar has no
 		// default-argument story, so explicit "none here" is the rule.

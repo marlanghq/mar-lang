@@ -92,7 +92,9 @@ func doInfer(e ast.Expr, env *TypeEnv, s *Subst) (Type, error) {
 		if err := s.noteWireRef(n, n.Pos, n.Name, builtin); err != nil {
 			return nil, err
 		}
-		return s.instantiateRef(n, t), nil
+		inst := s.instantiateRef(n, t)
+		s.noteEntityDefine(n, builtin, inst)
+		return inst, nil
 	case *ast.EQualified:
 		// Look up "Module.name": for now, flatten to a single key.
 		key := joinName(n.Module, n.Name)
@@ -100,14 +102,18 @@ func doInfer(e ast.Expr, env *TypeEnv, s *Subst) (Type, error) {
 			if err := s.noteWireRef(n, n.Pos, key, builtin); err != nil {
 				return nil, err
 			}
-			return s.instantiateRef(n, t), nil
+			inst := s.instantiateRef(n, t)
+			s.noteEntityDefine(n, builtin, inst)
+			return inst, nil
 		}
 		// Fall back to bare name
 		if t, builtin, ok := env.lookupRef(n.Name); ok {
 			if err := s.noteWireRef(n, n.Pos, key, builtin); err != nil {
 				return nil, err
 			}
-			return s.instantiateRef(n, t), nil
+			inst := s.instantiateRef(n, t)
+			s.noteEntityDefine(n, builtin, inst)
+			return inst, nil
 		}
 		return nil, errorf(n.Pos, "unknown qualified name: %s", key)
 	case *ast.ECtor:
@@ -410,8 +416,14 @@ func inferLet(n *ast.ELet, env *TypeEnv, s *Subst) (Type, error) {
 func inferLetFrom(n *ast.ELet, from int, cur *TypeEnv, s *Subst) (Type, error) {
 	for i := from; i < len(n.Bindings); i++ {
 		b := &n.Bindings[i]
+		sites := len(s.entityRows)
 		tBound, err := Infer(b.Body, cur, s)
 		if err != nil {
+			return nil, err
+		}
+		// An entity defined in this binding gets its row before the binding
+		// is generalized (entity_row.go).
+		if err := s.solveEntityRows(sites); err != nil {
 			return nil, err
 		}
 		if b.IsBind {
@@ -443,7 +455,7 @@ func inferLetFrom(n *ast.ELet, from int, cur *TypeEnv, s *Subst) (Type, error) {
 				cur = bindPattern(b.Pattern, tBound, cur)
 				break
 			}
-			scheme := Generalize(cur, tBound, s)
+			scheme := s.monomorphicInEntityRows(Generalize(cur, tBound, s))
 			if f, ok := scheme.(TForall); ok && s.lets != nil {
 				if _, named := b.Pattern.(*ast.PVar); named {
 					s.lets[b] = f.Vars

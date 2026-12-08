@@ -444,7 +444,9 @@ func CheckModuleWith(
 	// `body = input.body`. The map is extracted into the
 	// CheckResult below.
 	s.EnableExprTracking()
-	for _, d := range mod.Decls {
+	// An entity's definition before its uses, so its row is settled before a
+	// read of it is inferred (entity_row.go).
+	for _, d := range entityDefinitionsFirst(mod, annotationBodies) {
 		v, ok := d.(*ast.ValueDecl)
 		if !ok {
 			continue
@@ -517,6 +519,15 @@ func CheckModuleWith(
 				}
 			}
 		}
+		// Each entity this declaration defines gets the row its columns
+		// describe, before the declarations that read it (entity_row.go).
+		if err := s.solveEntityRows(0); err != nil {
+			return nil, err
+		}
+	}
+	// An entity whose columns are still unknown has no row to give.
+	if err := s.pendingEntityRows(); err != nil {
+		return nil, err
 	}
 
 	// The check above sees each annotation right after its own body, while a

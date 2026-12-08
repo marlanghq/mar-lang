@@ -34,6 +34,10 @@ type Subst struct {
 	// name resolved to, not by how it is spelled.
 	wireRefs map[ast.Expr]string
 
+	// entityRows holds every reference to `Entity.define` inference has
+	// instantiated, so its row can be tied to its columns (entity_row.go).
+	entityRows []*entityRowSite
+
 	// resolved memoises Apply per variable while ExtractExprTypes runs,
 	// and is nil at every other time. It is only sound there: nothing is
 	// bound between the first lookup and the last, so a variable's fully

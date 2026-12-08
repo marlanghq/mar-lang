@@ -202,15 +202,17 @@ func extractEntities(mods []*ast.Module) (map[string]entitySchema, []ShapeIssue)
 	// Track which literal name was declared first so duplicate-name
 	// errors can point at both locations.
 	nameDecls := map[string]nameDeclSite{}
+	values := newValueIndex(mods)
 
 	for _, m := range mods {
 		modName := strings.Join(m.Name, ".")
+		resolve := func(e ast.Expr) ast.Expr { return values.builderOf(modName, e) }
 		for _, d := range m.Decls {
 			v, ok := d.(*ast.ValueDecl)
 			if !ok {
 				continue
 			}
-			parse, ok := tryParseEntityDefine(v.Body)
+			parse, ok := tryParseEntityDefine(v.Body, resolve)
 			if !ok {
 				continue
 			}
@@ -221,6 +223,13 @@ func extractEntities(mods []*ast.Module) (map[string]entitySchema, []ShapeIssue)
 			if parse.nameLiteral == "" {
 				// Either dynamic name (already reported) or invalid
 				// shape; don't register.
+				continue
+			}
+			// A column this pass cannot read has no kind to check a row,
+			// a write or a key lookup against, so the entity is refused
+			// rather than registered with a hole in it.
+			if unread := unreadColumnIssues(parse, modName); len(unread) > 0 {
+				issues = append(issues, unread...)
 				continue
 			}
 			// Duplicate detection: same literal name declared elsewhere.
@@ -274,6 +283,129 @@ type parsedEntityDefine struct {
 	namePos     ast.Pos    // position of the name value (or the spec record if missing)
 	nameKnown   bool       // false when the `name` field is missing OR non-literal
 	specPos     ast.Pos    // position of the spec record literal itself
+
+	// unreadColumns is the `columns` value when it is neither a record nor
+	// a name of one, and unreadColumn each column whose builder is not one
+	// this pass reads (see unreadColumnIssues).
+	unreadColumns ast.Expr
+	unreadColumn  []ast.RecField
+}
+
+// unreadColumnIssues refuses an entity whose columns this pass cannot read.
+//
+// Every check an entity gets reads its columns' builders: what a row field
+// must hold, which constructors an enum column accepts, which column is the
+// key a create leaves out. A column built some other way, such as
+// `mkColumn True`, would have none of them, so a `Maybe String` row field
+// over a column that always holds a value, the one shape a checked `case`
+// cannot cover, would pass. The builder is read where it is written or
+// through a value that names it, in this module or an imported one.
+func unreadColumnIssues(parse parsedEntityDefine, modName string) []ShapeIssue {
+	var issues []ShapeIssue
+	if parse.unreadColumns != nil {
+		issues = append(issues, ShapeIssue{
+			Module: modName,
+			Pos:    parse.unreadColumns.Position(),
+			Message: fmt.Sprintf(
+				"Entity.define: the columns of %q are not a record this check can read.\n"+
+					"  Write them as a record here, or name a value that is one",
+				parse.nameLiteral),
+		})
+	}
+	for _, f := range parse.unreadColumn {
+		issues = append(issues, ShapeIssue{
+			Module: modName,
+			Pos:    f.Value.Position(),
+			Message: fmt.Sprintf(
+				"Entity.define: the column %q of %q is not built by a column builder this check can read, "+
+					"so nothing can be checked against it.\n"+
+					"  Write its builder here (`Entity.text Entity.notNull`, `Entity.serial`, ...), "+
+					"or name a value defined as one",
+				f.Name, parse.nameLiteral),
+		})
+	}
+	return issues
+}
+
+// valueIndex holds the body of every top-level value of a project, so a
+// name in an entity's columns can be read as the builder it stands for.
+type valueIndex struct {
+	bodies  map[string]map[string]ast.Expr // module -> value name -> body
+	imports map[string][]ast.Import
+}
+
+func newValueIndex(mods []*ast.Module) valueIndex {
+	ix := valueIndex{bodies: map[string]map[string]ast.Expr{}, imports: map[string][]ast.Import{}}
+	for _, m := range mods {
+		modName := strings.Join(m.Name, ".")
+		ix.imports[modName] = m.Imports
+		bodies := map[string]ast.Expr{}
+		for _, d := range m.Decls {
+			if v, ok := d.(*ast.ValueDecl); ok && len(v.Params) == 0 {
+				if _, dup := bodies[v.Name]; !dup {
+					bodies[v.Name] = v.Body
+				}
+			}
+		}
+		ix.bodies[modName] = bodies
+	}
+	return ix
+}
+
+// builderOf follows e, as module mod reads it, through the values it names
+// to the expression that is not a name of one. A chain longer than any real
+// program writes stops where it is.
+func (ix valueIndex) builderOf(mod string, e ast.Expr) ast.Expr {
+	for hops := 0; hops < 16; hops++ {
+		body, next, ok := ix.definition(mod, e)
+		if !ok {
+			return e
+		}
+		e, mod = body, next
+	}
+	return e
+}
+
+// definition is the body of the top-level value e names in module mod, and
+// the module that body is written in. A module's own value comes first, and
+// between two imports exposing the name the later one, as for any name.
+func (ix valueIndex) definition(mod string, e ast.Expr) (ast.Expr, string, bool) {
+	switch n := e.(type) {
+	case *ast.EVar:
+		if body, ok := ix.bodies[mod][n.Name]; ok {
+			return body, mod, true
+		}
+		imports := ix.imports[mod]
+		for i := len(imports) - 1; i >= 0; i-- {
+			from := strings.Join(imports[i].Module, ".")
+			if body, ok := ix.bodies[from][n.Name]; ok && exposesValue(imports[i].Exposing, n.Name) {
+				return body, from, true
+			}
+		}
+	case *ast.EQualified:
+		qualifier := strings.Join(n.Module, ".")
+		for _, imp := range ix.imports[mod] {
+			from := strings.Join(imp.Module, ".")
+			if imp.Alias == qualifier || (imp.Alias == "" && from == qualifier) {
+				if body, ok := ix.bodies[from][n.Name]; ok {
+					return body, from, true
+				}
+			}
+		}
+	}
+	return nil, "", false
+}
+
+func exposesValue(exp ast.Exposing, name string) bool {
+	if exp.All {
+		return true
+	}
+	for _, item := range exp.Items {
+		if item.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // tryParseEntityDefine recognizes the new single-record call shape:
@@ -293,7 +425,12 @@ type parsedEntityDefine struct {
 // position separately so name-validation errors can point at the
 // exact source location. When the `name` field is missing or
 // non-literal, nameLiteral is "" and nameKnown is false.
-func tryParseEntityDefine(e ast.Expr) (parsedEntityDefine, bool) {
+//
+// resolve, when not nil, reads a name in the columns record (`body =
+// textColumn`, or `columns = noteColumns`) as the definition it names, so a
+// column written once and used by several entities is read like one written
+// in place.
+func tryParseEntityDefine(e ast.Expr, resolve func(ast.Expr) ast.Expr) (parsedEntityDefine, bool) {
 	app, ok := e.(*ast.EApp)
 	if !ok {
 		return parsedEntityDefine{}, false
@@ -322,8 +459,14 @@ func tryParseEntityDefine(e ast.Expr) (parsedEntityDefine, bool) {
 			// If it's not a literal, we leave nameLiteral empty and
 			// nameKnown false: the validator will flag it.
 		case "columns":
-			if rec, ok := f.Value.(*ast.ERecord); ok {
+			value := f.Value
+			if _, ok := value.(*ast.ERecord); !ok && resolve != nil {
+				value = resolve(value)
+			}
+			if rec, ok := value.(*ast.ERecord); ok {
 				columnsRec = rec
+			} else {
+				out.unreadColumns = f.Value
 			}
 		case "uniques":
 			// Read, not merely acknowledged. Three things about this list
@@ -342,7 +485,11 @@ func tryParseEntityDefine(e ast.Expr) (parsedEntityDefine, bool) {
 		var order []string
 		for _, f := range columnsRec.Fields {
 			info, ok := parseColumnType(f.Value)
+			if !ok && resolve != nil {
+				info, ok = parseColumnType(resolve(f.Value))
+			}
 			if !ok {
+				out.unreadColumn = append(out.unreadColumn, f)
 				continue
 			}
 			cols[f.Name] = info
