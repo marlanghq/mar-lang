@@ -512,10 +512,14 @@ const notJSONMessage = "the document is not valid JSON"
 var errNotJSON = errors.New(notJSONMessage)
 
 func decodeJSON(s string) (Value, error) {
-	var raw any
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
-	if err := dec.Decode(&raw); err != nil {
+	return decodeJSONAs(s, nil)
+}
+
+// decodeJSONAs decodes a document read against shape, which leaves out what
+// the shape does not declare (see readJSON). A nil shape reads everything.
+func decodeJSONAs(s string, shape *WireShape) (Value, error) {
+	raw, err := readJSON(s, shape)
+	if err != nil {
 		return nil, errNotJSON
 	}
 	return convertJSON(raw)

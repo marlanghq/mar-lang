@@ -1508,6 +1508,7 @@ decodeCases =
         , "unpinnedAngle=" ++ unpinned "{\"__angle\":1.5}"
         , "unpinnedChar=" ++ unpinned "{\"__char\":\"abc\"}"
         , "unpinnedNotJSON=" ++ unpinned "{\"a\":"
+        , "unpinnedTextAfter=" ++ unpinned "{\"a\":1} x"
 
         -- A Date travels as {"__date": "YYYY-MM-DD"}, that text and nothing
         -- else, alone in its object.
@@ -2883,6 +2884,7 @@ const decodeExpectations = "Decode.ok=ok:ana:3\n" +
 	"Decode.unpinnedAngle=the value should be a whole number of deci-degrees, got 1.5" + "\n" +
 	"Decode.unpinnedChar=the value should be a single character, got 3" + "\n" +
 	"Decode.unpinnedNotJSON=the document is not valid JSON" + "\n" +
+	"Decode.unpinnedTextAfter=the document is not valid JSON" + "\n" +
 	"Decode.dateTagged=2026-11-17" + "\n" +
 	"Decode.dateYearZero=0000-01-01" + "\n" +
 	"Decode.dateFeb30=the value should be a date, got `2026-02-30`" + "\n" +

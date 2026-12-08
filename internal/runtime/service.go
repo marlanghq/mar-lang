@@ -406,7 +406,11 @@ func assembleServiceInput(svc VService, reqPath, query, body string) (Value, err
 			return nil, err
 		}
 		if q != "" {
-			v, err := decodeJSON(q)
+			// Read against the declared type, here and for a body: what the
+			// type does not declare is checked to be JSON and never built
+			// (readJSON), so a sender cannot make the server hold what it
+			// is about to drop.
+			v, err := decodeJSONAs(q, svc.InputShape)
 			if err != nil {
 				return nil, err
 			}
@@ -420,7 +424,7 @@ func assembleServiceInput(svc VService, reqPath, query, body string) (Value, err
 	} else {
 		trimmed := strings.TrimSpace(body)
 		if trimmed != "" && trimmed != "null" {
-			v, err := decodeJSON(body)
+			v, err := decodeJSONAs(body, svc.InputShape)
 			if err != nil {
 				return nil, err
 			}
