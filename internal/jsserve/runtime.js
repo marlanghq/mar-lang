@@ -9709,16 +9709,26 @@
       && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   }
 
-  // ensureUIStyles injects the CSS for the UI.* vocabulary once. The
-  // styling aims for the iOS Form/List card-list look on web: light
-  // gray page background, white sections with rounded corners, gray
-  // section headers, dividers between rows.
+  // ensureUIStyles injects the CSS for the UI.* vocabulary, once per
+  // runtime. The styling aims for the iOS Form/List card-list look on
+  // web: light gray page background, white sections with rounded
+  // corners, gray section headers, dividers between rows.
+  //
+  // createDOM calls it for every container it builds, so after the
+  // first call it has to cost nothing: a new <style> element makes the
+  // browser recompute the style of the whole document, and a page with
+  // a few thousand rows would pay that once per row.
+  //
+  // The sheet belongs to the runtime that injected it. A soft hot
+  // reload (marReload) keeps this runtime, so its sheet stays as it
+  // is; a full reload is a new document and a new runtime. A runtime
+  // loaded into a document that already holds a #mar-ui-style replaces
+  // it on its first call, so the CSS on the page is always the CSS of
+  // the runtime drawing it. It is injected again if something takes it
+  // out of the document.
+  let uiStyleElement = null;
   function ensureUIStyles() {
-    // Always replace the existing <style> with the current build's
-    // content. Hot reload re-runs the IIFE but document.head's
-    // <style> element survives the page lifecycle: without removing
-    // and re-appending, edits to this CSS string wouldn't show up
-    // in the browser until the user did a full reload.
+    if (uiStyleElement !== null && uiStyleElement.parentNode) return;
     const old = document.getElementById('mar-ui-style');
     if (old) old.remove();
     const style = document.createElement('style');
@@ -11824,6 +11834,7 @@
       '}',
     ].join('\n');
     document.head.appendChild(style);
+    uiStyleElement = style;
   }
 
   // domTagFor returns the HTML element name for a VView tag.
@@ -13008,7 +13019,12 @@
   // tell "back button popped our entry" apart from "the user clicked
   // a link". A push/pop pair is balanced when the parent flips
   // open=true→false on its own (e.g. after a successful create).
-  const sheetHistory = { open: new Set() };
+  //
+  // `open` holds the outlets of one page entry, `entry` (its marEntry).
+  // Each sheet entry records the outlets open at it (marSheets), which
+  // is how Back tells which sheets it left, and how a page shown again
+  // with a sheet open finds the entry that sheet already has.
+  const sheetHistory = { open: new Set(), entry: undefined };
 
   function applySheetOpenState(node, view) {
     const open = sheetIsOpen(view);
@@ -13070,9 +13086,8 @@
   //
   // We bind to the wrapper element (which IS the backdrop) and use
   // event delegation so the listeners survive child re-renders.
-  // The escape-key handler is bound to document so it works
-  // regardless of focus, but only fires while a confirm dialog is
-  // mounted (we check via :scope traversal on each press).
+  // Escape cancels too: onOverlayEscape, on document, so it works
+  // regardless of focus.
   function attachConfirmDialogDispatchers(backdropEl) {
     if (backdropEl.__marConfirmWired) return;
     backdropEl.__marConfirmWired = true;
@@ -13096,36 +13111,23 @@
     });
   }
 
-  // Document-level Escape handler: installed once. Walks the
-  // currently-mounted DOM for a `.mar-confirm-backdrop` and
-  // dispatches its onCancel. Doing this at the document level (vs.
-  // on each backdrop) means we don't need focus inside the dialog
-  // for Escape to work, which matches iOS / Apple Music behavior
-  // (Escape always closes, regardless of where the focus ring
-  // happens to be).
-  if (typeof document !== 'undefined' && !document.__marConfirmEscWired) {
-    document.__marConfirmEscWired = true;
-    document.addEventListener('keydown', (ev) => {
-      if (ev.key !== 'Escape') return;
-      const backdrop = document.querySelector('.mar-confirm-backdrop');
-      if (!backdrop) return;
-      const v = backdrop.__marView;
-      if (!v || !currentDispatch) return;
-      const handler = confirmDialogHandler(v, 'onCancel');
-      if (handler) currentDispatch(handler);
-    });
-  }
-
   // syncSheetHistory mirrors the sheet's open state into the browser
   // history. push when open transitions false→true, back when
   // true→false (so the user-initiated dismiss leaves no orphan entry).
-  // popstate handler in attachSheetDismissDispatchers fires the
-  // user-back-button path separately.
+  // onSheetPopState handles the user-back-button path separately.
   function syncSheetHistory(outlet, open) {
     if (!outlet) return;
     const wasOpen = sheetHistory.open.has(outlet);
     if (open && !wasOpen) {
+      const cur = history.state || {};
       sheetHistory.open.add(outlet);
+      sheetHistory.entry = cur.marEntry;
+      // An entry that already lists this sheet is its entry: Back or
+      // Forward landed on it, and the page shows the sheet open (a
+      // navigation from inside the sheet left it open, see pushNav).
+      // Pushing another entry would cut off the ones ahead of this one,
+      // which Forward goes to.
+      if (Array.isArray(cur.marSheets) && cur.marSheets.indexOf(outlet) >= 0) return;
       const url = new URL(location.href);
       url.searchParams.set('sheet', outlet);
       // Carry the covered page's nav bookkeeping onto the synthetic sheet
@@ -13133,9 +13135,9 @@
       // sheet is an overlay, not a deeper screen). Without this the entry
       // zeroes out currentNavDepth(), and a navigation launched from an
       // open sheet would mis-count the destination's depth.
-      const cur = history.state || {};
       history.pushState(
         { __marSheet: outlet
+        , marSheets: Array.from(sheetHistory.open)
         , marDepth: (typeof cur.marDepth === 'number' ? cur.marDepth : 0)
         , marEntry: cur.marEntry
         , prevTitle: cur.prevTitle || ''
@@ -13175,10 +13177,16 @@
   // entry instead of letting the deferred history.back() bounce the nav.
   let sheetPendingBack = null;
 
-  // attachSheetDismissDispatchers binds the backdrop click, Escape
-  // key, and browser back button to the sheet's onDismiss Msg. Called
-  // once per sheet wrapper element; reads node.__marView at event
-  // time so the latest onDismiss is dispatched even after re-render.
+  // attachSheetDismissDispatchers binds the backdrop click to the
+  // sheet's onDismiss Msg. Called once per sheet wrapper element; reads
+  // node.__marView at event time so the latest onDismiss is dispatched
+  // even after re-render.
+  //
+  // Escape and the browser back button are not bound here: one keydown
+  // listener and one popstate listener serve every sheet (below). A
+  // listener per sheet on document or window would outlive its page and
+  // hold the page's whole DOM, one copy per visit, and would answer for
+  // a sheet that is no longer on screen.
   function attachSheetDismissDispatchers(node) {
     if (node.__sheetDispatchersBound) return;
     node.__sheetDispatchersBound = true;
@@ -13189,31 +13197,103 @@
       if (ev.target !== node) return;
       dispatchSheetDismiss(node);
     });
+  }
 
-    // Escape key: only when this sheet is open (sheets stack
-    // semantically; outermost sheet closes first).
-    document.addEventListener('keydown', (ev) => {
-      if (ev.key !== 'Escape') return;
-      if (!node.__marView || !sheetIsOpen(node.__marView)) return;
-      dispatchSheetDismiss(node);
-    });
+  // topOverlay returns the overlay on top in the live document: an open
+  // UI.confirm, which is drawn above every sheet, or else the open sheet
+  // (a UI.sheet or a presented route) that comes last in document order,
+  // which is the one drawn over the others. null when nothing is open.
+  function topOverlay() {
+    const confirms = document.querySelectorAll('.mar-confirm-backdrop');
+    if (confirms.length > 0) return confirms[confirms.length - 1];
+    const open = document.querySelectorAll('.mar-sheet-backdrop.mar-sheet-open');
+    return open.length > 0 ? open[open.length - 1] : null;
+  }
 
-    // Browser back button: popstate fires when the user hits Back.
-    // If WE just called history.back() to clean up an outlet, ignore
-    // (the parent already closed the sheet via Msg). Otherwise the
-    // user wants to close: dispatch onDismiss so the parent flips
-    // its open flag.
-    window.addEventListener('popstate', () => {
-      if (sheetClosingProgrammatically) {
-        sheetClosingProgrammatically = false;
-        return;
-      }
-      if (!node.__marView || !sheetIsOpen(node.__marView)) return;
-      // Forget the outlet: the URL entry is already gone.
-      const outlet = sheetOutlet(node.__marView);
-      if (outlet) sheetHistory.open.delete(outlet);
-      dispatchSheetDismiss(node);
-    });
+  function isUISheet(node) {
+    return node.classList.contains('mar-sheet-backdrop') && !node.classList.contains('mar-page-sheet');
+  }
+
+  // Escape closes the overlay on top, and only that one: it cancels a
+  // UI.confirm, dismisses a UI.sheet, and dismisses a presented route
+  // (Page.sheet). One listener decides for all three, from one look at
+  // the screen: with a listener per kind, each would look after the one
+  // before had closed its overlay, and close the next one down too.
+  // On document, so it works wherever the focus is, as on iOS.
+  function onOverlayEscape(ev) {
+    if (ev.key !== 'Escape') return;
+    const top = topOverlay();
+    if (!top) return;
+    if (top.classList.contains('mar-confirm-backdrop')) {
+      const v = top.__marView;
+      if (!v || !currentDispatch) return;
+      const handler = confirmDialogHandler(v, 'onCancel');
+      if (handler) currentDispatch(handler);
+    } else if (isUISheet(top)) {
+      dispatchSheetDismiss(top);
+    } else if (globalThis.__marDismissPresented) {
+      globalThis.__marDismissPresented();
+    }
+  }
+
+  // onSheetPopState closes the sheets whose history entries Back has
+  // just left: the open outlets the current entry does not list (none
+  // when it is the page's own entry), newest first. One press of Back
+  // leaves one entry, so it closes one sheet, the one opened last. A
+  // sheet that is open but not on screen (its page is covered or gone)
+  // is not dispatched to.
+  //
+  // An entry of another page (Back or Forward across a navigation)
+  // closes nothing: the page changes, and the sheets stay as its model
+  // has them, open when Back comes to it again. If the runtime itself
+  // called history.back() to drop the entry of a sheet the program
+  // closed, there is nothing to close either.
+  function onSheetPopState() {
+    if (sheetClosingProgrammatically) {
+      sheetClosingProgrammatically = false;
+      return;
+    }
+    if (sheetHistory.open.size === 0) return;
+    const st = history.state || {};
+    if (st.marEntry !== sheetHistory.entry) {
+      sheetHistory.open.clear();
+      return;
+    }
+    const here = Array.isArray(st.marSheets) ? st.marSheets : [];
+    const outlets = Array.from(sheetHistory.open);
+    for (let i = outlets.length - 1; i >= 0; i--) {
+      if (here.indexOf(outlets[i]) >= 0) continue;
+      sheetHistory.open.delete(outlets[i]);
+      const node = openSheetWithOutlet(outlets[i]);
+      if (node) dispatchSheetDismiss(node);
+    }
+  }
+
+  function openSheetWithOutlet(outlet) {
+    const open = document.querySelectorAll('.mar-sheet-backdrop.mar-sheet-open');
+    for (let i = open.length - 1; i >= 0; i--) {
+      const node = open[i];
+      if (isUISheet(node) && node.__marView && sheetOutlet(node.__marView) === outlet) return node;
+    }
+    return null;
+  }
+
+  // Installed when the runtime loads, so the popstate listener runs
+  // before the page router's (mountPages adds that one later): the sheet
+  // is looked up while the screen still shows what Back was pressed on.
+  // One pair per document: a runtime loaded into a document that already
+  // has a pair takes it over, since the listeners dispatch through the
+  // runtime that defines them.
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function' &&
+      typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    const prev = document.__marOverlayListeners;
+    if (prev) {
+      document.removeEventListener('keydown', prev.keydown);
+      window.removeEventListener('popstate', prev.popstate);
+    }
+    document.__marOverlayListeners = { keydown: onOverlayEscape, popstate: onSheetPopState };
+    document.addEventListener('keydown', onOverlayEscape);
+    window.addEventListener('popstate', onSheetPopState);
   }
 
   function dispatchSheetDismiss(node) {
@@ -13578,7 +13658,7 @@
   // anything that can reorder.
   function patchChildrenPositional(parentNode, oldChildren, newChildren, _parentTag) {
     if (hasAnyKey(oldChildren) || hasAnyKey(newChildren)) {
-      patchChildrenKeyed(parentNode, oldChildren, newChildren);
+      patchChildrenKeyed(parentNode, newChildren);
       return;
     }
     const domChildren = parentNode.childNodes;
@@ -13626,75 +13706,155 @@
   }
 
   // patchChildrenKeyed reorders DOM children to match newChildren by
-  // matching `key` attrs across renders. Steps:
+  // matching `key` attrs across renders. A row whose key is in both
+  // lists keeps its DOM node, and with it focus, input values, scroll
+  // position and animation state; a row whose key vanished is
+  // removed; a row whose key is new, or that has no key, gets a fresh
+  // node. (Mixing keyed and unkeyed siblings is a smell; the unkeyed
+  // ones are not matched at all.) A key that appears more than once
+  // matches by occurrence: the second new row with key "a" reuses the
+  // second old node with key "a".
   //
-  //   1. Build a map from old key → existing DOM node.
-  //   2. Walk newChildren in order. For each:
-  //      - If the key exists in the map: reuse that DOM node,
-  //        moving it via insertBefore to its new position, then
-  //        patch its content in place. Mark it as "consumed".
-  //      - If no key match (new entry): create a fresh DOM node.
-  //      - If a new child has no key, fall back to creating fresh.
-  //        (Mixing keyed and unkeyed siblings is a smell; we don't
-  //        attempt clever matching: the unkeyed ones are treated
-  //        as always-new.)
-  //   3. After the walk, remove any old DOM nodes whose key wasn't
-  //      consumed by the new list (i.e., the item was removed).
+  // Steps:
   //
-  // The result: rows that moved keep their DOM node (and with it
-  // focus, scroll, animation state), rows that vanished are removed,
-  // rows that appeared are created.
-  function patchChildrenKeyed(parentNode, oldChildren, newChildren) {
+  //   1. Index the old nodes by key and decide which node each new
+  //      child reuses.
+  //   2. Remove every old node nothing reuses, before anything moves.
+  //      Removing them last would leave each vanished row in the way
+  //      of the walk below, and deleting the first row of a list would
+  //      move every row after it.
+  //   3. Find the reused nodes that can stay where they are: the
+  //      longest run already in the new order (keptInPlace). Only the
+  //      others move. A row that holds focus is always among the ones
+  //      that stay, since moving a node takes focus away from it.
+  //   4. Walk the new children with a cursor on the DOM node where the
+  //      next one belongs, inserting created and moved nodes before
+  //      it. The cursor steps by nextSibling: reading childNodes[i]
+  //      after each insertion makes the browser count the children
+  //      from the first one again, which is quadratic on long lists.
+  //
+  // createDOM and patchDOM run in the order of the new children, as a
+  // rebuild would run them.
+  function patchChildrenKeyed(parentNode, newChildren) {
     const domChildren = Array.from(parentNode.childNodes);
+    const oldCount = domChildren.length;
 
-    // Step 1: index old DOM nodes by key.
-    const oldByKey = new Map();
-    for (let i = 0; i < oldChildren.length; i++) {
-      const k = viewKey(oldChildren[i]);
-      if (k != null && domChildren[i]) {
-        oldByKey.set(k, { node: domChildren[i], view: oldChildren[i] });
+    // Step 1. firstByKey holds, for each key, the old node the next new
+    // child with that key reuses; nextSameKey chains the later old
+    // nodes with the same key. Each node's key is read from the view it
+    // shows (__marView, which patchDOM diffs against too), not from the
+    // old view's children by position: a keyboard reorder moves rows in
+    // the DOM before the program has the new order, and pairing by
+    // position would then patch each row's content onto another row's
+    // node.
+    const firstByKey = new Map();
+    const lastByKey = new Map();
+    const nextSameKey = new Int32Array(oldCount).fill(-1);
+    for (let i = 0; i < oldCount; i++) {
+      const k = viewKey(domChildren[i].__marView);
+      if (k == null) continue;
+      const last = lastByKey.get(k);
+      if (last === undefined) firstByKey.set(k, i);
+      else nextSameKey[last] = i;
+      lastByKey.set(k, i);
+    }
+    // sources[j] is the old index of the node new child j reuses, or -1
+    // when it gets a fresh one.
+    const n = newChildren.length;
+    const sources = new Int32Array(n);
+    const reused = new Uint8Array(oldCount);
+    for (let j = 0; j < n; j++) {
+      const k = viewKey(newChildren[j]);
+      const i = k == null ? undefined : firstByKey.get(k);
+      if (i === undefined) {
+        sources[j] = -1;
+        continue;
+      }
+      sources[j] = i;
+      reused[i] = 1;
+      if (nextSameKey[i] >= 0) firstByKey.set(k, nextSameKey[i]);
+      else firstByKey.delete(k);
+    }
+
+    // Step 2.
+    for (let i = 0; i < oldCount; i++) {
+      if (!reused[i] && domChildren[i].parentNode === parentNode) {
+        parentNode.removeChild(domChildren[i]);
       }
     }
 
-    // Step 2: walk newChildren in order, reordering DOM as we go.
-    // `cursor` tracks the position where the next reused/created
-    // node should land. We use insertBefore(node, anchor) where
-    // anchor is the node currently at `cursor`: that's the only
-    // primitive that handles "move to position N" correctly even
-    // when the node is already somewhere else in the parent.
-    const consumed = new Set();
-    for (let i = 0; i < newChildren.length; i++) {
-      const newChild = newChildren[i];
-      const newK = viewKey(newChild);
-      const anchor = parentNode.childNodes[i] || null;
-      if (newK != null && oldByKey.has(newK)) {
-        // Reuse: move the existing node to position i.
-        const { node, view: oldView } = oldByKey.get(newK);
-        consumed.add(newK);
-        if (node !== anchor) {
-          parentNode.insertBefore(node, anchor);
-        }
-        // Patch content in place (handles attr / text / children
-        // changes; preserves the DOM identity we just moved).
-        patchDOM(node, newChild);
+    // Step 3.
+    const stay = keptInPlace(sources, focusedChildIndex(parentNode, domChildren, sources));
+
+    // Step 4. Between the cursor and the next node that stays there can
+    // be nodes that move later in the walk; the cursor steps over them.
+    let cursor = parentNode.firstChild;
+    for (let j = 0; j < n; j++) {
+      const i = sources[j];
+      if (i < 0) {
+        parentNode.insertBefore(createDOM(newChildren[j]), cursor);
+        continue;
+      }
+      const node = domChildren[i];
+      if (stay[j]) {
+        while (cursor !== node) cursor = cursor.nextSibling;
+        cursor = node.nextSibling;
+      } else if (node === cursor) {
+        cursor = node.nextSibling;
       } else {
-        // New entry: create fresh and insert at position i.
-        const node = createDOM(newChild);
-        parentNode.insertBefore(node, anchor);
+        parentNode.insertBefore(node, cursor);
       }
+      patchDOM(node, newChildren[j]);
     }
+  }
 
-    // Step 3: remove any old keyed nodes that weren't consumed.
-    // Also remove any extra positional (unkeyed) leftovers past the
-    // new length.
-    for (const [k, entry] of oldByKey) {
-      if (!consumed.has(k) && entry.node.parentNode === parentNode) {
-        parentNode.removeChild(entry.node);
+  // focusedChildIndex returns the index into `sources` of the new child
+  // whose reused node holds the focused element, or -1.
+  function focusedChildIndex(parentNode, domChildren, sources) {
+    let row = typeof document !== 'undefined' ? document.activeElement : null;
+    while (row && row.parentNode !== parentNode) row = row.parentNode;
+    if (!row) return -1;
+    const old = domChildren.indexOf(row);
+    if (old < 0) return -1;
+    for (let j = 0; j < sources.length; j++) if (sources[j] === old) return j;
+    return -1;
+  }
+
+  // keptInPlace marks the new children whose reused nodes need not
+  // move: a longest subsequence of `sources` (old indices, -1 for a
+  // fresh node) that increases, so those nodes are already in the new
+  // order relative to each other. O(n log n). When `pinned` is not -1,
+  // the subsequence is the longest one that includes it: values that
+  // could not sit in the same increasing run as the pinned one are
+  // left out first, and a longest run of what remains always includes
+  // it.
+  function keptInPlace(sources, pinned) {
+    const n = sources.length;
+    const stay = new Uint8Array(n);
+    const pinnedValue = pinned >= 0 ? sources[pinned] : -1;
+    // tails[len] is the child ending the increasing run of length len + 1
+    // with the smallest last value; prev links each child to the one
+    // before it in its run.
+    const tails = new Int32Array(n);
+    const prev = new Int32Array(n);
+    let len = 0;
+    for (let j = 0; j < n; j++) {
+      const v = sources[j];
+      if (v < 0) continue;
+      if (pinned >= 0 && j !== pinned && (j < pinned ? v > pinnedValue : v < pinnedValue)) continue;
+      let lo = 0;
+      let hi = len;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (sources[tails[mid]] < v) lo = mid + 1;
+        else hi = mid;
       }
+      prev[j] = lo > 0 ? tails[lo - 1] : -1;
+      tails[lo] = j;
+      if (lo === len) len++;
     }
-    while (parentNode.childNodes.length > newChildren.length) {
-      parentNode.removeChild(parentNode.lastChild);
-    }
+    for (let j = len > 0 ? tails[len - 1] : -1; j >= 0; j = prev[j]) stay[j] = 1;
+    return stay;
   }
 
   // ---------- MVU loop ----------
@@ -14398,16 +14558,11 @@
       else setTimeout(drop, 340);
     }
 
-    // Escape closes the presented route. Bound once at the document
-    // level (not on the host) because focus is usually inside a field in
-    // the sheet, and keydown on the host would miss keys sent to it.
-    if (!globalThis.__marPresentedEscBound) {
-      globalThis.__marPresentedEscBound = true;
-      document.addEventListener('keydown', (ev) => {
-        if (ev.key !== 'Escape') return;
-        if (globalThis.__marDismissPresented) globalThis.__marDismissPresented();
-      });
-    }
+    // Escape closes the presented route when it is the overlay on top:
+    // onOverlayEscape, which listens on document rather than on the host
+    // because focus is usually inside a field in the sheet. It and
+    // Nav.dismiss, both defined outside this scope, reach dismissPresented
+    // through this global.
     globalThis.__marDismissPresented = dismissPresented;
     // Published so Nav.dismiss (defined with the builtins, outside this
     // scope) can tell "close the sheet" from "step back one screen".
@@ -14980,8 +15135,9 @@
     // the back target stays the same).
     // A navigation supersedes any sheet's queued history cleanup: cancel
     // the deferred history.back() (see syncSheetHistory) and forget the
-    // open outlets: navigating unmounts the page that owned those sheets,
-    // so their synthetic entries are ours to reuse or discard.
+    // open outlets: navigating takes the page that owned those sheets off
+    // the screen. A sheet entry left under the destination is found again
+    // by its marSheets when Back shows that page (syncSheetHistory).
     function adoptPendingSheetEntry() {
       sheetPendingBack = null;
       sheetHistory.open.clear();
@@ -14989,15 +15145,20 @@
     function pushNav(path) {
       const leavingTitle = document.title || '';
       const st = { marDepth: currentNavDepth() + 1, prevTitle: leavingTitle, marEntry: newEntryId() };
-      adoptPendingSheetEntry();
-      // If a sheet's synthetic entry is the current top (a navigation
-      // launched from an open sheet, e.g. "create, then jump to the new
-      // record"), OVERWRITE it rather than stack on top: the sheet entry is
-      // a "back closes the sheet" marker, not a screen to return to.
+      // The current entry can be a sheet's (a navigation launched from an
+      // open sheet). When that sheet has closed, in this same dispatch
+      // ("create, then jump to the new record"), OVERWRITE its entry: it
+      // is a "back closes the sheet" marker with nothing left to close.
       // Replacing keeps the back stack clean (destination → the page under
-      // the sheet) and, together with adoptPendingSheetEntry above, stops
-      // the sheet's deferred back() from bouncing us off the destination.
-      if (history.state && history.state.__marSheet) {
+      // the sheet) and, together with adoptPendingSheetEntry, stops the
+      // sheet's deferred back() from bouncing us off the destination.
+      // When the sheet stays open, its page keeps it open while covered:
+      // push on top, so Back comes to the page with the sheet as it was
+      // left, and the next Back closes it.
+      const top = history.state && history.state.__marSheet;
+      const overwrite = !!top && !sheetHistory.open.has(top);
+      adoptPendingSheetEntry();
+      if (overwrite) {
         history.replaceState(st, '', path);
       } else {
         history.pushState(st, '', path);

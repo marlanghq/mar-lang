@@ -2975,7 +2975,8 @@ func stdlibBindings() map[string]Type {
 		//   open      : Bool         - whether the sheet is currently visible
 		//   onDismiss : msg          - dispatched when the user dismisses
 		//                              (swipe down, Escape, backdrop click,
-		//                              browser back button)
+		//                              browser back button). Escape and
+		//                              Back reach only the sheet on top.
 		//   outlet    : String       - identifier for this sheet in the
 		//                              navigation state. Required so the
 		//                              browser history can capture

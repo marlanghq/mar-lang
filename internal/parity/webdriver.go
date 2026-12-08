@@ -339,6 +339,39 @@ function mkEl(tag) {
 const marRoot = mkEl('div');
 marRoot.id = 'mar-root';
 
+// Listeners on document, kept so a test can raise a document event
+// (fireDocument) the way a key press reaches the runtime's document-level
+// Escape handlers.
+const docOn = {};
+global.fireDocument = (t, ev) => (docOn[t] || []).slice().forEach((f) => f(ev || {}));
+
+// document.querySelector(All) for the one shape the runtime asks the
+// document: class selectors, compound and comma-separated
+// ('.mar-sheet-backdrop.mar-sheet-open', '.mar-confirm-backdrop'). It is
+// how the runtime finds the open sheet or dialog on screen, so answering
+// "none" would hide every one of them. The match runs over #mar-root and
+// then <body>, which is document order in a page (the root comes first;
+// overlays are appended to body after it). Anything else THROWS, for the
+// reason closest does.
+function documentMatches(sel) {
+  const raw = String(sel || '');
+  const alternatives = raw.split(',').map((s) => s.trim()).map((s) => {
+    if (!/^(\.[A-Za-z0-9_-]+)+$/.test(s)) {
+      throw new Error('FakeBrowser document.querySelectorAll does not understand the selector ' +
+        JSON.stringify(raw) + ': teach it that shape rather than letting it answer "none"');
+    }
+    return s.split('.').filter(Boolean);
+  });
+  const out = [];
+  const walk = (n) => {
+    if (n.classList && alternatives.some((cs) => cs.every((c) => n.classList.contains(c)))) out.push(n);
+    (n.children || []).forEach(walk);
+  };
+  walk(marRoot);
+  walk(global.document.body);
+  return out;
+}
+
 global.document = {
   // <html lang> carries the app's locale: the shell writes it from mar.json,
   // and App.locale reads it back. Without it here every web test ran on the
@@ -352,14 +385,23 @@ global.document = {
   createElement: mkEl,
   createTextNode: (t) => ({ nodeType: 3, textContent: String(t), children: [], childNodes: [] }),
   getElementById: (id) => (id === 'mar-root' ? marRoot : null),
-  querySelector: () => null,
-  querySelectorAll: () => [],
-  addEventListener() {}, removeEventListener() {},
+  querySelector: (sel) => documentMatches(sel)[0] || null,
+  querySelectorAll: (sel) => documentMatches(sel),
+  addEventListener(t, f) { (docOn[t] = docOn[t] || []).push(f); },
+  removeEventListener(t, f) { if (docOn[t]) docOn[t] = docOn[t].filter((x) => x !== f); },
 };
 
 // history as a list plus a cursor — the same shape the runtime reasons about
 // when it compares marDepth across renders.
 let entries = [{ state: { marDepth: 0, prevTitle: '' }, path: '/a' }];
+// A url handed to pushState / replaceState, as a browser reads it: the
+// path apart from the query. The runtime pushes full urls (a sheet's
+// entry is location.href with ?sheet= added), and location.pathname has
+// to name the page alone, as the router matches it against the routes.
+const splitURL = (p) => {
+  const u = new URL(String(p), 'http://test');
+  return { path: u.pathname, search: u.search };
+};
 let cursor = 0;
 const winOn = {};
 const fire = (t, ev) => (winOn[t] || []).forEach((f) => f(ev || {}));
@@ -372,11 +414,14 @@ global.history = {
   get length() { return entries.length; },
   pushState(st, _t, p) {
     entries = entries.slice(0, cursor + 1);
-    entries.push({ state: st, path: p });
+    entries.push(Object.assign({ state: st }, splitURL(p)));
     cursor++;
   },
   replaceState(st, _t, p) {
-    entries[cursor] = { state: st, path: p === undefined || p === null ? entries[cursor].path : p };
+    const at = p === undefined || p === null
+      ? { path: entries[cursor].path, search: entries[cursor].search }
+      : splitURL(p);
+    entries[cursor] = Object.assign({ state: st }, at);
   },
   back() { if (cursor > 0) { cursor--; fire('popstate', {}); } },
   forward() { if (cursor < entries.length - 1) { cursor++; fire('popstate', {}); } },
@@ -385,8 +430,9 @@ global.history = {
 
 global.location = {
   get pathname() { return entries[cursor].path; },
-  search: '', hash: '', origin: 'http://test', protocol: 'http:', host: 'test',
-  get href() { return 'http://test' + entries[cursor].path; },
+  get search() { return entries[cursor].search || ''; },
+  hash: '', origin: 'http://test', protocol: 'http:', host: 'test',
+  get href() { return 'http://test' + entries[cursor].path + (entries[cursor].search || ''); },
 };
 
 const noopObserver = class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } };
