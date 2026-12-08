@@ -593,22 +593,34 @@ func ServeLive(port int, lp *LiveProgram, hub *ReloadHub, onReady func()) error 
 	if onReady != nil {
 		onReady()
 	}
-	// Wrap in an *http.Server with timeouts rather than the bare
-	// http.Serve, so a slow client can't hold a connection (and its
-	// goroutine) open indefinitely: Slowloris and slow-body attacks
-	// (security-audit-2026-07-15.md #3). ReadHeaderTimeout is the key
-	// Slowloris defense. WriteTimeout bounds a slow-reading client; the
-	// live-reload SSE stream clears its own write deadline so it survives
-	// (see ServeReload). IdleTimeout reclaims idle keep-alive connections.
-	srv := &http.Server{
+	return newHTTPServer(handler).Serve(ln)
+}
+
+// newHTTPServer wraps the handler in an *http.Server with limits rather than
+// the bare http.Serve, so a slow client can't hold a connection (and its
+// goroutine) open indefinitely: Slowloris and slow-body attacks
+// (security-audit-2026-07-15.md #3). ReadHeaderTimeout is the key Slowloris
+// defense. WriteTimeout bounds a slow-reading client; the live-reload SSE
+// stream clears its own write deadline so it survives (see ServeReload).
+// IdleTimeout reclaims idle keep-alive connections. MaxHeaderBytes bounds
+// how much of a request the server reads before any handler runs.
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
 		Handler:           handler,
+		MaxHeaderBytes:    MaxHeaderBytes,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	return srv.Serve(ln)
 }
+
+// MaxHeaderBytes bounds the request line and the headers together. Go's own
+// default is 1 MB, which let one anonymous request carry a 1 MB path into
+// every layer that reads it. A GET service's input rides in the URL (`?q=`),
+// so this is also the largest input such a request can carry; a larger one
+// belongs in a POST body, bounded by maxBodyBytes.
+const MaxHeaderBytes = 64 << 10
 
 // newServerHandler checks the boot preconditions (mail, SMTP) and builds
 // every route ServeLive serves, wrapped in the middleware every response

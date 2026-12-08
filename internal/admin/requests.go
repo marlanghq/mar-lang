@@ -11,7 +11,9 @@
 package admin
 
 import (
+	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // RequestLog is one entry in the in-memory buffer. Mirrors the shape
@@ -70,7 +72,8 @@ func (r *RequestLogger) Record(entry RequestLog) {
 	if r == nil {
 		return
 	}
-	entry.Path = SanitizeForLog(entry.Path)
+	entry.Method = strings.Clone(clipForLog(entry.Method))
+	entry.Path = SanitizeForLog(strings.Clone(clipForLog(entry.Path)))
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.full {
@@ -126,4 +129,26 @@ func (r *RequestLogger) Len() int {
 		return r.cap
 	}
 	return len(r.items)
+}
+
+// maxLoggedBytes is how much of a request's method or path the log keeps.
+// Both come from whoever sent the request, and a request line can be as long
+// as the server reads a header (MaxHeaderBytes in internal/jsserve). Kept
+// whole, 200 entries of a 1 MB path would hold hundreds of MB, and the
+// sanitizer's patterns would run over every byte. A path an operator reads in
+// the panel is far shorter than this.
+const maxLoggedBytes = 512
+
+// clipForLog shortens s to maxLoggedBytes, cutting at a character boundary
+// and marking the cut. The clipped text is a slice of the request line, so
+// Record copies it, or the whole line would stay alive with the entry.
+func clipForLog(s string) string {
+	if len(s) <= maxLoggedBytes {
+		return s
+	}
+	cut := maxLoggedBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }

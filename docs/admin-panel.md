@@ -718,6 +718,8 @@ Silent clamping prioritizes "the app boots no matter what" over "the user gets t
 | `auth.sessionSecret` (resolved)    |,       | non-empty string, length ≥ 32 (required when `Auth.config` OR `admins` is in use, in production) | boot    |
 | `mail.smtpHost` (connectivity)     |,       | reachable + STARTTLS + AUTH succeed    | boot    |
 
+The request line and the headers of a request are read up to 64 KiB together, a fixed limit: a request past it is answered 431 before any route runs. A `GET` service carries its input in the URL, so 64 KiB is also the most such a request can send; a larger input belongs in a `POST`, bounded by `server.maxBodyBytes`. The recent-requests log keeps the first 512 bytes of a method and a path.
+
 (The non-admin entries are aspirational, listed to show the pattern; their actual landing belongs to other specs. The admin-panel entries are this doc's commitment.)
 
 ### 11.5 Implementation note
