@@ -177,12 +177,14 @@ func sortedKeys(m map[string]string) []string {
 // pattern-match on them.
 func smtpStartupError(cfg SMTPConfig, stage string, cause error) error {
 	reason := strings.TrimSpace(cause.Error())
+	// No Username: it comes from an env: reference, and the variable a
+	// project names there can hold anything, a token included. The
+	// error goes to the terminal and to the deploy's logs.
 	details := map[string]string{
-		"Host":     cfg.Host,
-		"Port":     fmt.Sprintf("%d", cfg.Port),
-		"Username": cfg.Username,
-		"Stage":    stage,
-		"Reason":   reason,
+		"Host":   cfg.Host,
+		"Port":   fmt.Sprintf("%d", cfg.Port),
+		"Stage":  stage,
+		"Reason": reason,
 	}
 	hints := []string{
 		"Check that smtpHost / smtpPort match your provider's recommendation.",

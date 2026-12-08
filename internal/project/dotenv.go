@@ -1,12 +1,20 @@
 // .env file support.
 //
 // `.env` next to mar.json carries environment variables for local
-// development and self-hosting deployments. Loaded once when the
-// manifest's env-resolved load path runs (LoadManifest /
-// LoadManifestDev). Shell-set variables always win: .env is a
+// development and self-hosting deployments. The manifest's
+// env-resolved load path (LoadManifest / LoadManifestDev) reads it and
+// keeps the values on the Manifest, where `env:NAME` references and
+// MAR_DATABASE_PATH look them up. Shell-set variables win: .env is a
 // fallback, never an override, so an operator can
-// `export SMTP_PASSWORD=foo && mar dev` to test a new value without
-// touching .env.
+// `export SESSION_SECRET=... && mar dev` to try a value without
+// touching .env. The one exception is `mar dev`'s mail block, which
+// reads .env alone (see LoadManifestDev).
+//
+// The values never enter the process environment. A project's .env is
+// written by whoever wrote the project, and every program the CLI
+// starts (fly, the browser opener) inherits the process environment:
+// a FLY_FLAPS_BASE_URL or LD_PRELOAD there would reach them. Reading
+// .env only for the manifest keeps it to what mar.json asks for.
 //
 // Format:
 //
@@ -48,32 +56,6 @@ func LoadDotenv(root string) (map[string]string, error) {
 	}
 	defer f.Close()
 	return parseDotenv(f, path)
-}
-
-// ApplyDotenv writes each entry in env into the process environment
-// IFF the variable isn't already set. This makes shell-set values
-// (`export FOO=...`) override .env so an operator can shadow a single
-// var without editing the file. A nil or empty map is a no-op.
-func ApplyDotenv(env map[string]string) {
-	for k, v := range env {
-		if _, ok := os.LookupEnv(k); ok {
-			continue
-		}
-		os.Setenv(k, v)
-	}
-}
-
-// LoadAndApplyDotenv is the one-call convenience that 99% of callers
-// want: read .env, fold any unset vars into the process environment,
-// return the parsed map (so the caller can log "loaded N vars") and
-// any parse error.
-func LoadAndApplyDotenv(root string) (map[string]string, error) {
-	env, err := LoadDotenv(root)
-	if err != nil {
-		return nil, err
-	}
-	ApplyDotenv(env)
-	return env, nil
 }
 
 // parseDotenv reads the file content into a key→value map. Strict on

@@ -495,19 +495,13 @@ Why guessing is bounded this way, and what was rejected: [ADR 0047](adrs/0047-gu
 
 ### 9.1 Email in development
 
-Configuring SMTP for local dev is friction. When `mar dev` is running and:
+Configuring SMTP for local dev is friction. When `mar dev` runs and `mail.smtpHost` or `mail.smtpPassword` comes out empty, every email the app sends, sign-in codes included, is printed to the terminal where `mar dev` runs, and the handler carries on as if it had been sent. An `env:` reference to a variable that is not set comes out empty, so a project can name its production secrets and still run locally with none of them.
 
-- `mail.smtpHost` is unset, OR
-- `mail.smtpHost` is `"localhost"` and no SMTP server is listening, OR
-- the env var `MAR_DEV_EMAIL_SINK=stdout` is set,
+In `mar dev`, the `env:` references of the `mail` block read the project's `.env` only, never your shell. Those values go to a host the project names: the SMTP login at boot and every code `mar dev` mails. A project you cloned could name `env:GITHUB_TOKEN` as its SMTP password and its own server as `smtpHost`; reading the shell would send it your token. Put the SMTP settings you want `mar dev` to use in the project's `.env`. When a `mail` variable is set in your shell and `.env` lacks it, or has another value, `mar dev` says so at start. Every other `env:` reference (`auth.sessionSecret`, `deploy.*`) reads the shell first and `.env` second, and a built server reads its process environment, where the platform puts its secrets.
 
-the framework switches the email transport to a **dev sink** that:
+`.env` is read, never exported: nothing in it reaches the environment of a program `mar` starts, such as `fly` during `mar deploy`.
 
-1. Logs the email (subject, recipient, body) to the dev server's stdout.
-2. Pushes the email into the dev dock's "Mail" panel (a new panel registered when `Auth.config` is detected in the app), so the developer can read codes without a real inbox.
-3. Returns success to the handler so the flow continues end-to-end.
-
-In production builds (`mar build`), this sink is unavailable: a binary whose `Auth.config` (or admin panel with at least one admin) would send a code with no usable SMTP refuses to start, and one whose SMTP does not answer at boot refuses to start too.
+In production builds (`mar build`), printing is not available: a binary whose `Auth.config` (or admin panel with at least one admin) would send a code with no usable SMTP refuses to start, and one whose SMTP does not answer at boot refuses to start too.
 
 ## 10. iOS
 

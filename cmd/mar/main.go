@@ -1143,6 +1143,19 @@ func runDev(path string, noOpen bool) int {
 		printError("mar dev", err)
 		return 1
 	}
+	// The mail block reads this project's .env only (LoadManifestDev
+	// says why). A developer who exported the SMTP password in the shell
+	// is told where it has to go, instead of finding the codes in the
+	// terminal with no reason given.
+	if names := project.DevIgnoredMailVars(projectDir); len(names) > 0 {
+		them := "it"
+		if len(names) > 1 {
+			them = "them"
+		}
+		fprintHint("mar dev takes the mail settings from this project's %s file, not from your shell,\n"+
+			"      so it does not use %s from the shell. To send real email, put %s in %s.",
+			colorMagenta(".env"), strings.Join(names, ", "), them, colorMagenta(".env"))
+	}
 	if manifest != nil && manifest.Server != nil && manifest.Server.Port != 0 {
 		port = manifest.Server.Port
 	}

@@ -508,7 +508,9 @@ func buildFrontendDist(projectDir, distDir string, bc *buildCtx) error {
 // Manifest + every icon size into dist/_mar/. Returns the file count.
 // A bad icon fails the build (same check `mar dev` runs at boot).
 func writePWAAssets(projectDir, distDir string) (int, error) {
-	manifest, _ := project.LoadManifestDev(projectDir) // tolerant: nil is fine
+	// The PWA fields hold no env: references, so the structural load
+	// is enough, and the build never reads .env. A nil manifest is fine.
+	manifest, _ := project.LoadManifestStructure(projectDir)
 	if err := project.ValidatePWAIcon(projectDir, manifest); err != nil {
 		return 0, err
 	}

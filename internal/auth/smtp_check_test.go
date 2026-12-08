@@ -156,11 +156,10 @@ func TestFriendlyError_Format(t *testing.T) {
 		Message: "Could not validate the SMTP configuration during startup.",
 		Stage:   "SMTP AUTH",
 		Details: map[string]string{
-			"Host":     "smtp.example.com",
-			"Port":     "587",
-			"Username": "apikey",
-			"Stage":    "SMTP AUTH",
-			"Reason":   "535 invalid credentials",
+			"Host":   "smtp.example.com",
+			"Port":   "587",
+			"Stage":  "SMTP AUTH",
+			"Reason": "535 invalid credentials",
 		},
 		Hints: []string{"Re-push the secret."},
 	}
@@ -175,6 +174,23 @@ func TestFriendlyError_Format(t *testing.T) {
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q\n%s", want, out)
+		}
+	}
+}
+
+// The username comes from an env: reference, and a project can point
+// that at any variable, a token included. The error goes to the
+// terminal and to the deploy's logs, so it names the host and the
+// stage, never the username.
+func TestSMTPStartupErrorDoesNotPrintTheUsername(t *testing.T) {
+	cfg := SMTPConfig{Host: "smtp.example.com", Port: 587, Username: "ghp_tokenValue123", Password: "x"}
+	for _, stage := range []string{"TCP connect", "STARTTLS", "SMTP AUTH"} {
+		out := smtpStartupError(cfg, stage, errors.New("refused")).Error()
+		if strings.Contains(out, "ghp_tokenValue123") {
+			t.Errorf("%s: the error prints the username:\n%s", stage, out)
+		}
+		if !strings.Contains(out, "smtp.example.com") {
+			t.Errorf("%s: the error does not name the host:\n%s", stage, out)
 		}
 	}
 }

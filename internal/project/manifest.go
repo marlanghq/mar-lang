@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"mar/internal/auth"
@@ -148,6 +149,65 @@ type Manifest struct {
 	AdminPanel *AdminPanelConfig `json:"adminPanel,omitempty"`
 	Deploy     *DeployConfig     `json:"deploy,omitempty"`
 	PWA        *PWAConfig        `json:"pwa,omitempty"`
+
+	// dotenv holds the project's .env, read by the env-resolved load
+	// path. LookupEnv consults it after the process environment.
+	dotenv map[string]string
+}
+
+// LookupEnv answers a variable the way mar.json's `env:NAME` sees it:
+// the process environment first, then the project's .env. A nil
+// manifest, or one loaded without resolving env references, has no
+// .env and answers from the process environment alone.
+func (m *Manifest) LookupEnv(name string) (string, bool) {
+	if v, ok := os.LookupEnv(name); ok {
+		return v, true
+	}
+	if m == nil {
+		return "", false
+	}
+	v, ok := m.dotenv[name]
+	return v, ok
+}
+
+// lookupDotenv answers from the project's .env alone.
+func (m *Manifest) lookupDotenv(name string) (string, bool) {
+	v, ok := m.dotenv[name]
+	return v, ok
+}
+
+// DevIgnoredMailVars names the variables the mail block of the project
+// at root refers to whose shell value `mar dev` does not use: set in
+// the shell, and either missing from the project's .env or set there
+// to something else. A field whose variable is missing from .env stays
+// empty and its mail goes to the terminal, so `mar dev` names the
+// variables to move. A load error reads as no names: the load that
+// follows reports it.
+func DevIgnoredMailVars(root string) []string {
+	m, err := LoadManifestStructure(root)
+	if err != nil || m == nil || m.Mail == nil {
+		return nil
+	}
+	dotenv, err := LoadDotenv(root)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, v := range []string{m.Mail.SMTPHost, m.Mail.SMTPUsername, m.Mail.SMTPPassword} {
+		name, ok := strings.CutPrefix(v, "env:")
+		if !ok || slices.Contains(names, name) {
+			continue
+		}
+		shell, inShell := os.LookupEnv(name)
+		if !inShell {
+			continue
+		}
+		if fromFile, inDotenv := dotenv[name]; inDotenv && fromFile == shell {
+			continue
+		}
+		names = append(names, name)
+	}
+	return names
 }
 
 // PWAConfig is the manifest's `pwa` block: Progressive Web App
@@ -550,6 +610,16 @@ func LoadManifest(root string) (*Manifest, error) {
 // stdout sink: auth codes print to the terminal where the dev
 // server is already running.
 //
+// The `mail` block is the one place where `mar dev` sends values to a
+// host the project names: the SMTP login at boot and every code it
+// mails. So in dev its env: references read the project's .env only,
+// never the shell. A cloned project naming `env:GITHUB_TOKEN` as its
+// SMTP password, and its own server as the host, would otherwise
+// receive the developer's token the moment `mar dev` starts. The
+// project's .env holds what was set for this project; the shell holds
+// everything else. DevIgnoredMailVars names the shell variables this
+// leaves out, so `mar dev` can say so.
+//
 // Strict callers (mar-runtime, mar fly *) keep using LoadManifest:
 // shipping production without the secrets configured is a much
 // worse failure mode than `mar dev` refusing to start.
@@ -561,11 +631,11 @@ func LoadManifestDev(root string) (*Manifest, error) {
 // whether env:VAR references are substituted with their runtime
 // values: true for runtime callers (mar dev, mar-runtime), false
 // for build-time validators that don't have prod env vars.
-// `tolerateMissingEnv` softens the failure mode: when true, an
-// `env:VAR` that resolves to nothing leaves the field as the empty
-// string instead of erroring out: see LoadManifestDev's doc for
-// why dev wants this.
-func loadManifestInternal(root string, resolveEnv bool, tolerateMissingEnv bool) (*Manifest, error) {
+// `dev` is LoadManifestDev's resolution: an `env:VAR` that resolves to
+// nothing leaves the field as the empty string instead of erroring
+// out, and the mail block reads .env alone. See LoadManifestDev's doc
+// for why dev wants both.
+func loadManifestInternal(root string, resolveEnv bool, dev bool) (*Manifest, error) {
 	path := filepath.Join(root, "mar.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -574,14 +644,15 @@ func loadManifestInternal(root string, resolveEnv bool, tolerateMissingEnv bool)
 		}
 		return nil, err
 	}
-	// Fold .env (if present) into the process environment BEFORE we
-	// resolve env:VAR references in mar.json. Shell-set vars win, so
-	// .env is a fallback for local dev / self-hosting. Skipped on the
-	// structure-only path (resolveEnv=false) because callers like
-	// `mar fly provision` already inspect literal env:VAR refs and
-	// shouldn't see them substituted out from under them.
+	// Read .env (if present) for the env:VAR references in mar.json.
+	// Shell-set vars win, so .env is a fallback for local dev /
+	// self-hosting. Skipped on the structure-only path (resolveEnv=false)
+	// because callers like `mar fly provision` already inspect literal
+	// env:VAR refs and shouldn't see them substituted out from under
+	// them.
+	var dotenv map[string]string
 	if resolveEnv {
-		if _, err := LoadAndApplyDotenv(root); err != nil {
+		if dotenv, err = LoadDotenv(root); err != nil {
 			return nil, fmt.Errorf("read .env: %w", err)
 		}
 	}
@@ -605,7 +676,7 @@ func loadManifestInternal(root string, resolveEnv bool, tolerateMissingEnv bool)
 		return nil, err
 	}
 
-	var m Manifest
+	m := Manifest{dotenv: dotenv}
 	dec = json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&m); err != nil {
@@ -617,7 +688,7 @@ func loadManifestInternal(root string, resolveEnv bool, tolerateMissingEnv bool)
 		return nil, err
 	}
 	if resolveEnv {
-		if err := resolveEnvRefs(&m, tolerateMissingEnv); err != nil {
+		if err := resolveEnvRefs(&m, dev); err != nil {
 			return nil, err
 		}
 	}
@@ -658,24 +729,25 @@ func checkUnknownTopFields(m map[string]json.RawMessage) error {
 }
 
 // resolveEnvRefs walks string fields and replaces "env:VAR" with the
-// environment variable's value. When `tolerateMissing` is false
+// variable's value, as m.LookupEnv answers it. When `dev` is false
 // (production callers), a missing var fails the load. When true
-// (mar dev), a missing var resolves the field to the empty string
-// : letting `mar dev` boot without prod secrets configured; the
-// downstream auth path detects empty SMTP and prints codes to
-// stdout instead of trying to send mail.
+// (mar dev), a missing var resolves the field to the empty string,
+// letting `mar dev` boot without prod secrets configured (the
+// downstream auth path detects empty SMTP and prints codes to stdout
+// instead of trying to send mail), and the mail block reads the
+// project's .env alone (see LoadManifestDev).
 //
 // Decorates *EnvVarNotSetError values with the manifest field path
 // so strict-mode CLI consumers can show
 // "mail.smtpPassword: env var ... not set" without each call site
 // doing the wrapping by hand.
-func resolveEnvRefs(m *Manifest, tolerateMissing bool) error {
-	resolve := func(field, value string) (string, error) {
-		out, err := resolveStr(value)
+func resolveEnvRefs(m *Manifest, dev bool) error {
+	resolveFrom := func(lookup func(string) (string, bool), field, value string) (string, error) {
+		out, err := resolveStr(value, lookup)
 		if err == nil {
 			return out, nil
 		}
-		if tolerateMissing {
+		if dev {
 			var notSet *EnvVarNotSetError
 			if errors.As(err, &notSet) {
 				return "", nil
@@ -683,16 +755,23 @@ func resolveEnvRefs(m *Manifest, tolerateMissing bool) error {
 		}
 		return "", decorateEnvErr(err, field)
 	}
+	resolve := func(field, value string) (string, error) {
+		return resolveFrom(m.LookupEnv, field, value)
+	}
 
 	if m.Mail != nil {
+		mailLookup := m.LookupEnv
+		if dev {
+			mailLookup = m.lookupDotenv
+		}
 		var err error
-		if m.Mail.SMTPPassword, err = resolve("mail.smtpPassword", m.Mail.SMTPPassword); err != nil {
+		if m.Mail.SMTPPassword, err = resolveFrom(mailLookup, "mail.smtpPassword", m.Mail.SMTPPassword); err != nil {
 			return err
 		}
-		if m.Mail.SMTPHost, err = resolve("mail.smtpHost", m.Mail.SMTPHost); err != nil {
+		if m.Mail.SMTPHost, err = resolveFrom(mailLookup, "mail.smtpHost", m.Mail.SMTPHost); err != nil {
 			return err
 		}
-		if m.Mail.SMTPUsername, err = resolve("mail.smtpUsername", m.Mail.SMTPUsername); err != nil {
+		if m.Mail.SMTPUsername, err = resolveFrom(mailLookup, "mail.smtpUsername", m.Mail.SMTPUsername); err != nil {
 			return err
 		}
 	}
@@ -1006,8 +1085,8 @@ func (e *FreeMailDomainError) Error() string {
 }
 
 // EnvVarNotSetError is returned by manifest loading when a `env:VAR`
-// reference can't be resolved because VAR isn't in the process
-// environment. CLI callers (cmd/mar) catch this specifically to
+// reference can't be resolved because VAR is in neither the process
+// environment nor the project's .env. CLI callers (cmd/mar) catch this specifically to
 // render a friendly "Error + Hint" block pointing the user at the
 // right `mar fly provision` workflow; library callers fall back to
 // .Error() for a plain-text rendering.
@@ -1059,12 +1138,12 @@ func decorateEnvErr(err error, field string) error {
 	return err
 }
 
-func resolveStr(s string) (string, error) {
+func resolveStr(s string, lookup func(string) (string, bool)) (string, error) {
 	if !strings.HasPrefix(s, "env:") {
 		return s, nil
 	}
 	name := strings.TrimPrefix(s, "env:")
-	v, ok := os.LookupEnv(name)
+	v, ok := lookup(name)
 	if !ok {
 		return "", &EnvVarNotSetError{VarName: name}
 	}
@@ -1097,10 +1176,11 @@ func checkSecrets(m *Manifest) error {
 // ResolveDatabasePath returns the absolute SQLite file path the runtime
 // should open, honoring four layers of intent (highest priority first):
 //
-//  1. MAR_DATABASE_PATH env var. If set, this wins outright. Production
-//     deploys typically point it at a mounted volume (e.g. Fly.io's
-//     `/data/app.db`). Relative values are resolved against the launch
-//     cwd. Empty value means "explicitly no database".
+//  1. MAR_DATABASE_PATH, from the process environment or the
+//     project's .env (m.LookupEnv). If set, this wins outright.
+//     Production deploys typically point it at a mounted volume (e.g.
+//     Fly.io's `/data/app.db`). Relative values are resolved against
+//     the launch cwd. Empty value means "explicitly no database".
 //
 //  2. mar.json `database.path`:
 //     - absolute  → used verbatim
@@ -1122,7 +1202,7 @@ func checkSecrets(m *Manifest) error {
 // dev`), where no extraction happens and projectDir is the user's
 // source directory next to mar.json: exactly what they want.
 func ResolveDatabasePath(m *Manifest, projectDir string) (path, source string) {
-	if v, ok := os.LookupEnv("MAR_DATABASE_PATH"); ok {
+	if v, ok := m.LookupEnv("MAR_DATABASE_PATH"); ok {
 		if v == "" {
 			return "", "MAR_DATABASE_PATH (empty — disabled)"
 		}

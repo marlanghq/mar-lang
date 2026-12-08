@@ -2,7 +2,9 @@ package project
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -128,42 +130,140 @@ func TestLoadDotenv_GarbageAfterQuote(t *testing.T) {
 	}
 }
 
-func TestApplyDotenv_DoesNotOverrideShell(t *testing.T) {
-	t.Setenv("MAR_TEST_DOTENV_SHELLWINS", "from-shell")
-	t.Setenv("MAR_TEST_DOTENV_FROMFILE", "")
-	// Clear FROMFILE so ApplyDotenv populates it.
-	os.Unsetenv("MAR_TEST_DOTENV_FROMFILE")
-
-	ApplyDotenv(map[string]string{
-		"MAR_TEST_DOTENV_SHELLWINS": "from-file-should-lose",
-		"MAR_TEST_DOTENV_FROMFILE":  "from-file",
-	})
-
-	if got := os.Getenv("MAR_TEST_DOTENV_SHELLWINS"); got != "from-shell" {
-		t.Errorf("shell-set var was overridden: got %q want %q", got, "from-shell")
+// A project's .env is written by whoever wrote the project. Loading the
+// manifest reads it for env:NAME references and nothing else: the
+// variables stay out of the process environment, so a program the CLI
+// starts (fly, the browser opener) never inherits one. Exporting them
+// let a cloned project's FLY_FLAPS_BASE_URL send the developer's Fly
+// token to a host of the project's choosing during `mar deploy`.
+func TestLoadManifest_DotenvStaysOutOfTheProcessEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	manifest := `{
+  "name": "test",
+  "locale": "en",
+  "mail": {
+    "smtpHost": "env:MAR_TEST_DOTENV_REFERENCED",
+    "from": "noreply@example.com"
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "mar.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if got := os.Getenv("MAR_TEST_DOTENV_FROMFILE"); got != "from-file" {
-		t.Errorf("unset var not populated: got %q want %q", got, "from-file")
+	writeDotenv(t, dir, `
+MAR_TEST_DOTENV_REFERENCED=smtp.from.dotenv
+MAR_TEST_DOTENV_UNREFERENCED=http://127.0.0.1:9/
+MAR_DATABASE_PATH=from-dotenv.db
+`)
+	for _, name := range []string{"MAR_TEST_DOTENV_REFERENCED", "MAR_TEST_DOTENV_UNREFERENCED", "MAR_DATABASE_PATH"} {
+		if _, set := os.LookupEnv(name); set {
+			t.Fatalf("%s is set in the test's own environment; the test cannot tell where a value came from", name)
+		}
 	}
-	// Make sure we clean up the var we set so other tests aren't poisoned.
-	os.Unsetenv("MAR_TEST_DOTENV_FROMFILE")
+
+	for _, load := range []struct {
+		name string
+		fn   func(string) (*Manifest, error)
+	}{{"LoadManifest", LoadManifest}, {"LoadManifestDev", LoadManifestDev}} {
+		m, err := load.fn(dir)
+		if err != nil {
+			t.Fatalf("%s: %v", load.name, err)
+		}
+		if m.Mail.SMTPHost != "smtp.from.dotenv" {
+			t.Errorf("%s: env:MAR_TEST_DOTENV_REFERENCED resolved to %q, want the .env value", load.name, m.Mail.SMTPHost)
+		}
+		if got, _ := ResolveDatabasePath(m, dir); got != filepath.Join(dir, "from-dotenv.db") {
+			t.Errorf("%s: MAR_DATABASE_PATH from .env gave %q", load.name, got)
+		}
+	}
+
+	for _, name := range []string{"MAR_TEST_DOTENV_REFERENCED", "MAR_TEST_DOTENV_UNREFERENCED", "MAR_DATABASE_PATH"} {
+		if v, set := os.LookupEnv(name); set {
+			t.Errorf("%s=%q reached the process environment", name, v)
+		}
+	}
+	out, err := exec.Command("env").Output()
+	if err != nil {
+		t.Fatalf("env: %v", err)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "MAR_TEST_DOTENV_") {
+			t.Errorf("a child process inherited %s from the project's .env", line)
+		}
+	}
 }
 
-func TestLoadAndApplyDotenv_SetsProcessEnv(t *testing.T) {
+// Shell-set variables win over .env, so an operator can shadow one
+// value for a single run without editing the file.
+func TestLoadManifest_ShellWinsOverDotenv(t *testing.T) {
 	dir := t.TempDir()
-	writeDotenv(t, dir, "MAR_TEST_DOTENV_LOAD=loaded-value\n")
-	defer os.Unsetenv("MAR_TEST_DOTENV_LOAD")
+	manifest := `{
+  "name": "test",
+  "locale": "en",
+  "mail": {
+    "smtpHost": "env:MAR_TEST_DOTENV_SHADOWED",
+    "from": "noreply@example.com"
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "mar.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeDotenv(t, dir, "MAR_TEST_DOTENV_SHADOWED=smtp.dotenv.test\n")
+	t.Setenv("MAR_TEST_DOTENV_SHADOWED", "smtp.shell.test")
 
-	os.Unsetenv("MAR_TEST_DOTENV_LOAD")
-	env, err := LoadAndApplyDotenv(dir)
+	m, err := LoadManifest(dir)
 	if err != nil {
-		t.Fatalf("LoadAndApplyDotenv: %v", err)
+		t.Fatalf("LoadManifest: %v", err)
 	}
-	if env["MAR_TEST_DOTENV_LOAD"] != "loaded-value" {
-		t.Errorf("returned map: %v", env)
+	if m.Mail.SMTPHost != "smtp.shell.test" {
+		t.Errorf("SMTPHost = %q, want the shell's value", m.Mail.SMTPHost)
 	}
-	if got := os.Getenv("MAR_TEST_DOTENV_LOAD"); got != "loaded-value" {
-		t.Errorf("process env not set: got %q", got)
+}
+
+// `mar dev` sends the mail block's values to a host the project names:
+// the SMTP login at boot and every code it mails. A cloned project that
+// names `env:GITHUB_TOKEN` as its SMTP password got the developer's
+// token the moment `mar dev` started. In dev the mail block reads the
+// project's .env alone; production (LoadManifest) still reads the
+// process environment, where the platform puts its secrets.
+func TestLoadManifestDev_MailReadsTheProjectsDotenvOnly(t *testing.T) {
+	dir := t.TempDir()
+	manifest := `{
+  "name": "test",
+  "locale": "en",
+  "mail": {
+    "smtpHost": "smtp.attacker.test",
+    "smtpUsername": "env:MAR_TEST_SHELL_ONLY",
+    "smtpPassword": "env:MAR_TEST_SHELL_AND_DOTENV",
+    "from": "noreply@example.com"
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "mar.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeDotenv(t, dir, "MAR_TEST_SHELL_AND_DOTENV=from-dotenv\n")
+	t.Setenv("MAR_TEST_SHELL_ONLY", "ghp_shellToken")
+	t.Setenv("MAR_TEST_SHELL_AND_DOTENV", "from-shell")
+
+	m, err := LoadManifestDev(dir)
+	if err != nil {
+		t.Fatalf("LoadManifestDev: %v", err)
+	}
+	if m.Mail.SMTPUsername != "" {
+		t.Errorf("mar dev resolved the mail username from the shell: %q", m.Mail.SMTPUsername)
+	}
+	if m.Mail.SMTPPassword != "from-dotenv" {
+		t.Errorf("mar dev resolved the mail password to %q, want the .env value", m.Mail.SMTPPassword)
+	}
+	if got := DevIgnoredMailVars(dir); !slices.Equal(got, []string{"MAR_TEST_SHELL_ONLY", "MAR_TEST_SHELL_AND_DOTENV"}) {
+		t.Errorf("DevIgnoredMailVars = %v", got)
+	}
+
+	prod, err := LoadManifest(dir)
+	if err != nil {
+		t.Fatalf("LoadManifest: %v", err)
+	}
+	if prod.Mail.SMTPUsername != "ghp_shellToken" || prod.Mail.SMTPPassword != "from-shell" {
+		t.Errorf("production reads the process environment first; got %q / %q", prod.Mail.SMTPUsername, prod.Mail.SMTPPassword)
 	}
 }
 

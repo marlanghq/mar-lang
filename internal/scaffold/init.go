@@ -133,7 +133,8 @@ dist/
 `,
 		".env": `# Local environment variables for this project. Gitignored so
 # secrets stay on your machine. Anything already exported in your
-# shell takes precedence.
+# shell takes precedence, except the mail settings: ` + "`mar dev`" + ` reads
+# those from this file only.
 #
 # Used in two ways:
 #  - CLI tokens (e.g. for ` + "`mar deploy`" + ` to Cloudflare Pages).
