@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -326,35 +327,62 @@ func clientNetwork(r *http.Request) string {
 // clientIP returns the client's address. The X-Forwarded-For header is
 // honored only when the connecting peer is a trusted proxy
 // (isTrustedProxy); otherwise a caller could spoof the header and rotate
-// their own key, defeating every per-client limiter. When honored, the list
-// is walked right-to-left to the first non-trusted hop: the real client even
-// if a malicious upstream prepended a forged entry at the head.
+// their own key, defeating every per-client limiter.
+//
+// When honored, the list is walked right to left, the order the proxies
+// wrote it in, from the peer back toward the client. Each trusted hop vouches
+// for the entry to its left, so the first hop that is not a trusted proxy is
+// the client, even if something upstream prepended forged entries. A hop that
+// is not an address ends the walk: nothing that can be trusted wrote it, so
+// the answer is the last address that was vouched for (the peer, or the
+// trusted hop to its right). The answer is therefore always the peer or an
+// address a trusted proxy wrote, never text a client chose.
 //
 // A limiter counts under clientNetwork, not under this address.
 func clientIP(r *http.Request) string {
 	peer := hostOnly(r.RemoteAddr)
-	xff := r.Header.Get("X-Forwarded-For")
-	if xff == "" || !isTrustedProxy(net.ParseIP(peer)) {
+	if !isTrustedProxy(net.ParseIP(peer)) {
 		return peer
 	}
-	parts := strings.Split(xff, ",")
-	for i := len(parts) - 1; i >= 0; i-- {
-		hop := strings.TrimSpace(parts[i])
-		ip := net.ParseIP(hop)
-		if ip == nil {
-			continue
+	// A proxy appends to the header it received or adds a line of its own;
+	// either way the lines are one list, in order (RFC 9110 section 5.3).
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	vouched := peer
+	for i := len(hops) - 1; i >= 0; i-- {
+		hop := strings.TrimSpace(hops[i])
+		if hop == "" {
+			continue // an empty list element (RFC 9110 section 5.6.1)
 		}
-		if !isTrustedProxy(ip) {
-			return hop
+		addr, ok := forwardedHop(hop)
+		if !ok {
+			return vouched
+		}
+		if !isTrustedProxy(net.IP(addr.AsSlice())) {
+			return addr.String()
+		}
+		vouched = addr.String()
+	}
+	return vouched
+}
+
+// forwardedHop reads one X-Forwarded-For entry: a bare address, or one a
+// proxy wrote with its port ("192.0.2.1:443", "[2001:db8::1]:443") or in
+// brackets ("[2001:db8::1]"). The port and any zone are dropped: they name a
+// connection, not a client.
+func forwardedHop(hop string) (netip.Addr, bool) {
+	addr, err := netip.ParseAddr(hop)
+	if err != nil {
+		if ap, err := netip.ParseAddrPort(hop); err == nil {
+			addr = ap.Addr()
+		} else if n := len(hop); n > 2 && hop[0] == '[' && hop[n-1] == ']' {
+			if addr, err = netip.ParseAddr(hop[1 : n-1]); err != nil {
+				return netip.Addr{}, false
+			}
+		} else {
+			return netip.Addr{}, false
 		}
 	}
-	// Every named hop is itself a trusted proxy (a fully-internal
-	// chain): the leftmost entry is the furthest-upstream client we can
-	// name.
-	if first := strings.TrimSpace(parts[0]); first != "" {
-		return first
-	}
-	return peer
+	return addr.WithZone("").Unmap(), true
 }
 
 // isHTTPS reports whether the original client connected over TLS.
