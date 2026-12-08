@@ -157,6 +157,40 @@ func TestAdminVerifyCode_WrongCodeIs401(t *testing.T) {
 	}
 }
 
+// TestAdminVerifyCodeAnswersAnAdminLikeAStranger: only an admin's address
+// has codes, so every answer verify-code gives has to be the same for an
+// address that has none. Six wrong guesses after a request-code, from the
+// same client: the fifth uses up the admin's code, and it answered
+// too_many_attempts, for the admin alone (N35).
+func TestAdminVerifyCodeAnswersAnAdminLikeAStranger(t *testing.T) {
+	server, cleanup := adminTestServer(t, []string{"admin@x.com"})
+	defer cleanup()
+	client := server.Client()
+
+	answers := map[string][]string{}
+	for _, email := range []string{"admin@x.com", "stranger@x.com"} {
+		out := captureStdout(t, func() {
+			_, _ = postJSON(t, client, server.URL+"/_mar/admin/auth/request-code",
+				map[string]string{"email": email})
+		})
+		wrong := "000000"
+		if code := codeRegex.FindString(out); code == wrong {
+			wrong = "111111"
+		}
+		for i := 0; i <= auth.MaxCodeAttempts; i++ {
+			resp, body := postJSON(t, client, server.URL+"/_mar/admin/auth/verify-code",
+				map[string]string{"email": email, "code": wrong})
+			answers[email] = append(answers[email], resp.Status+" "+strings.TrimSpace(string(body)))
+		}
+	}
+	admin, stranger := answers["admin@x.com"], answers["stranger@x.com"]
+	for i := range admin {
+		if admin[i] != stranger[i] {
+			t.Errorf("guess %d: the admin's address is answered %q, a stranger's %q", i+1, admin[i], stranger[i])
+		}
+	}
+}
+
 // TestAdminLogout_ClearsCookie: logout returns 200 + Set-Cookie
 // with Max-Age=-1 (clearing it client-side).
 func TestAdminLogout_ClearsCookie(t *testing.T) {

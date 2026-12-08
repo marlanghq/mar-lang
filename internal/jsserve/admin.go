@@ -321,15 +321,9 @@ func handleAdminVerifyCode(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusInternalServerError, "verify")
 		return
 	}
-	switch res {
-	case admin.VerifyTooManyAttempts:
-		writeAuthError(w, http.StatusUnauthorized, "too_many_attempts")
-		return
-	case admin.VerifyInvalid:
+	if res != admin.VerifyOK {
 		writeAuthError(w, http.StatusUnauthorized, "invalid_code")
 		return
-	case admin.VerifyOK:
-		// fall through
 	}
 
 	// Defense in depth: even though the code matched, only mint a

@@ -82,24 +82,19 @@ func TestVerifyCode_WrongCode(t *testing.T) {
 	}
 }
 
-// TestVerifyCode_TooManyAttempts: the last of auth.MaxCodeAttempts
-// wrong guesses answers TooManyAttempts, and after it the code takes no
-// guess at all: even the right one is Invalid.
-func TestVerifyCode_TooManyAttempts(t *testing.T) {
+// TestVerifyCode_UsedUp: every one of auth.MaxCodeAttempts wrong guesses
+// answers Invalid, the last one too, and after it the code takes no guess
+// at all: even the right one is Invalid.
+func TestVerifyCode_UsedUp(t *testing.T) {
 	db := openTestDB(t)
 	now := time.UnixMilli(1_000_000)
 	code := issueCode(t, db, "admin@x.com", now)
 
-	for i := 0; i < auth.MaxCodeAttempts-1; i++ {
+	for i := 0; i < auth.MaxCodeAttempts; i++ {
 		res, _ := VerifyCode(db, testSecret, "admin@x.com", wrongCode(code), "", now)
 		if res != VerifyInvalid {
 			t.Fatalf("attempt %d: got %v, want VerifyInvalid", i, res)
 		}
-	}
-	// Final attempt: crosses the threshold.
-	res, _ := VerifyCode(db, testSecret, "admin@x.com", wrongCode(code), "", now)
-	if res != VerifyTooManyAttempts {
-		t.Errorf("got %v, want VerifyTooManyAttempts", res)
 	}
 	if res, _ := VerifyCode(db, testSecret, "admin@x.com", code, "", now); res != VerifyInvalid {
 		t.Errorf("the right code after the last guess: got %v, want VerifyInvalid", res)

@@ -474,7 +474,7 @@ The framework owns these concerns; the user does not need to think about them.
 
 ### 8.3 Email enumeration
 - **Symmetric responses:** `request-code` always returns `200 OK { ok: true }` after the same minimum-time delay (~150 ms) regardless of whether the email exists. Attackers cannot tell from the response whether an account exists.
-- **Symmetric errors:** `verify-code` returns the same generic `InvalidCode` for "no such email", "no such code", "expired code", "wrong code". Distinct only when locked out (then `TooManyAttempts`) or rate-limited (then `RateLimited`).
+- **Symmetric errors:** `verify-code` returns the same generic `InvalidCode` for "no such email", "no such code", "expired code", "wrong code". Distinct only when locked out (then `TooManyAttempts`) or rate-limited (then `RateLimited`). The admin panel's verify-code answers `invalid_code` on the last guess too ([admin-panel.md](admin-panel.md) §3.3).
 
 ### 8.4 Brute force
 Why guessing is bounded this way, and what was rejected: [ADR 0047](adrs/0047-guessing-at-sign-in-codes-is-bounded-per-address.md).

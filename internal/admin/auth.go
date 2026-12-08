@@ -94,13 +94,15 @@ type VerifyCodeResult int
 const (
 	// VerifyOK: code matched, row deleted, caller should mint a session.
 	VerifyOK VerifyCodeResult = iota
-	// VerifyInvalid: no live code with a guess left for this email, or
-	// the code didn't match. Caller returns 401 with a generic
-	// "invalid_code" message.
+	// VerifyInvalid: the code didn't match, it was the code's last guess, or
+	// there is no live code with a guess left for this email. Caller returns
+	// 401 with a generic "invalid_code" message.
+	//
+	// A guess that uses up a code answers the same as any other wrong one,
+	// unlike at the app's door: only an admin's address has codes, so
+	// "too many attempts" after five guesses would tell an admin's address
+	// from everyone else's.
 	VerifyInvalid
-	// VerifyTooManyAttempts: the guess was wrong and the code's last
-	// (auth.MaxCodeAttempts). Caller returns 401 with "too_many_attempts".
-	VerifyTooManyAttempts
 )
 
 // VerifyCode spends one guess on the admin's newest live code asked for
@@ -120,14 +122,10 @@ func VerifyCode(db *sql.DB, secret, email, candidate, client string, now time.Ti
 	if err != nil {
 		return VerifyInvalid, fmt.Errorf("admin.VerifyCode: %w", err)
 	}
-	switch check {
-	case auth.CodeRight:
+	if check == auth.CodeRight {
 		return VerifyOK, nil
-	case auth.CodeSpent:
-		return VerifyTooManyAttempts, nil
-	default:
-		return VerifyInvalid, nil
 	}
+	return VerifyInvalid, nil
 }
 
 // CreateSession mints a session token, persists its hash, returns

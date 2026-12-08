@@ -200,7 +200,18 @@ loginUpdate msg model =
             ( model, Nav.replace "/_mar/admin" )
 
         CodeVerified (Err why) ->
-            ( { model | busy = False, error = Just why }, Cmd.none )
+            ( { model | busy = False, error = Just (verifyError why) }, Cmd.none )
+
+
+-- The server answers a wrong code, an expired one and one with no tries left
+-- the same way, so the sentence covers all three.
+verifyError : String -> String
+verifyError why =
+    if why == "invalid_code" then
+        "That code did not work. Check it, or reload the page to get a new one."
+
+    else
+        why
 
 
 loginView : LoginModel -> View LoginMsg
