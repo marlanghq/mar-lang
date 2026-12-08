@@ -148,11 +148,11 @@ func TestAuthRequireRole_Attaches(t *testing.T) {
 		t.Fatalf("makeAuthRequireRole: %v", err)
 	}
 	exposed := out.(VExposedService)
-	if exposed.Service.RequireRole == nil {
-		t.Fatal("RequireRole was not set")
+	if len(exposed.Service.RequireRoles) != 1 {
+		t.Fatalf("RequireRoles = %v, want one role", exposed.Service.RequireRoles)
 	}
-	if v, ok := exposed.Service.RequireRole.(VString); !ok || v.V != "admin" {
-		t.Fatalf("RequireRole = %v, want VString(admin)", exposed.Service.RequireRole)
+	if v, ok := exposed.Service.RequireRoles[0].(VString); !ok || v.V != "admin" {
+		t.Fatalf("RequireRoles[0] = %v, want VString(admin)", exposed.Service.RequireRoles[0])
 	}
 }
 
@@ -164,10 +164,13 @@ func TestAuthAuthorize_Attaches(t *testing.T) {
 		t.Fatalf("makeAuthAuthorize: %v", err)
 	}
 	exposed := out.(VExposedService)
-	if exposed.Service.LoadResource == nil {
-		t.Fatal("LoadResource was not set")
+	if len(exposed.Service.ResourceGates) != 1 {
+		t.Fatalf("ResourceGates = %v, want one gate", exposed.Service.ResourceGates)
 	}
-	if exposed.Service.Policy == nil {
+	if exposed.Service.ResourceGates[0].Load == nil {
+		t.Fatal("Load was not set")
+	}
+	if exposed.Service.ResourceGates[0].Policy == nil {
 		t.Fatal("Policy was not set")
 	}
 }
@@ -183,8 +186,12 @@ func TestAuthRequireOwner_SynthesizesPolicy(t *testing.T) {
 		t.Fatalf("makeAuthRequireOwner: %v", err)
 	}
 	exposed := out.(VExposedService)
-	if exposed.Service.LoadResource == nil || exposed.Service.Policy == nil {
-		t.Fatal("requireOwner did not set both LoadResource and Policy")
+	if len(exposed.Service.ResourceGates) != 1 {
+		t.Fatalf("ResourceGates = %v, want one gate", exposed.Service.ResourceGates)
+	}
+	gate := exposed.Service.ResourceGates[0]
+	if gate.Load == nil || gate.Policy == nil {
+		t.Fatal("requireOwner did not set both Load and Policy")
 	}
 
 	// Simulate dispatcher invoking the synthesized policy.
@@ -193,7 +200,7 @@ func TestAuthRequireOwner_SynthesizesPolicy(t *testing.T) {
 	resourceMiss := VRecord{Fields: map[string]Value{"userId": VInt{V: 99}}, Order: []string{"userId"}}
 
 	// policy(input)(user)(resource)
-	step1, _ := Apply(exposed.Service.Policy, VUnit{})
+	step1, _ := Apply(gate.Policy, VUnit{})
 	step2, _ := Apply(step1, user)
 	verdictMatch, err := Apply(step2, resourceMatch)
 	if err != nil {
@@ -203,7 +210,7 @@ func TestAuthRequireOwner_SynthesizesPolicy(t *testing.T) {
 		t.Fatal("policy should accept when selector matches user.id")
 	}
 
-	step1b, _ := Apply(exposed.Service.Policy, VUnit{})
+	step1b, _ := Apply(gate.Policy, VUnit{})
 	step2b, _ := Apply(step1b, user)
 	verdictMiss, err := Apply(step2b, resourceMiss)
 	if err != nil {
@@ -236,7 +243,7 @@ func TestDispatcher_RequireRole_Allow(t *testing.T) {
 	exposed.Service.Handler = nativeFn(2, func(args []Value) (Value, error) {
 		return VEffect{Tag: "ok", Run: func() (Value, error) { return VString{V: "ok"}, nil }}, nil
 	})
-	exposed.Service.RequireRole = VString{V: "admin"}
+	exposed.Service.RequireRoles = []Value{VString{V: "admin"}}
 
 	user := stubUser(1, "admin", nil)
 	resp := runDispatch(t, exposed, `{}`, vJust(user))
@@ -252,7 +259,7 @@ func TestDispatcher_RequireRole_Deny(t *testing.T) {
 	RegisterAuth(VAuth{Role: roleGetter})
 
 	exposed := stubExposed()
-	exposed.Service.RequireRole = VString{V: "admin"}
+	exposed.Service.RequireRoles = []Value{VString{V: "admin"}}
 
 	user := stubUser(1, "member", nil)
 	resp := runDispatch(t, exposed, `{}`, vJust(user))
@@ -269,7 +276,7 @@ func TestDispatcher_RequireRole_NoRoleGetterIs500(t *testing.T) {
 	RegisterAuth(VAuth{Role: nil})
 
 	exposed := stubExposed()
-	exposed.Service.RequireRole = VString{V: "admin"}
+	exposed.Service.RequireRoles = []Value{VString{V: "admin"}}
 
 	user := stubUser(1, "admin", nil)
 	resp := runDispatch(t, exposed, `{}`, vJust(user))
@@ -287,8 +294,7 @@ func TestDispatcher_Authorize_LoaderNothing_404(t *testing.T) {
 	policy := nativeFn(3, func(args []Value) (Value, error) { return VBool{V: true}, nil })
 
 	exposed := stubExposed()
-	exposed.Service.LoadResource = loader
-	exposed.Service.Policy = policy
+	exposed.Service.ResourceGates = []ResourceGate{{Load: loader, Policy: policy}}
 
 	user := stubUser(1, "x", nil)
 	resp := runDispatch(t, exposed, `{}`, vJust(user))
@@ -306,8 +312,7 @@ func TestDispatcher_Authorize_PolicyDeny_403(t *testing.T) {
 	policy := nativeFn(3, func(args []Value) (Value, error) { return VBool{V: false}, nil })
 
 	exposed := stubExposed()
-	exposed.Service.LoadResource = loader
-	exposed.Service.Policy = policy
+	exposed.Service.ResourceGates = []ResourceGate{{Load: loader, Policy: policy}}
 
 	user := stubUser(1, "x", nil)
 	resp := runDispatch(t, exposed, `{}`, vJust(user))
@@ -328,8 +333,7 @@ func TestDispatcher_Authorize_PolicyAllow_200(t *testing.T) {
 	exposed.Service.Handler = nativeFn(2, func(args []Value) (Value, error) {
 		return VEffect{Tag: "ok", Run: func() (Value, error) { return VString{V: "yes"}, nil }}, nil
 	})
-	exposed.Service.LoadResource = loader
-	exposed.Service.Policy = policy
+	exposed.Service.ResourceGates = []ResourceGate{{Load: loader, Policy: policy}}
 
 	user := stubUser(1, "x", nil)
 	resp := runDispatch(t, exposed, `{}`, vJust(user))

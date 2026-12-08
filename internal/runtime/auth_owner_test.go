@@ -20,7 +20,7 @@ func ownerPolicy(t *testing.T, ownerID Value) Value {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return out.(VExposedService).Service.Policy
+	return out.(VExposedService).Service.ResourceGates[0].Policy
 }
 
 func decide(t *testing.T, policy Value, user Value) (bool, error) {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	"mar/internal/ast"
@@ -37,22 +38,21 @@ type VService struct {
 	// missing/expired session returns 401 without touching the handler.
 	RequiresUser bool
 
-	// Authorization gates set by the Auth.requireRole / Auth.authorize /
-	// Auth.requireOwner decorators (see docs/authorization-proposal.md).
-	// Each is nil when the corresponding decorator wasn't applied.
+	// Authorization gates, added by the Auth.requireRole / Auth.authorize /
+	// Auth.requireOwner decorators (see docs/auth.md section 6.3). Every
+	// decorator adds a gate and none replaces another, so stacked
+	// decorators all apply and the handler runs only when every gate
+	// passes. Both lists are empty on a service nothing decorated.
 	//
-	// RequireRole holds the value the user's role must equal. The
-	// dispatcher fetches the user's role via CurrentAuth().Role and
-	// compares structurally with equalValues. Mismatch → 403.
+	// RequireRoles holds, per Auth.requireRole, a value the user's role
+	// must equal. The dispatcher fetches the user's role via
+	// CurrentAuth().Role and compares structurally with equalValues.
+	// Mismatch → 403.
 	//
-	// LoadResource is `input -> User -> Task (Maybe resource)`.
-	// The dispatcher runs it before invoking the handler. Nothing → 404;
-	// Just resource → fed to Policy.
-	//
-	// Policy is `input -> User -> resource -> Bool`. False → 403.
-	RequireRole  Value
-	LoadResource Value
-	Policy       Value
+	// ResourceGates holds one gate per Auth.authorize / Auth.requireOwner,
+	// in the order the decorators were applied.
+	RequireRoles  []Value
+	ResourceGates []ResourceGate
 
 	// InputShape is the declared request type, reduced to what checking a
 	// decoded JSON value needs. It is stamped by the project loader (which
@@ -61,6 +61,38 @@ type VService struct {
 	// ADR 0016. Nil means "not stamped", and then nothing is checked: the
 	// admin panel and the tests build services by hand.
 	InputShape *WireShape
+}
+
+// ResourceGate is one Auth.authorize or Auth.requireOwner.
+//
+// Load is `input -> User -> Task (Maybe resource)`. The dispatcher runs
+// it before invoking the handler. Nothing → 404; Just resource → fed to
+// Policy.
+//
+// Policy is `input -> User -> resource -> Bool`. False → 403.
+type ResourceGate struct {
+	Load   Value
+	Policy Value
+}
+
+// HasGates reports whether any authorization decorator was applied.
+func (s VService) HasGates() bool {
+	return len(s.RequireRoles) > 0 || len(s.ResourceGates) > 0
+}
+
+// withRoleGate and withResourceGate return the service with one more gate.
+// The result gets a slice of its own: one service value may be decorated in
+// two ways (`base |> Auth.authorize a p` and `base |> Auth.requireOwner b s`
+// side by side), and appending into a backing array the two share would let
+// the second decoration overwrite the gate the first one added.
+func (s VService) withRoleGate(role Value) VService {
+	s.RequireRoles = append(slices.Clip(s.RequireRoles), role)
+	return s
+}
+
+func (s VService) withResourceGate(g ResourceGate) VService {
+	s.ResourceGates = append(slices.Clip(s.ResourceGates), g)
+	return s
 }
 
 func (VService) isValue() {}
@@ -152,7 +184,7 @@ func ExposedServiceToRoute(es VExposedService) Value {
 	// presence of a role/resource/policy gate as implying RequiresUser. Even
 	// if a decorator ever forgot to set it, a gated service can never serve
 	// public through this path.
-	if svc.RequireRole != nil || svc.LoadResource != nil || svc.Policy != nil {
+	if svc.HasGates() {
 		svc.RequiresUser = true
 	}
 	wrapped := VFn{
@@ -215,17 +247,25 @@ func ExposedServiceToRoute(es VExposedService) Value {
 							return resp, nil
 						}
 
-						// Role gate (Auth.requireRole). Mismatch → 403.
-						if svc.RequireRole != nil {
-							if resp, ok := checkRoleGate(svc.RequireRole, userVal); !ok {
+						// Role gates (Auth.requireRole) run first, wherever
+						// they were written: they need no I/O, and a refusal
+						// says nothing about which rows exist, so a caller
+						// without the role cannot probe ids by telling a 404
+						// from a 403. Every one must pass. Mismatch → 403.
+						for _, role := range svc.RequireRoles {
+							if resp, ok := checkRoleGate(role, userVal); !ok {
 								return resp, nil
 							}
 						}
 
-						// ABAC gate (Auth.authorize / Auth.requireOwner).
-						// Loader can return Nothing → 404; policy False → 403.
-						if svc.LoadResource != nil {
-							if resp, ok := checkABACGate(svc.LoadResource, svc.Policy, input, userVal); !ok {
+						// Resource gates (Auth.authorize / Auth.requireOwner),
+						// in the order the decorators were written. Each runs
+						// its own loader once, even when two gates share a
+						// loader: Nothing → 404, policy False → 403. The first
+						// refusal is the answer, and the gates after it do
+						// not run.
+						for _, gate := range svc.ResourceGates {
+							if resp, ok := checkABACGate(gate.Load, gate.Policy, input, userVal); !ok {
 								return resp, nil
 							}
 						}

@@ -89,7 +89,7 @@ func TestRequireRoleWithNoRoleFieldRefusesTheBoot(t *testing.T) {
 	// 500 on every request, from a mistake that is pure configuration.
 	auth := &runtime.VAuth{SignInPath: "/sign-in"} // Role is nil
 	gated := svc("POST", "/api/ban")
-	gated.Service.RequireRole = runtime.VString{V: "admin"}
+	gated.Service.RequireRoles = []runtime.Value{runtime.VString{V: "admin"}}
 	err := CheckWiring([]runtime.VExposedService{gated}, []runtime.VPage{page("/sign-in")}, auth, "")
 	if err == nil {
 		t.Fatal("a role requirement with no role to compare against fails every request")
@@ -104,7 +104,7 @@ func TestRequireRoleWithNoRoleFieldRefusesTheBoot(t *testing.T) {
 func TestRequireRoleWithARoleFieldIsFine(t *testing.T) {
 	auth := &runtime.VAuth{SignInPath: "/sign-in", Role: runtime.VString{V: "role"}}
 	gated := svc("POST", "/api/ban")
-	gated.Service.RequireRole = runtime.VString{V: "admin"}
+	gated.Service.RequireRoles = []runtime.Value{runtime.VString{V: "admin"}}
 	if err := CheckWiring([]runtime.VExposedService{gated}, []runtime.VPage{page("/sign-in")}, auth, ""); err != nil {
 		t.Fatalf("a configured role is the whole point of requireRole: %v", err)
 	}

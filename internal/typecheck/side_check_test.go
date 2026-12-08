@@ -264,9 +264,10 @@ main = App.fullstack { services = [ handler ], pages = [ home ] }
 }
 
 // Date.today reads the device's clock in the device's time zone. Server code
-// that reaches it, directly, through a helper, through a Shared module or
-// through the loader an Auth.authorize declared on its own runs, is a compile
-// error naming the name and saying what to do instead; a page may use it.
+// that reaches it, directly, through a helper, through a Shared module,
+// through the loader an Auth.authorize declared on its own runs, or through
+// the loader of any gate in a stack of them, is a compile error naming the
+// name and saying what to do instead; a page may use it.
 func TestDateTodayInServerCodeIsRejected(t *testing.T) {
 	shared := `
 module Shared exposing (stamp, clear)
@@ -315,6 +316,22 @@ loadDay input user = Date.today |> Task.map Just
 protected = Auth.protect Shared.clear (\_ _ -> Task.succeed ())
 
 guarded = Auth.authorize loadDay (\input user day -> True) protected
+
+main = App.backend { services = [ guarded ] }
+`, "Main"},
+		{"in the loader of the second of two stacked gates", `
+module Main exposing (main)
+
+import Shared
+
+loadNothing input user = Task.succeed (Just ())
+
+loadDay input user = Date.today |> Task.map Just
+
+guarded =
+    Auth.protect Shared.clear (\_ _ -> Task.succeed ())
+        |> Auth.authorize loadNothing (\input user x -> True)
+        |> Auth.requireOwner loadDay (\day -> 1)
 
 main = App.backend { services = [ guarded ] }
 `, "Main"},

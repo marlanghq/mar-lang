@@ -325,10 +325,15 @@ func makeAuthProtect(args []Value) (Value, error) {
 }
 
 // makeAuthRequireRole / makeAuthAuthorize / makeAuthRequireOwner are
-// the authorization decorators from docs/authorization-proposal.md.
-// Each attaches policy state to the wrapped ExposedService; the
-// dispatcher (ExposedServiceToRoute) reads that state and runs the
-// gates before invoking the user's handler.
+// the authorization decorators (docs/auth.md section 6.3). Each adds one
+// gate to the wrapped ExposedService; the dispatcher
+// (ExposedServiceToRoute) runs every gate before invoking the user's
+// handler.
+//
+// A decorator adds and never replaces: `|> Auth.requireOwner ... |>
+// Auth.authorize ...` keeps both gates, and a request has to pass both.
+// Stacking is how an app says "and", so a decorator that overwrote an
+// earlier one would silently drop a check the program states.
 //
 // Decorators are pure: they don't run the gates themselves, they only
 // record what the dispatcher should do. This keeps the wiring code in
@@ -342,7 +347,7 @@ func makeAuthRequireRole(args []Value) (Value, error) {
 	if !ok {
 		return nil, fmt.Errorf("Auth.requireRole: expected ExposedService (got %T)", args[1])
 	}
-	exposed.Service.RequireRole = args[0]
+	exposed.Service = exposed.Service.withRoleGate(args[0])
 	// A role gate is meaningless without an authenticated user, so an
 	// authorization decorator always implies authentication. Without this,
 	// `Auth.requireRole role (Service.implement c h)` (i.e. decorating a raw
@@ -361,8 +366,7 @@ func makeAuthAuthorize(args []Value) (Value, error) {
 	if !ok {
 		return nil, fmt.Errorf("Auth.authorize: expected ExposedService (got %T)", args[2])
 	}
-	exposed.Service.LoadResource = args[0]
-	exposed.Service.Policy = args[1]
+	exposed.Service = exposed.Service.withResourceGate(ResourceGate{Load: args[0], Policy: args[1]})
 	// A policy gate implies an authenticated user (see #1 above).
 	exposed.Service.RequiresUser = true
 	return exposed, nil
@@ -409,8 +413,7 @@ func makeAuthRequireOwner(args []Value) (Value, error) {
 		}
 		return VBool{V: equalValues(ownerID, userID)}, nil
 	})
-	exposed.Service.LoadResource = loader
-	exposed.Service.Policy = policy
+	exposed.Service = exposed.Service.withResourceGate(ResourceGate{Load: loader, Policy: policy})
 	// An ownership gate implies an authenticated user (see #1 above).
 	exposed.Service.RequiresUser = true
 	return exposed, nil
@@ -840,24 +843,53 @@ func CheckAuthRoles(cfg *VAuth, services []VExposedService) error {
 		return nil
 	}
 	for _, es := range services {
-		want := es.Service.RequireRole
-		if want == nil {
-			continue
-		}
-		// marValueToSQLForField, not storableAs: a role column is usually an
-		// `Entity.enum`, and the enum arm lives above the plain-kind check.
-		// Calling the inner one refused `requireRole Admin` on two shipped
-		// examples — the floor test caught it before anyone else would have.
-		if _, err := marValueToSQLForField(field, want); err != nil {
-			return fmt.Errorf(
-				"the service on `%s %s` requires a role of a kind `%s` never holds: it asks for %s.\n"+
-					"  The two are compared for equality, so they never match: every request to it "+
-					"is refused, for everyone, with no error anywhere.\n"+
-					"  Ask for a value of the same kind the column holds",
-				es.Service.Verb, es.Service.Path, column, describeValueKind(want))
+		for _, want := range es.Service.RequireRoles {
+			// marValueToSQLForField, not storableAs: a role column is usually an
+			// `Entity.enum`, and the enum arm lives above the plain-kind check.
+			// Calling the inner one refused `requireRole Admin` on two shipped
+			// examples: the floor test caught it before anyone else would have.
+			if _, err := marValueToSQLForField(field, want); err != nil {
+				return fmt.Errorf(
+					"the service on `%s %s` requires a role of a kind `%s` never holds: it asks for %s.\n"+
+						"  The two are compared for equality, so they never match: every request to it "+
+						"is refused, for everyone, with no error anywhere.\n"+
+						"  Ask for a value of the same kind the column holds",
+					es.Service.Verb, es.Service.Path, column, describeValueKind(want))
+			}
 		}
 	}
 	return nil
+}
+
+// CheckRoleGatesAgree reports a service that stacks `Auth.requireRole` with
+// two different roles. Every gate has to pass and a user holds one role, so
+// nobody ever passes both: every request to it is refused, for everyone, with
+// no error anywhere. The program states one reading and it is not the one the
+// author meant, which is what a boot refusal is for.
+//
+// The same role twice is harmless and passes.
+func CheckRoleGatesAgree(services []VExposedService) error {
+	for _, es := range services {
+		roles := es.Service.RequireRoles
+		for i := 1; i < len(roles); i++ {
+			if equalValues(roles[0], roles[i]) {
+				continue
+			}
+			return fmt.Errorf(
+				"the service on `%s %s` requires two different roles, %s and %s.\n"+
+					"  A user holds one role and every requirement has to hold, so nobody "+
+					"passes: every request to it is refused.\n"+
+					"  Keep one `Auth.requireRole`. To let several roles in, check the role "+
+					"in an `Auth.authorize` policy",
+				es.Service.Verb, es.Service.Path, roleDisplay(roles[0]), roleDisplay(roles[i]))
+		}
+	}
+	return nil
+}
+
+// roleDisplay names a required role the way the program wrote it.
+func roleDisplay(v Value) string {
+	return "`" + v.Display() + "`"
 }
 
 // CheckAuthIdentity reports an `Auth.config` whose `identify` does not name a

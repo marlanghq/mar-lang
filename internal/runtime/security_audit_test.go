@@ -70,8 +70,8 @@ func TestSecurityAudit_GateImpliesAuthAtDispatch(t *testing.T) {
 	noop := nativeFn(2, func(args []Value) (Value, error) { return VUnit{}, nil })
 	exposed := VExposedService{Service: VService{
 		Handler:      noop,
-		RequireRole:  VString{V: "admin"}, // gate present...
-		RequiresUser: false,               // ...but the flag was forgotten
+		RequireRoles: []Value{VString{V: "admin"}}, // gate present...
+		RequiresUser: false,                        // ...but the flag was forgotten
 	}}
 	resp := runDispatch(t, exposed, "", vNothing())
 	if got := statusOf(t, resp); got != 401 {

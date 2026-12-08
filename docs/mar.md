@@ -609,6 +609,8 @@ Auth.protect : Service req resp -> (req -> User -> Task resp) -> ExposedService
 
 `Auth.protect` injects the signed-in `User` as the second argument and rejects the request with 401, before the handler runs, when there is no valid session. The frontend sees the same `Service` value either way and never knows whether a handler was wrapped.
 
+To also require a role, or a rule about the row the request touches, add `Auth.requireRole`, `Auth.authorize` or `Auth.requireOwner` after `Auth.protect`. They stack, and the handler runs only when every one passes ([auth.md section 6.3](auth.md)).
+
 ```elm
 -- Backend.Tasks
 addTaskImpl : { name : String } -> Shared.User -> Task Shared.AddTaskOutcome

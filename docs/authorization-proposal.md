@@ -55,10 +55,11 @@ services =
     ]
 ```
 
-The dispatcher applies gates in order before invoking the handler.
-Reject codes: **401** for missing session, **403** for role/policy
-denial, **404** for `Nothing`-returning loaders. See "Worked example"
-section below for the full security policy table this example
+The dispatcher runs every gate before invoking the handler: the session,
+then every role gate, then every resource gate in the order written (see
+section 5). Reject codes: **401** for missing session, **403** for
+role/policy denial, **404** for `Nothing`-returning loaders. See "Worked
+example" section below for the full security policy table this example
 expresses.
 
 ## TL;DR
@@ -276,6 +277,16 @@ services =
 Reads top-to-bottom: must be authed, must be Admin, must own the org.
 Any gate failing returns 403; the handler runs only on the happy path.
 
+Every decorator adds a gate and none replaces another, so two resource
+gates (`requireOwner` then `authorize`, in either order) both apply. The
+dispatcher runs them in a defined order: the session (401), then every
+`requireRole` wherever it is written (403, no I/O, so a caller without the
+role cannot probe which ids exist), then every `authorize` /
+`requireOwner` in the order written, each with its own loader run once
+(404 / 403). The first refusal answers. Two different `requireRole`
+values on one service can never both hold, so the boot refuses that
+program. The reference is `docs/auth.md` section 6.3.
+
 ## Rejected alternatives
 
 ### Alternative A: Single `Auth.policy` with a record
@@ -469,8 +480,8 @@ Add three forall-typed primitives:
 
 ### Runtime, Go (server)
 
-`VService` (in `internal/runtime/service.go`) gains three policy
-fields, each nil when the corresponding decorator wasn't applied:
+`VService` (in `internal/runtime/service.go`) gains two gate lists,
+empty when no decorator was applied. Each decorator appends to one:
 
 ```go
 type VService struct {
@@ -480,9 +491,8 @@ type VService struct {
     RequiresUser bool
 
     // Authorization gates (this proposal).
-    RequireRole  Value  // value compared against auth.role(user)
-    LoadResource Value  // input -> user -> Effect (Maybe resource)
-    Policy       Value  // input -> user -> resource -> Bool
+    RequireRoles  []Value        // each compared against auth.role(user)
+    ResourceGates []ResourceGate // { Load, Policy }, in the order written
 }
 ```
 
@@ -490,7 +500,7 @@ type VService struct {
 `Auth.config { ..., role = ... }`.
 
 The dispatcher (`ExposedServiceToRoute`) calls two helpers after
-loading the User but before invoking the handler:
+loading the User but before invoking the handler, once per gate:
 
 - `checkRoleGate(required, user)`, applies the registered role
   getter to extract the user's role; structural-equals against

@@ -23,7 +23,7 @@ This is the reference for the `Auth.*` surface. For the language-level overview 
 - Multi-factor (the email code IS the factor).
 - Account self-service: change email, delete account, merge accounts.
 - Multi-tenant scoping: the spec assumes a single user pool.
-- Granular permissions / capabilities. Authorization in v1 is coarse: anonymous, authenticated, role-matching predicate.
+- Granular permissions / capabilities. Authorization in v1 is per service: a signed-in user, a role, and rules about the row a request touches (section 6.3).
 
 ## 2. Mental model
 
@@ -38,7 +38,7 @@ The model has four parts:
 
 1. **`Auth.config`**: declarative description of how authentication works for this app: which entity holds users, how to identify them (which field is the email), how long sessions live, how to deliver the code.
 2. **Auto-managed entities**: `auth_codes` and `auth_sessions`. Created and migrated by the runtime. The user never queries them directly.
-3. **Server primitives**: `Auth.protect` wraps a service's handler and injects the signed-in user; the `/_auth/*` endpoints are auto-registered; `Page.protected` gates a page.
+3. **Server primitives**: `Auth.protect` wraps a service's handler and injects the signed-in user; `Auth.requireRole`, `Auth.authorize` and `Auth.requireOwner` add authorization gates to it; the `/_auth/*` endpoints are auto-registered; `Page.protected` gates a page.
 4. **Frontend primitives**: `Auth.requestCode`, `Auth.verifyCode`, `Auth.logout`, `Auth.me`. Plain `Cmd` values the user wires into their `update` like any other backend call.
 
 The sign-in page is just a normal page. The verify page is just a normal page. They are the user's UX; the framework is what their messages talk to.
@@ -130,6 +130,7 @@ Field by field:
   Addresses are compared without case, on both sides: a row your app saved as `Dana@Corp.com` (an invite, say) is the account someone typing `dana@corp.com` signs in to. If two rows hold the same address in different case, the oldest one is the account.
 - **`email`**: sender address and subject line of the code email. The body is fixed by the framework (see §4.2).
 - **`signup`**: called when `request-code` arrives for an email not in the table. Returns the user record minus `id` (which the entity assigns). The framework persists it via `Repo.create` and proceeds with the code flow. To refuse signups today, raise an error from inside this function (a dedicated `invitationOnly` policy may come back if the pattern is common).
+- **`role`** (optional): `user -> role`, where the user's role lives, usually a field holding an `Entity.enum` (`\u -> u.role`). Only `Auth.requireRole` reads it (section 6.3), and the app refuses to start when a service requires a role and this field is missing.
 - **`sessionDuration`**: how long a session stays valid after a successful `verify-code`. Genuine product decision: 15 minutes for a banking app, 30 days for a consumer SaaS, 1 year for "remember me forever" social apps. Affects both the cookie's `Max-Age` and the server-side `auth_sessions.expires_at`. After the duration elapses the session is hard-expired (no refresh; the user signs in again).
 
 Everything else, cookie name, code length and TTL, retry attempts, rate limits, email body, SameSite, is fixed by safe defaults. See §15 for what would have to change to make any of them configurable.
@@ -250,7 +251,7 @@ services =
     ]
 ```
 
-There is no built-in role enum or role group: a handler that needs a role check reads it off the injected `user` and returns the appropriate outcome (or `Task.fail` for a hard refusal). Services that do not need a user use `Service.implement` instead of `Auth.protect` and receive no user.
+`Auth.protect` only asks that someone is signed in. To also require a role, or a rule about the row the request touches, add the gates in section 6.3. Services that do not need a user use `Service.implement` instead of `Auth.protect` and receive no user.
 
 On a protected request the runtime:
 
@@ -258,6 +259,52 @@ On a protected request the runtime:
 2. looks up `auth_sessions` by `HMAC(secret, token)`,
 3. if found and not expired, loads the user via `Repo.findById users session.user_id`, updates `last_used_at`, and calls the handler with that user,
 4. otherwise returns `401`, and the handler never runs.
+
+### 6.3 Authorization gates
+
+Three decorators add a gate to a protected service. Each one takes the service and gives it back with one more check:
+
+```elm
+Auth.requireRole  : role -> ExposedService -> ExposedService
+Auth.authorize    : (req -> User -> Task (Maybe row)) -> (req -> User -> row -> Bool) -> ExposedService -> ExposedService
+Auth.requireOwner : (req -> User -> Task (Maybe row)) -> (row -> Int) -> ExposedService -> ExposedService
+```
+
+- **`Auth.requireRole Admin`** lets the request through only when the user's role, read with `Auth.config`'s `role` (section 4.1), equals `Admin`. A misspelled constructor such as `Adimn` is a compile error, and a value of a kind the role column never holds stops the app at start.
+- **`Auth.authorize load allowed`** runs `load` to find the row the request is about, then asks `allowed request user row`. `load` answering `Nothing` refuses with 404; `allowed` answering `False` refuses with 403.
+- **`Auth.requireOwner load owner`** is `Auth.authorize` with the rule "`owner row` is the signed-in user's id".
+
+They are written after `Auth.protect`, one per line, so the service list reads as the app's security policy:
+
+```elm
+services =
+    [ Auth.protect Shared.listNotes listNotes
+
+    , Auth.protect Shared.editNote editNote
+        |> Auth.requireOwner loadNote (\note -> note.authorId)
+        |> Auth.authorize loadNote (\_ _ note -> not note.archived)
+
+    , Auth.protect Shared.deleteNote deleteNote
+        |> Auth.requireRole Admin
+        |> Auth.authorize loadNote sameTeam
+    ]
+```
+
+**Every gate counts.** Gates stack, and the handler runs only when every one of them passes. `editNote` above answers its owner, and only while the note is not archived; anyone else gets 403.
+
+**The order is defined.** Before any of it, a `POST`, `PUT`, `PATCH` or `DELETE` that does not say it is JSON is refused with 415, and one the browser marks cross-site with 403 (section 8.6). Then:
+
+1. No session: 401. No gate and no loader runs.
+2. A request that does not match the declared type: 422.
+3. The role gates, all of them, wherever they are written: 403 when one does not match. They come first because they read nothing from the database, so someone without the role cannot learn which ids exist by telling a 404 from a 403.
+4. The `authorize` and `requireOwner` gates, in the order they are written. Each runs its own loader once: `Nothing` is 404, a refusing rule is 403. The first refusal is the answer, and the gates after it do not run.
+5. The handler.
+
+Two gates with the same loader run it twice, once each. A handler receives the request and the user, not the rows the gates loaded: when it needs the row, it loads it.
+
+A user holds one role, so two `Auth.requireRole` with different roles on one service could never both pass. The app refuses to start instead, and names the service. To let several roles in, check the role in an `Auth.authorize` rule.
+
+Gates run on the server, before the handler. The web and iOS apps never run them, so there is nothing a client can skip.
 
 ## 7. Frontend primitives
 
@@ -524,10 +571,15 @@ The current `Auth` surface (sections 4, 6, and 7 cover each in context):
 
 ```elm
 -- Configuration (Main.mar, top level)
-Auth.config : { entity, identify, signInPage, email, signup, sessionDuration } -> Auth user
+Auth.config : { entity, identify, signInPage, role, email, signup, sessionDuration } -> Auth user
 
 -- Backend: protect a service handler; injects the signed-in user, 401s without a session
 Auth.protect : Service req resp -> (req -> User -> Task resp) -> ExposedService
+
+-- Backend: authorization gates on a protected service; they stack, every one has to pass (section 6.3)
+Auth.requireRole  : role -> ExposedService -> ExposedService
+Auth.authorize    : (req -> User -> Task (Maybe row)) -> (req -> User -> row -> Bool) -> ExposedService -> ExposedService
+Auth.requireOwner : (req -> User -> Task (Maybe row)) -> (row -> Int) -> ExposedService -> ExposedService
 
 -- Frontend: the sign-in flow
 Auth.requestCode    : { email : String }

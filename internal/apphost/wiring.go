@@ -23,6 +23,8 @@ import (
 //   - `Auth.requireRole` on a service while `Auth.config` declares no role
 //     field: 500 on every request to it, from a mistake that is pure
 //     configuration.
+//   - two `Auth.requireRole` with different roles on one service: every gate
+//     has to pass and a user holds one role, so every request is refused.
 //   - two `Auth.config` values in one program: the last one evaluated silently
 //     becomes the app's auth, and the other is simply gone.
 //
@@ -94,6 +96,10 @@ func CheckWiring(services []runtime.VExposedService, pages []runtime.VPage, auth
 		return err
 	}
 
+	if err := runtime.CheckRoleGatesAgree(services); err != nil {
+		return err
+	}
+
 	if err := runtime.CheckAuthRoles(auth, services); err != nil {
 		return err
 	}
@@ -108,7 +114,7 @@ func CheckWiring(services []runtime.VExposedService, pages []runtime.VPage, auth
 
 	if auth != nil && auth.Role == nil {
 		for _, es := range services {
-			if es.Service.RequireRole == nil {
+			if len(es.Service.RequireRoles) == 0 {
 				continue
 			}
 			return fmt.Errorf(

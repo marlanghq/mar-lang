@@ -188,7 +188,7 @@ func roleEntity(kind string, ctors []string) VEntity {
 
 func gated(want Value) VExposedService {
 	es := svcFor("POST", "/api/ban")
-	es.Service.RequireRole = want
+	es.Service.RequireRoles = []Value{want}
 	return es
 }
 
