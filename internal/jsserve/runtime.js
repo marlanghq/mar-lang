@@ -8340,7 +8340,7 @@
           .then(r => r.text().then(t => ({ ok: r.ok, body: t, status: r.status })))
           .then(r => {
             if (!r.ok) {
-              const errStr = decodeAuthError(r.body) || ('HTTP ' + r.status);
+              const errStr = decodeServerError(r.body) || ('HTTP ' + r.status);
               const msg = apply(toMsg, VCtor('Err', [VString(errStr)]));
               deliverFrom(issuer, msg);
               return;
