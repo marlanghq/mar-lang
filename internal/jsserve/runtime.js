@@ -2568,9 +2568,10 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.textContent = 'Reload';
-      // location.reload() rather than a cache-busting dance: every
-      // asset is served no-cache with an ETag, so a plain reload
-      // already revalidates and picks up the new deploy.
+      // location.reload() rather than a cache-busting dance: the page
+      // is never stored and names the runtime it loads, and
+      // program.json is revalidated against its ETag, so a plain
+      // reload already picks up the new deploy.
       btn.addEventListener('click', () => { window.location.reload(); });
       bar.appendChild(btn);
       document.body.appendChild(bar);
@@ -11606,12 +11607,15 @@
       // stays anchored while the page slides under it. Without
       // this rule the browser would default to a cross-fade,
       // which on a static element with identical old/new content
-      // looks like a brief flicker.
-      '::view-transition-group(mar-dev-dock),',
-      '::view-transition-old(mar-dev-dock),',
-      '::view-transition-new(mar-dev-dock) {',
-      '  animation: none !important;',
-      '}',
+      // looks like a brief flicker. Dev only, like the dock: the
+      // production build folds the empty branch away.
+      ...(__MAR_DEV__ ? [
+        '::view-transition-group(mar-dev-dock),',
+        '::view-transition-old(mar-dev-dock),',
+        '::view-transition-new(mar-dev-dock) {',
+        '  animation: none !important;',
+        '}',
+      ] : []),
       // Accessibility: kill the slide for users who set
       // `prefers-reduced-motion`. The runtime also skips the
       // startViewTransition call entirely in that case, but the
@@ -16339,15 +16343,15 @@
   // max(T_runtime_load, T_program_download), not their sum.
   //
   // No `cache: 'no-store'` here even though the response is meant to
-  // be fresh on every cold start. The server already pins
-  // `Cache-Control: no-store` on the response (see
-  // /_mar/program.json handler in server.go), so the browser won't
-  // persist it between page loads. Setting `cache: 'no-store'` on
-  // the fetch *additionally* would make Chrome refuse to use the
-  // preloaded entry (the cache modes have to match), which manifests
-  // as the warning "preloaded using link preload but not used within
-  // a few seconds", and the second network round-trip defeats the
-  // whole point of the preload.
+  // be fresh on every cold start. The server answers with
+  // `Cache-Control: no-cache` and an ETag (serveProgramJSON in
+  // server.go), so the browser revalidates its copy on every load and
+  // a 304 answers when the program has not changed. Setting
+  // `cache: 'no-store'` on the fetch would make Chrome refuse to use
+  // the preloaded entry (the cache modes have to match), which
+  // manifests as the warning "preloaded using link preload but not
+  // used within a few seconds", and the second network round-trip
+  // defeats the whole point of the preload.
   global.marBootstrap = function () {
     // Reuse the eager fetch the HTML shell started (see server.go's
     // inline <script> in the <head>) so we don't issue a second

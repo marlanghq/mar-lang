@@ -18,17 +18,16 @@ import (
 // handlers read from it on every request, so a swap doesn't need to
 // restart the server.
 type LiveProgram struct {
-	mu          sync.RWMutex
-	port        int
-	apiRoutes   []runtime.Value
-	programJSON []byte
-	programHash string // cached sha256 prefix of programJSON; recomputed on Update()
-	title       string
-	entry       string
-	appName     string // mar.json `name`: preferred over title for native clients
-	hasAPI      bool   // true when there are service routes to dispatch
-	lastError   string // most recent compile error; "" when last compile succeeded
-	devMode     bool   // false = production stub: no SSE, no dev banner, no time-travel panel
+	mu        sync.RWMutex
+	port      int
+	apiRoutes []runtime.Value
+	prog      *servedBody // program.json with its hash and gzip; replaced on Update()
+	title     string
+	entry     string
+	appName   string // mar.json `name`: preferred over title for native clients
+	hasAPI    bool   // true when there are service routes to dispatch
+	lastError string // most recent compile error; "" when last compile succeeded
+	devMode   bool   // false = production stub: no SSE, no dev banner, no time-travel panel
 }
 
 // SetAppName records the project's canonical name (from mar.json
@@ -96,7 +95,7 @@ func (lp *LiveProgram) Port() int {
 //   - fullstack:      routes=non-empty, mods=non-empty, entry="main"
 //
 // makeProgramJSON is skipped when mods is empty (backend-only doesn't
-// ship a browser bundle); programJSON stays nil.
+// ship a browser bundle); the program stays nil.
 func (lp *LiveProgram) Update(routes []runtime.Value, mods []*ast.Module, entry string) error {
 	var progJSON []byte
 	title := "mar app"
@@ -110,18 +109,18 @@ func (lp *LiveProgram) Update(routes []runtime.Value, mods []*ast.Module, entry 
 			title = t
 		}
 	}
-	// Cache the program hash so the version-headers middleware (which
-	// runs on every request) doesn't re-sha the bytes. Recomputed only
-	// here, on each Update: i.e. once per compile / live-reload swap.
-	var progHash string
+	// The hash is taken here, once per compile / live-reload swap, so
+	// neither the version-headers middleware (every request) nor the
+	// program.json handler re-hashes the bytes. The gzip follows on the
+	// first request that accepts one.
+	var prog *servedBody
 	if len(progJSON) > 0 {
-		progHash = programETag(progJSON)
+		prog = newServedBody(progJSON)
 	}
 	lp.mu.Lock()
 	defer lp.mu.Unlock()
 	lp.apiRoutes = routes
-	lp.programJSON = progJSON
-	lp.programHash = progHash
+	lp.prog = prog
 	lp.title = title
 	lp.entry = entry
 	lp.hasAPI = routes != nil
@@ -133,18 +132,25 @@ func (lp *LiveProgram) Update(routes []runtime.Value, mods []*ast.Module, entry 
 // can advertise the current program identity without re-hashing.
 // Empty when no program is loaded (backend-only mode).
 func (lp *LiveProgram) ProgramHash() string {
+	if p := lp.program(); p != nil {
+		return p.hash
+	}
+	return ""
+}
+
+// program is the program.json being served, as one swap made it: body,
+// hash and gzip always belong together. nil when no program is loaded.
+func (lp *LiveProgram) program() *servedBody {
 	lp.mu.RLock()
 	defer lp.mu.RUnlock()
-	return lp.programHash
+	return lp.prog
 }
 
 // HasFrontend reports whether a browser bundle has been compiled (so
 // /, /_mar/runtime.js, /_mar/program.json should serve content).
 // Backend-only mode leaves this false.
 func (lp *LiveProgram) HasFrontend() bool {
-	lp.mu.RLock()
-	defer lp.mu.RUnlock()
-	return len(lp.programJSON) > 0
+	return lp.program() != nil
 }
 
 func (lp *LiveProgram) Routes() []runtime.Value {
@@ -154,9 +160,10 @@ func (lp *LiveProgram) Routes() []runtime.Value {
 }
 
 func (lp *LiveProgram) ProgramJSON() []byte {
-	lp.mu.RLock()
-	defer lp.mu.RUnlock()
-	return lp.programJSON
+	if p := lp.program(); p != nil {
+		return p.raw
+	}
+	return nil
 }
 
 func (lp *LiveProgram) Title() string {

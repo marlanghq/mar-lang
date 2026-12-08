@@ -1,9 +1,9 @@
 package jsserve
 
 import (
-	"crypto/sha256"
 	_ "embed"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -172,14 +172,15 @@ var runtimeJS string
 // and a transformed copy would not be what ships to a dev browser.
 func RuntimeJS() string { return runtimeJS }
 
-// RuntimeJSProduction returns the runtime processed for static builds:
+// RuntimeJSProduction returns the runtime processed for production:
 //   - Flips the build-time flag to `__MAR_DEV__ = false`, so esbuild's
 //     constant folding + DCE drops the time-travel panel, dev dock,
 //     SSE reload channel, error overlay, and the `displayValue`
 //     formatter (all gated behind `if (__MAR_DEV__)` blocks).
 //   - Minifies whitespace, identifiers, and syntax.
 //
-// Used by `mar build` when writing runtime.js into a static dist/.
+// Used by `mar build`, both for the runtime.js of a static dist/ and for
+// the one a server binary carries in its bundle (SetProductionRuntime).
 func RuntimeJSProduction() (string, error) {
 	src := strings.Replace(
 		runtimeJS,
@@ -200,46 +201,40 @@ func RuntimeJSProduction() (string, error) {
 	return string(result.Code), nil
 }
 
-// serveProgramJSON writes the current program AST. Honors If-None-Match
-// against an ETag derived from the content hash so iOS / API clients
-// can skip re-downloading unchanged programs (the OTA case).
+// serveProgramJSON writes the current program AST: no-cache with a strong
+// ETag, so a browser or the iPhone app keeps its copy and asks each time
+// whether it is still current, and a 304 answers when it is. The body, its
+// hash and its gzip belong to one program swap (LiveProgram.Update), so a
+// request never hashes or compresses anything.
 //
-// Cache-Control stays `no-store` here to be safe across dev (where
-// the program changes per file save) and prod (where the deployer
-// can layer their own caching at the CDN if they want). ETag handles
-// the "did it change?" question regardless.
+// no-cache and not no-store, for two reasons. The ETag is what makes repeat
+// loads cheap, and no-store would forbid keeping the copy it validates.
+// And Safari's preload matcher refuses to reuse a preloaded response that
+// declared no-store, so the shell's eager fetch would be paid twice.
 func serveProgramJSON(lp *LiveProgram) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body := lp.ProgramJSON()
-		etag := `"` + lp.ProgramHash() + `"`
-		w.Header().Set("ETag", etag)
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if r.Header.Get("If-None-Match") == etag {
-			w.WriteHeader(http.StatusNotModified)
+		b := lp.program()
+		if b == nil {
+			http.NotFound(w, r)
 			return
 		}
-		_, _ = w.Write(body)
+		serveBody(w, r, b, "application/json", "no-cache")
 	}
 }
 
 // renderShell writes the HTML page. The HTML stays small: program.json
-// is fetched separately; we use <link rel="preload"> in the head so the
-// browser kicks off both runtime.js AND program.json downloads as soon
-// as the head is parsed. Result: cold-start round-trips effectively =
+// is fetched separately, started from an inline script in the head so it
+// downloads in parallel with runtime.js. Cold-start round-trips are
 // max(T_runtime, T_program) instead of T_runtime + T_program.
 //
-// Why not inline the program in the HTML? Tried; reverted. For
-// returning users with runtime.js cached, an inline program means
-// the entire program ships in every HTML response: no ETag, no 304.
-// The separate /_mar/program.json keeps its strong ETag, so steady-
-// state visits only re-download the program when it actually changed.
+// Why not inline the program in the HTML? For returning users, an inline
+// program means the entire program ships in every HTML response: no ETag,
+// no 304. The separate /_mar/program.json keeps its strong ETag, so
+// steady-state visits only re-download the program when it changed.
 //
-// Cache-Control: no-store on the HTML, the runtime.js and program.json
-// links sit in the head, and we want every visit to re-fetch the shell
-// so a stale shell doesn't keep a returning user pinned to last
-// deploy's runtime.js by serving its old reference.
+// Cache-Control: no-store on the HTML. The page names the runtime it
+// loads, by its content on a production server, so a stored page would
+// keep a returning visitor on the runtime of an earlier deploy.
 func renderShell(w http.ResponseWriter, lp *LiveProgram) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -247,30 +242,23 @@ func renderShell(w http.ResponseWriter, lp *LiveProgram) {
 	// one layer down, for the readers that never look at the markup:
 	// crawlers, proxies, and anything doing content negotiation.
 	w.Header().Set("Content-Language", currentLocale())
-	_, _ = fmt.Fprintf(w, pageHTML, currentLocale(), lp.Title(), BootFailureHead(lp.DevMode()))
+	_, _ = io.WriteString(w, shellHTML(currentLocale(), lp.Title(), lp.DevMode()))
 }
 
-// programETag returns the strong ETag value for a program.json payload.
-// First 16 hex chars of the sha256: plenty of collision space for a
-// single app's deploy history. Cached on the LiveProgram itself
-// (computed once per program swap, not per request).
-func programETag(body []byte) string {
-	sum := sha256.Sum256(body)
-	const hex = "0123456789abcdef"
-	out := make([]byte, 16)
-	for i := 0; i < 8; i++ {
-		out[i*2] = hex[sum[i]>>4]
-		out[i*2+1] = hex[sum[i]&0x0f]
-	}
-	return string(out)
+// shellHTML fills pageHTML. The runtime URL is the one this server
+// serves (runtimeScriptURL): the dev build's in `mar dev`, the production
+// build's in a binary from `mar build`.
+func shellHTML(lang, title string, dev bool) string {
+	return fmt.Sprintf(pageHTML, lang, title, BootFailureHead(dev), runtimeScriptURL())
 }
 
 // HTML page template. Loads the runtime, then the AST, then runs `main`.
 // Asset paths are stable (`/_mar/...`) so hot-reload's SSE channel sits
 // alongside them without colliding with user routes.
 //
-// Three `%s` substitutions: <html lang>, <title>, and the boot failure
-// screen (BootFailureHead), which has to precede everything that can fail.
+// Four substitutions: <html lang>, <title>, the boot failure screen
+// (BootFailureHead), which has to precede everything that can fail, and the
+// runtime's URL, used twice by index (`%[4]s`), last in the page.
 //
 // Cold-start optimization: kick off program.json's download as soon
 // as the head parses, in parallel with runtime.js. Effective wait
@@ -523,12 +511,12 @@ const pageHTML = `<!doctype html>
     .mar-boot-loading { animation-delay: 0s; }
   }
 </style>
-<script src="/_mar/runtime.js"></script>
+<script src="%[4]s"></script>
 <script>
 window.addEventListener('DOMContentLoaded', function () {
   // marBootstrap missing means runtime.js did not run; __marWhenRuntime
   // fetches it once more, then shows the failure screen.
-  window.__marWhenRuntime('marBootstrap', '/_mar/runtime.js', function () {
+  window.__marWhenRuntime('marBootstrap', '%[4]s', function () {
     try { marBootstrap(); } catch (e) { window.__marBootFailed(e); }
   });
 });
@@ -546,8 +534,9 @@ window.addEventListener('DOMContentLoaded', function () {
 //   - frontend-only (HasFrontend, !HasAPI): "/" serves the HTML shell;
 //     "/_mar/*" serves the JS runtime, program JSON, and SSE channel.
 //   - backend-only  (!HasFrontend, HasAPI): services mount at the verb +
-//     path they were declared with; no "/_mar/*" handlers (only the SSE
-//     channel for the dev banner). Use case: pure JSON API server.
+//     path they were declared with. Under "/_mar/*" only the SSE channel
+//     for the dev banner, and the admin panel with the runtime its page
+//     loads. Use case: pure JSON API server.
 //   - fullstack     (HasFrontend, HasAPI):  a request first tries the
 //     service routes (their declared verb + path); a miss serves the HTML
 //     shell. "/_mar/*" serves assets.
@@ -562,6 +551,69 @@ window.addEventListener('DOMContentLoaded', function () {
 // polling opener would race against a stale `mar dev` already on the
 // port and launch a tab pointing at the wrong instance.
 func ServeLive(port int, lp *LiveProgram, hub *ReloadHub, onReady func()) error {
+	handler, err := newServerHandler(lp, hub)
+	if err != nil {
+		return err
+	}
+	hasFrontend := lp.HasFrontend()
+	hasAPI := lp.HasAPI()
+
+	addr := fmt.Sprintf(":%d", port)
+	// Bind FIRST: before any side effect that assumes the server
+	// will run. If the port is already in use, returning early here
+	// keeps the banner from printing, the Bonjour record from being
+	// advertised, and (crucially) the onReady callback, which the
+	// CLI uses to open the browser: from firing. Without this
+	// ordering, a stale `mar dev` on the same port would steal the
+	// browser tab launch even when the new instance refuses to boot.
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	// Advertise on the LAN via mDNS whenever the server has an HTTP
+	// API to talk to (frontend or fullstack). Native iOS clients
+	// browse for `_mar._tcp` and auto-connect: no manual baseURL
+	// configuration on the same network. The instance name is not
+	// surfaced in the banner: `.local` resolution is unreliable across
+	// OSes, so we let it stay an iOS-discovery-only mechanism.
+	if hasAPI || hasFrontend {
+		_, stop := publishBonjour(lp.AppName(), port)
+		defer stop()
+	}
+	// mailToStdout is true when Auth.config is wired but SMTP isn't:
+	// auth.Send routes those emails to stdout. The banner surfaces
+	// this so the first sign-in attempt isn't a surprise log dump.
+	// Mirrors the skip logic in maybeVerifySMTP (Host or Password
+	// empty → stdout sink).
+	smtpCfg := SMTP()
+	mailToStdout := runtime.CurrentAuth() != nil && AuthSecret() != "" &&
+		(smtpCfg.Host == "" || smtpCfg.Password == "")
+	printBanner(addr, hub, lp.AppName(), mailToStdout, runtime.CurrentDBPath() != "")
+	noteServerBooted()
+	if onReady != nil {
+		onReady()
+	}
+	// Wrap in an *http.Server with timeouts rather than the bare
+	// http.Serve, so a slow client can't hold a connection (and its
+	// goroutine) open indefinitely: Slowloris and slow-body attacks
+	// (security-audit-2026-07-15.md #3). ReadHeaderTimeout is the key
+	// Slowloris defense. WriteTimeout bounds a slow-reading client; the
+	// live-reload SSE stream clears its own write deadline so it survives
+	// (see ServeReload). IdleTimeout reclaims idle keep-alive connections.
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	return srv.Serve(ln)
+}
+
+// newServerHandler checks the boot preconditions (mail, SMTP) and builds
+// every route ServeLive serves, wrapped in the middleware every response
+// goes through. Nothing here binds a port or announces anything.
+func newServerHandler(lp *LiveProgram, hub *ReloadHub) (http.Handler, error) {
 	mux := http.NewServeMux()
 
 	hasFrontend := lp.HasFrontend()
@@ -598,12 +650,12 @@ func ServeLive(port int, lp *LiveProgram, hub *ReloadHub, onReady func()) error 
 	// motivated this, since an admin-only project needs no Auth.config
 	// and so slipped past every check below.
 	if err := guardMailSink(); err != nil {
-		return err
+		return nil, err
 	}
 
 	if runtime.CurrentAuth() != nil && AuthSecret() != "" {
 		if err := maybeVerifySMTP(); err != nil {
-			return err
+			return nil, err
 		}
 		mountAuthHandlers(mux)
 	}
@@ -621,35 +673,19 @@ func ServeLive(port int, lp *LiveProgram, hub *ReloadHub, onReady func()) error 
 	// ...and only when the app has a database. A frontend-only app
 	// (App.frontend) has no SQLite db in dev, so the admin panel, which
 	// reads/writes _mar_admins, has nothing to run against; skip it.
-	if AuthSecret() != "" && runtime.CurrentDBPath() != "" {
+	adminPanel := AuthSecret() != "" && runtime.CurrentDBPath() != ""
+	if adminPanel {
 		mountAdminHandlers(mux)
 	}
 
+	// The runtime, for every page this server serves: the app's own and
+	// the admin panel's, which a backend-only app has too.
+	if hasFrontend || adminPanel {
+		mountRuntime(mux)
+	}
+
 	if hasFrontend {
-		mux.HandleFunc("/_mar/runtime.js", handleRuntimeJS)
-		mux.HandleFunc("/_mar/program.json", withCompression(func(w http.ResponseWriter, r *http.Request) {
-			// `no-cache` (not `no-store`) so the browser CAN cache the
-			// response, but must revalidate with the strong ETag on
-			// every request. Two reasons we don\'t use `no-store`:
-			//
-			// 1. Safari\'s preload-matcher refuses to reuse a preload
-			//    entry whose response declared `no-store`. Result: the
-			//    `<link rel="preload">` in renderShell is wasted, the
-			//    runtime\'s `fetch()` issues a second network round-trip,
-			//    and the console fires the "preloaded but not used"
-			//    warning. Chrome silently tolerates this; Safari is
-			//    strict.
-			//
-			// 2. We already have ETag-based revalidation
-			//    (serveProgramJSON returns 304 when If-None-Match
-			//    matches), which is the canonical way to express
-			//    "cache OK but always check freshness". `no-store`
-			//    forbids caching entirely, which would render the
-			//    ETag plumbing pointless and double the bandwidth
-			//    on every hot-reload tick.
-			w.Header().Set("Cache-Control", "no-cache")
-			serveProgramJSON(lp)(w, r)
-		}))
+		mux.HandleFunc("/_mar/program.json", serveProgramJSON(lp))
 
 		// PWA: Web App Manifest + icons, generated from the project's
 		// `pwa` block (defaults applied when absent). Always served for
@@ -728,42 +764,7 @@ func ServeLive(port int, lp *LiveProgram, hub *ReloadHub, onReady func()) error 
 		})))
 	}
 
-	addr := fmt.Sprintf(":%d", port)
-	// Bind FIRST: before any side effect that assumes the server
-	// will run. If the port is already in use, returning early here
-	// keeps the banner from printing, the Bonjour record from being
-	// advertised, and (crucially) the onReady callback, which the
-	// CLI uses to open the browser: from firing. Without this
-	// ordering, a stale `mar dev` on the same port would steal the
-	// browser tab launch even when the new instance refuses to boot.
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	// Advertise on the LAN via mDNS whenever the server has an HTTP
-	// API to talk to (frontend or fullstack). Native iOS clients
-	// browse for `_mar._tcp` and auto-connect: no manual baseURL
-	// configuration on the same network. The instance name is not
-	// surfaced in the banner: `.local` resolution is unreliable across
-	// OSes, so we let it stay an iOS-discovery-only mechanism.
-	if hasAPI || hasFrontend {
-		_, stop := publishBonjour(lp.AppName(), port)
-		defer stop()
-	}
-	// mailToStdout is true when Auth.config is wired but SMTP isn't:
-	// auth.Send routes those emails to stdout. The banner surfaces
-	// this so the first sign-in attempt isn't a surprise log dump.
-	// Mirrors the skip logic in maybeVerifySMTP (Host or Password
-	// empty → stdout sink).
-	smtpCfg := SMTP()
-	mailToStdout := runtime.CurrentAuth() != nil && AuthSecret() != "" &&
-		(smtpCfg.Host == "" || smtpCfg.Password == "")
-	printBanner(addr, hub, lp.AppName(), mailToStdout, runtime.CurrentDBPath() != "")
-	noteServerBooted()
-	if onReady != nil {
-		onReady()
-	}
-	// Wrap mux with two layers:
+	// Two layers around the mux:
 	//   1. adminInstrument: captures every request (method, path,
 	//      status, duration, user email) into the in-memory ring
 	//      buffer powering the admin panel's "recent requests"
@@ -781,19 +782,5 @@ func ServeLive(port int, lp *LiveProgram, hub *ReloadHub, onReady func()) error 
 	// chain (handler, version headers, instrumentation) becomes a clean
 	// 500 with the stack logged server-side, never a dropped connection
 	// or a stack trace leaked toward the client.
-	// Wrap in an *http.Server with timeouts rather than the bare
-	// http.Serve, so a slow client can't hold a connection (and its
-	// goroutine) open indefinitely: Slowloris and slow-body attacks
-	// (security-audit-2026-07-15.md #3). ReadHeaderTimeout is the key
-	// Slowloris defense. WriteTimeout bounds a slow-reading client; the
-	// live-reload SSE stream clears its own write deadline so it survives
-	// (see ServeReload). IdleTimeout reclaims idle keep-alive connections.
-	srv := &http.Server{
-		Handler:           recoverPanic(withVersionHeaders(lp, adminInstrument(mux))),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-	return srv.Serve(ln)
+	return recoverPanic(withVersionHeaders(lp, adminInstrument(mux))), nil
 }

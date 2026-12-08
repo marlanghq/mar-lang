@@ -24,11 +24,11 @@ func TestWithVersionHeaders_setsBothWhenAvailable(t *testing.T) {
 	t.Cleanup(func() { SetAdminBuildInfo("") })
 
 	lp := &LiveProgram{}
-	// Simulate a successful Update having populated programHash.
+	// Simulate a successful Update having installed a program.
 	// We can't call Update directly (it requires modules), so we
-	// poke the field via a small helper: programHash is the
-	// internal name; the public-facing read is ProgramHash().
-	lp.programHash = "deadbeefcafebabe"
+	// poke the field: prog is the internal name; the public-facing
+	// read is ProgramHash().
+	lp.prog = &servedBody{hash: "deadbeefcafebabe"}
 
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -86,7 +86,7 @@ func TestWithVersionHeaders_setsBeforeInnerWrites(t *testing.T) {
 	t.Cleanup(func() { SetAdminBuildInfo("") })
 
 	lp := &LiveProgram{}
-	lp.programHash = "abc123"
+	lp.prog = &servedBody{hash: "abc123"}
 
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Inner handler writes immediately, would lose any
@@ -131,7 +131,7 @@ func TestLiveProgram_ProgramHash_updatedByUpdate(t *testing.T) {
 	if got := lp.ProgramHash(); got != "" {
 		t.Errorf("fresh LiveProgram should have empty hash; got %q", got)
 	}
-	lp.programHash = "feedface"
+	lp.prog = &servedBody{hash: "feedface"}
 	if got := lp.ProgramHash(); got != "feedface" {
 		t.Errorf("ProgramHash() = %q, want %q", got, "feedface")
 	}

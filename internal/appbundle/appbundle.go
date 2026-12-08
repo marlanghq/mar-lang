@@ -7,7 +7,7 @@
 // Layout of a built executable:
 //
 //	[ runtime stub bytes      ]   ← cmd/mar-runtime cross-compiled
-//	[ ZIP payload bytes       ]   ← project files + mar.json + assets
+//	[ ZIP payload bytes       ]   ← project files + mar.json + assets + web runtime
 //	[ footer (magic, offsets) ]   ← MARBNDL1 + stubSize + payloadSize
 package appbundle
 
@@ -33,6 +33,12 @@ const (
 	// Static assets from the project's public/ folder, so a deployed
 	// self-contained binary serves them the same as `mar dev` does.
 	assetDir = "public/"
+	// The production web runtime, minified by `mar build` (the minifier
+	// is linked into mar, not into the stub), and the hash of the
+	// runtime.js source it was made from, which the stub checks against
+	// its own (jsserve.SetProductionRuntime).
+	webRuntimeFile       = "web/runtime.js"
+	webRuntimeSourceFile = "web/runtime.source"
 
 	// Footer marker so we can detect a stamped binary at startup.
 	footerMagic = "MARBNDL2"
@@ -46,16 +52,20 @@ var fixedTimestamp = time.Unix(0, 0).UTC()
 // (path -> bytes) keyed by their original path relative to the project
 // root, plus mar.json bytes for runtime config.
 type Bundle struct {
-	ManifestJSON []byte
-	Sources      map[string][]byte // relative path -> .mar source bytes
-	Assets       map[string][]byte // public/-relative path -> file bytes
+	ManifestJSON     []byte
+	Sources          map[string][]byte // relative path -> .mar source bytes
+	Assets           map[string][]byte // public/-relative path -> file bytes
+	WebRuntime       []byte            // production runtime.js; empty in a payload without one
+	WebRuntimeSource string            // hash of the runtime.js source WebRuntime was made from
 }
 
 // BuildInput collects everything BuildPayload needs to produce the ZIP.
 type BuildInput struct {
-	ManifestJSON []byte            // raw mar.json bytes
-	Sources      map[string][]byte // relative path -> .mar source bytes
-	Assets       map[string][]byte // public/-relative path -> file bytes (may be empty)
+	ManifestJSON     []byte            // raw mar.json bytes
+	Sources          map[string][]byte // relative path -> .mar source bytes
+	Assets           map[string][]byte // public/-relative path -> file bytes (may be empty)
+	WebRuntime       []byte            // production runtime.js (may be empty)
+	WebRuntimeSource string            // hash of the runtime.js source WebRuntime was made from
 }
 
 // BuildPayload zips a project source tree + mar.json into the byte
@@ -94,6 +104,14 @@ func BuildPayload(input BuildInput) ([]byte, error) {
 	slices.Sort(assetNames)
 	for _, name := range assetNames {
 		if err := addZipFile(w, assetDir+name, input.Assets[name]); err != nil {
+			return nil, err
+		}
+	}
+	if len(input.WebRuntime) > 0 {
+		if err := addZipFile(w, webRuntimeFile, input.WebRuntime); err != nil {
+			return nil, err
+		}
+		if err := addZipFile(w, webRuntimeSourceFile, []byte(input.WebRuntimeSource)); err != nil {
 			return nil, err
 		}
 	}
@@ -191,10 +209,10 @@ func LoadReaderAt(r io.ReaderAt, size int64) (*Bundle, error) {
 //
 // Each entry name is validated by safeBundleEntryName before any
 // further processing. A bundle produced by BuildPayload only ever
-// contains "mar.json" or "src/<rel>" entries with clean relative
-// paths; anything outside that shape (path traversal, absolute
-// paths, alternate separators, or entries other than the manifest
-// and the source tree) signals a tampered payload and is rejected
+// contains "mar.json", the two "web/" runtime entries, and "src/<rel>"
+// or "public/<rel>" entries with clean relative paths; anything outside
+// that shape (path traversal, absolute paths, alternate separators, or
+// any other entry) signals a tampered payload and is rejected
 // hard rather than silently ignored. This blocks zip-slip even if
 // the consumer (ExtractToDir, callers reading Sources directly) is
 // less paranoid downstream.
@@ -221,10 +239,14 @@ func parsePayload(payload []byte) (*Bundle, error) {
 		case strings.HasPrefix(file.Name, assetDir):
 			rel := strings.TrimPrefix(file.Name, assetDir)
 			bundle.Assets[rel] = data
+		case file.Name == webRuntimeFile:
+			bundle.WebRuntime = data
+		case file.Name == webRuntimeSourceFile:
+			bundle.WebRuntimeSource = string(data)
 		default:
 			// safeBundleEntryName already constrained the name to
-			// either manifestFile or sourceDir + clean rel: any
-			// path that reaches this branch is a bug in that helper.
+			// one of the shapes above: any path that reaches this
+			// branch is a bug in that helper.
 			return nil, fmt.Errorf("appbundle: unexpected entry %q (bug: name passed validation but matched no known shape)", file.Name)
 		}
 	}
@@ -244,7 +266,8 @@ func parsePayload(payload []byte) (*Bundle, error) {
 // collapses the ".." segments.
 //
 // Rules:
-//   - Name must be exactly "mar.json" OR have the "src/" or "public/" prefix.
+//   - Name must be exactly "mar.json", "web/runtime.js" or
+//     "web/runtime.source", OR have the "src/" or "public/" prefix.
 //   - No backslashes (ZIP spec uses "/" only; a "\" suggests either
 //     a malformed archive or a deliberate attempt to slip past path
 //     parsers).
@@ -271,7 +294,7 @@ func safeBundleEntryName(name string) error {
 			return fmt.Errorf("unsafe path segment %q", seg)
 		}
 	}
-	if name == manifestFile {
+	if name == manifestFile || name == webRuntimeFile || name == webRuntimeSourceFile {
 		return nil
 	}
 	if strings.HasPrefix(name, sourceDir) {
@@ -288,7 +311,8 @@ func safeBundleEntryName(name string) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("entry is not %q, nor under %q or %q", manifestFile, sourceDir, assetDir)
+	return fmt.Errorf("entry is not %q, %q or %q, nor under %q or %q",
+		manifestFile, webRuntimeFile, webRuntimeSourceFile, sourceDir, assetDir)
 }
 
 // ErrNoBundle is returned by Load* when the binary doesn't carry a

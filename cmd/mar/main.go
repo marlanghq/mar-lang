@@ -104,7 +104,8 @@ func shouldOpenBrowser(noOpen bool) bool {
 //   - App.frontend → static dist/ (HTML + JS + program.json).
 //   - App.backend / App.fullstack → self-contained executable embedding
 //     the cross-compiled mar-runtime stub for `target` plus a ZIP of
-//     the project sources. Default target is the host OS/arch.
+//     the project sources and the production runtime.js. Default target
+//     is the host OS/arch.
 func runBuild(args []string) int {
 	entry := "."
 	target := ""
@@ -602,8 +603,9 @@ func buildUsage() string {
 		hdr("For App.backend / App.fullstack projects:") + "\n" +
 		"  Writes a self-contained executable to " + path("<dir>/<projectName>") + " by\n" +
 		"  concatenating the cross-compiled mar-runtime stub for " + name("<target>") + " with\n" +
-		"  a ZIP payload of the project sources + " + path("mar.json") + ". The resulting\n" +
-		"  binary needs no mar toolchain on the deploy host, just run it.\n" +
+		"  a ZIP payload of the project sources + " + path("mar.json") + " + the minified\n" +
+		"  " + path("runtime.js") + ". The resulting binary needs no mar toolchain on the\n" +
+		"  deploy host, just run it.\n" +
 		"\n" +
 		hdr("For --target ios:") + "\n" +
 		"  Generates a disposable Xcode project under " + path("<dir>/<AppName>/") + ". The\n" +

@@ -105,6 +105,17 @@ native symbol sets, not `image`.
 - **Frontend deploys ship a `_headers` file** (`internal/scaffold/build.go`)
   with `Cache-Control: no-cache` so Cloudflare Pages revalidates instead
   of serving a stale bundle after a redeploy.
+- **A server binary serves the production runtime.js, not the dev one.**
+  `mar build` minifies it (`RuntimeJSProduction`, the same build a static
+  `dist/` ships) and carries it in the app bundle (`internal/appbundle`,
+  `web/runtime.js`), because esbuild is linked into `mar` and not into the
+  stubs. The binary serves it at `/_mar/runtime.<content hash>.js`, cached
+  for a year as immutable; the page naming it is `no-store`, and
+  `program.json` is `no-cache` with an ETag. The binary refuses to boot
+  when that runtime was made from a different runtime.js than the stub
+  embeds, so after editing runtime.js run `make stubs` before testing a
+  built binary. `mar dev` still serves the dev build at `/_mar/runtime.js`
+  with `no-store`.
 - **PWA is web-target infra, generated from `mar.json`'s `pwa` block.**
   `internal/pwa` builds the Web App Manifest + icons; `jsserve.SetPWA`
   serves them at `/_mar/manifest.json` + `/_mar/icon-*.png` in dev, and

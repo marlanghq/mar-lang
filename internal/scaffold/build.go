@@ -597,9 +597,9 @@ func copyPublicDir(src, distDir string) (int, error) {
 
 // buildServerExecutable produces a self-contained executable: a
 // pre-built mar-runtime stub for `target` concatenated with a ZIP
-// payload of the project sources + mar.json. The resulting binary
-// extracts its own payload at startup, so no mar toolchain is needed
-// on the deploy host.
+// payload of the project sources + mar.json + the production web
+// runtime. The resulting binary extracts its own payload at startup,
+// so no mar toolchain is needed on the deploy host.
 func buildServerExecutable(projectDir, distDir, target string, bc *buildCtx) error {
 	stubBytes, err := stubs.Get(target)
 	if err != nil {
@@ -624,10 +624,22 @@ func buildServerExecutable(projectDir, distDir, target string, bc *buildCtx) err
 		return err
 	}
 
+	// The runtime the server hands to browsers: the same production
+	// build a static dist/ ships (buildFrontendDist). It is made here
+	// because the minifier is linked into mar and not into the stub,
+	// where it would add about 4 MB to every server binary. A
+	// backend-only app carries it too, for the admin panel's page.
+	webRuntime, err := jsserve.RuntimeJSProduction()
+	if err != nil {
+		return err
+	}
+
 	payload, err := appbundle.BuildPayload(appbundle.BuildInput{
-		ManifestJSON: manifestJSON,
-		Sources:      sources,
-		Assets:       assets,
+		ManifestJSON:     manifestJSON,
+		Sources:          sources,
+		Assets:           assets,
+		WebRuntime:       []byte(webRuntime),
+		WebRuntimeSource: jsserve.RuntimeSourceHash(),
 	})
 	if err != nil {
 		return err

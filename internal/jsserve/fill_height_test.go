@@ -2,7 +2,7 @@ package jsserve
 
 import (
 	"encoding/json"
-	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -61,7 +61,7 @@ func TestHeightFillTakesWhatTheContainerGivesInChrome(t *testing.T) {
 			http.NotFound(w, r)
 		default:
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = fmt.Fprintf(w, pageHTML, "en", "Fill", BootFailureHead(false))
+			_, _ = io.WriteString(w, shellHTML("en", "Fill", false))
 		}
 	}))
 	defer srv.Close()

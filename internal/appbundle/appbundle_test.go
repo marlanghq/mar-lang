@@ -61,6 +61,8 @@ func TestSafeBundleEntryName_Rejects(t *testing.T) {
 		{"src/", "missing rel"},
 		{"random.bin", "neither manifest nor src/"},
 		{"./mar.json", "dot prefix"},
+		{"web/other.js", "a web/ entry other than the runtime's two"},
+		{"web/", "bare web/"},
 	}
 	for _, c := range bad {
 		t.Run(c.why, func(t *testing.T) {
@@ -78,6 +80,8 @@ func TestSafeBundleEntryName_Accepts(t *testing.T) {
 		"src/Main.mar",
 		"src/Frontend/SignIn.mar",
 		"src/deep/nested/Module.mar",
+		"web/runtime.js",
+		"web/runtime.source",
 	}
 	for _, name := range good {
 		t.Run(name, func(t *testing.T) {
@@ -292,5 +296,35 @@ func TestAssets_Roundtrip(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(destDir, "public", "img", "hero.jpg")); err != nil {
 		t.Errorf("expected public/img/hero.jpg after extract: %v", err)
+	}
+}
+
+// The production web runtime `mar build` makes rides in the payload with the
+// hash of the runtime.js it was made from, and comes back out of a stamped
+// executable byte for byte.
+func TestWebRuntime_Roundtrip(t *testing.T) {
+	js := []byte("(function(){'use strict';})();")
+	payload, err := BuildPayload(BuildInput{
+		ManifestJSON:     []byte(`{"name":"rt","locale":"en"}`),
+		Sources:          map[string][]byte{"Main.mar": []byte("main = 1")},
+		WebRuntime:       js,
+		WebRuntimeSource: "abc123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "fake-binary")
+	if err := WriteExecutable([]byte("stub"), payload, outPath); err != nil {
+		t.Fatal(err)
+	}
+	b, err := LoadExecutable(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(b.WebRuntime, js) || b.WebRuntimeSource != "abc123" {
+		t.Errorf("web runtime after roundtrip: %q from %q", b.WebRuntime, b.WebRuntimeSource)
+	}
+	if _, ok := b.Sources["runtime.js"]; ok {
+		t.Error("the web runtime was read back as a project source")
 	}
 }

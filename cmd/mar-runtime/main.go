@@ -282,6 +282,14 @@ func runEmbedded(b *appbundle.Bundle) error {
 			os.Setenv("MAR_LAUNCH_CWD", cwd)
 		}
 	}
+	// The production web runtime `mar build` put in the payload. A
+	// binary from `mar build` always has one; refusing to start without
+	// it, or with one made from another runtime.js, keeps a deployed
+	// server from ever handing browsers the dev build or a runtime it was
+	// not built with.
+	if err := jsserve.SetProductionRuntime(b.WebRuntime, b.WebRuntimeSource); err != nil {
+		return err
+	}
 	tmp, err := os.MkdirTemp("", "mar-runtime-*")
 	if err != nil {
 		return err
@@ -300,7 +308,10 @@ func runEmbedded(b *appbundle.Bundle) error {
 // runFromPath loads the project at `path` (file or directory) and serves
 // it in production mode: no hot-reload, no dev banner, no SSE channel,
 // no time-travel panel in the browser. Configuration (port, database
-// path) comes from mar.json in the project directory.
+// path) comes from mar.json in the project directory. The browser gets
+// the production runtime runEmbedded installed; run on a project folder,
+// where there is none, it gets the runtime.js this binary embeds, the
+// dev build `mar dev` serves.
 func runFromPath(path string) error {
 	entryFile, projectDir, err := resolveEntry(path)
 	if err != nil {
