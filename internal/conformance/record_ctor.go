@@ -1,7 +1,7 @@
 package conformance
 
-// RecordCtors: a record alias's name builds the record, and a bare
-// constructor name means what the module's scope binds it to. The module's
+// RecordCtors checks that a record alias's name builds the record, and that
+// a bare constructor name means what the module's scope binds it to. The module's
 // own declaration comes first, as in Elm; between two imports that both
 // expose the name, the later import's wins.
 //

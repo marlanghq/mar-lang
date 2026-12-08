@@ -1,8 +1,9 @@
 package conformance
 
-// OwnNativeNames: List.sum and List.product over Decimal read natives that
-// take a `number` dictionary (ADR 0045), and the program next to them defines
-// its own `listSumWith` and `listProductWith`. Each name keeps its meaning:
+// OwnNativeNames checks that a native and a program's own function keep
+// apart: List.sum and List.product over Decimal read natives that take a
+// `number` dictionary (ADR 0045), and the program next to them defines its
+// own `listSumWith` and `listProductWith`. Each name keeps its meaning:
 // the builtins answer for the Decimal lists, and the program's two functions
 // are ordinary functions of an Int.
 //

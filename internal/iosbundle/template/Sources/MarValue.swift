@@ -391,42 +391,42 @@ struct MarView {
     }
 }
 
-extension MarView {
-    /// What a view's `width` and `height` attrs ask for, read by the web's
-    /// rule (applyLayoutAttrs and readLengthAttr in runtime.js): the first
-    /// attr of each name decides. `fill` takes the room the container offers
-    /// on that axis; `chars N` makes the view N times as wide as a "0" of
-    /// its font and `lines N` N lines of its font tall, CSS's `ch` and `lh`.
-    /// A negative count is no size, as CSS drops a negative width.
-    struct Sizing: Equatable {
-        enum Width: Equatable { case fill, chars(Int) }
-        enum Height: Equatable { case fill, lines(Int) }
-        var width: Width?
-        var height: Height?
+/// What a view's `width` and `height` attrs ask for, read by the web's
+/// rule (applyLayoutAttrs and readLengthAttr in runtime.js): the first
+/// attr of each name decides. `fill` takes the room the container offers
+/// on that axis; `chars N` makes the view N times as wide as a "0" of
+/// its font and `lines N` N lines of its font tall, CSS's `ch` and `lh`.
+/// A negative count is no size, as CSS drops a negative width.
+struct MarSizing: Equatable {
+    enum Width: Equatable { case fill, chars(Int) }
+    enum Height: Equatable { case fill, lines(Int) }
+    var width: Width?
+    var height: Height?
 
-        /// The axes on which the view has a box of its own to fill: one it
-        /// counts (`chars`, `lines`), or one it fills where its container
-        /// gives that axis (`widthGiven`, `heightGiven`; ADR 0044 for the
-        /// height). A view whose chrome is drawn around its content, a
-        /// button, stretches that content over these axes, so the chrome is
-        /// as large as the box, as the web's <button> is.
-        func box(widthGiven: Bool, heightGiven: Bool) -> (width: Bool, height: Bool) {
-            let width: Bool
-            switch self.width {
-            case .chars?: width = true
-            case .fill?: width = widthGiven
-            case nil: width = false
-            }
-            let height: Bool
-            switch self.height {
-            case .lines?: height = true
-            case .fill?: height = heightGiven
-            case nil: height = false
-            }
-            return (width, height)
+    /// The axes on which the view has a box of its own to fill: one it
+    /// counts (`chars`, `lines`), or one it fills where its container
+    /// gives that axis (`widthGiven`, `heightGiven`; ADR 0044 for the
+    /// height). A view whose chrome is drawn around its content, a
+    /// button, stretches that content over these axes, so the chrome is
+    /// as large as the box, as the web's <button> is.
+    func box(widthGiven: Bool, heightGiven: Bool) -> (width: Bool, height: Bool) {
+        let width: Bool
+        switch self.width {
+        case .chars?: width = true
+        case .fill?: width = widthGiven
+        case nil: width = false
         }
+        let height: Bool
+        switch self.height {
+        case .lines?: height = true
+        case .fill?: height = heightGiven
+        case nil: height = false
+        }
+        return (width, height)
     }
+}
 
+extension MarView {
     /// The views that size themselves, which the web's applyLayoutAttrs
     /// leaves to their own pipelines: a field's or a picker's `chars` is a
     /// cap on its width and a text area's `lines` its rows (applySizing),
@@ -435,8 +435,8 @@ extension MarView {
     static let sizesItself: Set<String> = ["image", "textField", "textArea", "picker", "datePicker"]
 
     /// The view's layout size, by the rule above.
-    var sizing: Sizing {
-        var sizing = Sizing()
+    var sizing: MarSizing {
+        var sizing = MarSizing()
         if let (unit, amount) = lengthAttr("width") {
             switch unit {
             case "fill": sizing.width = .fill

@@ -140,17 +140,13 @@ func TestThePhoneDatePickerKeepsThePickedDay(t *testing.T) {
 // DatePicker, and crosses the day through pickerDate and pickedDay, the
 // functions the driver tests above.
 func TestThePhoneDatePickerViewWiresTheTestedFunctions(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join("template", "Sources", "MarRenderer.swift"))
+	src, err := os.ReadFile(filepath.Join("template", "Sources", "MarRendererInputs.swift"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := strings.Index(string(src), "private struct MarUIDatePicker")
-	if start < 0 {
-		t.Fatal("MarUIDatePicker not found in MarRenderer.swift")
-	}
-	body := string(src[start:])
-	if end := strings.Index(body[1:], "\nprivate "); end > 0 {
-		body = body[:end+1]
+	body, ok := swiftStructBody(string(src), "MarUIDatePicker")
+	if !ok {
+		t.Fatal("MarUIDatePicker not found in MarRendererInputs.swift")
 	}
 	for _, want := range []string{
 		"let tz = MarCivil.pickerZone()",

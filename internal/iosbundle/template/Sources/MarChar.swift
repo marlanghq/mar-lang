@@ -241,7 +241,6 @@ enum MarChar {
     }
 }
 
-
 /// The whitespace String.trim removes and String.toInt and Decimal.fromString
 /// read past at either end of their text: ECMAScript's WhiteSpace and
 /// LineTerminator, which is what JavaScript's String.prototype.trim strips and

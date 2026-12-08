@@ -112,8 +112,8 @@ func TestThePhoneImageViewWiresTheTestedFunction(t *testing.T) {
 		"natural = (Double(own.width), Double(own.height))",
 		"MarBuiltins.imageBox(",
 		"natural: natural,",
-		"available: proposal.width.map { Double($0) },",
-		"availableHeight: proposal.height.map { Double($0) })",
+		"fills: (fillsWidth, fillsHeight),",
+		"offered: (proposal.width.map { Double($0) }, proposal.height.map { Double($0) }))",
 		".frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)",
 	} {
 		if !strings.Contains(body, want) {

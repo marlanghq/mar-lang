@@ -21,7 +21,7 @@ import (
 //
 // The view kinds come from runtime.js, so a kind the web learns to disable is
 // held to the phone without this test being edited. The SwiftUI side is read
-// from MarRenderer.swift: the renderer imports SwiftUI, which the Swift core
+// from MarRenderer.swift and MarRendererInputs.swift: the renderer imports SwiftUI, which the Swift core
 // tests do not compile, so the modifier is checked where the view is built,
 // either in the tag's case or in the view struct the case hands it to.
 func TestEveryViewTheWebDisablesIsDisabledOnIOS(t *testing.T) {
@@ -39,6 +39,11 @@ func TestEveryViewTheWebDisablesIsDisabledOnIOS(t *testing.T) {
 		t.Fatal(err)
 	}
 	renderer := string(src)
+	// The text, picker and date inputs live in a file of their own.
+	inputs, err := os.ReadFile(filepath.Join("template", "Sources", "MarRendererInputs.swift"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	tags := make([]string, 0, len(web))
 	for tag := range web {
 		tags = append(tags, tag)
@@ -60,7 +65,10 @@ func TestEveryViewTheWebDisablesIsDisabledOnIOS(t *testing.T) {
 		}
 		structBody, ok := swiftStructBody(renderer, m[1])
 		if !ok {
-			t.Errorf("%s: the case renders %s, which is not in MarRenderer.swift", tag, m[1])
+			structBody, ok = swiftStructBody(string(inputs), m[1])
+		}
+		if !ok {
+			t.Errorf("%s: the case renders %s, which is not in MarRenderer.swift nor MarRendererInputs.swift", tag, m[1])
 			continue
 		}
 		if !strings.Contains(structBody, ".disabled(isDisabled(view))") {

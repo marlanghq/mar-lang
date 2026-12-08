@@ -31,7 +31,7 @@ func (p TaskProgram) Check(who, out string) []string {
 // answers wrong shows its own answer.
 var TaskPrograms = []TaskProgram{Sugar, RecordCtors, OwnNativeNames}
 
-// Sugar: `pattern <- task` in a `let` is Task.andThen. The bindings after it
+// Sugar checks that `pattern <- task` in a `let` is Task.andThen. The bindings after it
 // and the body are the function the produced value is handed to. The cases
 // bind a name, a tuple, `_` and a record, keep a binding before the first
 // `<-` and a number-polymorphic one after it, nest a `<-` inside the right

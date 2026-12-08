@@ -807,7 +807,7 @@ enum MarJSONCodec {
 struct WireOrder {
     private var count = 0
     private var first: MarValue?
-    private var shape = Shape()
+    private var shape = WireOrderShape()
 
     /// Whether `v` keeps the items seen so far one orderable shape.
     mutating func add(_ v: MarValue) -> Bool {
@@ -825,35 +825,35 @@ struct WireOrder {
         }
         return shape.fit(v)
     }
+}
 
-    /// A shape learned from the items as they arrive. A list's positions are
-    /// as many as its longest item has shown so far.
-    private struct Shape {
-        enum Kind { case open, int, decimal, string, char, list }
-        var kind = Kind.open
-        var at: [Shape] = []
+/// A shape learned from the items as they arrive. A list's positions are
+/// as many as its longest item has shown so far.
+private struct WireOrderShape {
+    enum Kind { case open, int, decimal, string, char, list }
+    var kind = Kind.open
+    var at: [WireOrderShape] = []
 
-        mutating func fit(_ v: MarValue) -> Bool {
-            switch v {
-            case .int: return leaf(.int)
-            case .decimal: return leaf(.decimal)
-            case .string: return leaf(.string)
-            case .char: return leaf(.char)
-            case .list(let xs):
-                guard leaf(.list) else { return false }
-                while at.count < xs.count { at.append(Shape()) }
-                for (i, x) in xs.enumerated() where !at[i].fit(x) {
-                    return false
-                }
-                return true
-            default:
+    mutating func fit(_ v: MarValue) -> Bool {
+        switch v {
+        case .int: return leaf(.int)
+        case .decimal: return leaf(.decimal)
+        case .string: return leaf(.string)
+        case .char: return leaf(.char)
+        case .list(let xs):
+            guard leaf(.list) else { return false }
+            while at.count < xs.count { at.append(WireOrderShape()) }
+            for (i, x) in xs.enumerated() where !at[i].fit(x) {
                 return false
             }
+            return true
+        default:
+            return false
         }
+    }
 
-        private mutating func leaf(_ k: Kind) -> Bool {
-            if kind == .open { kind = k }
-            return kind == k
-        }
+    private mutating func leaf(_ k: Kind) -> Bool {
+        if kind == .open { kind = k }
+        return kind == k
     }
 }

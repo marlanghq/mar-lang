@@ -231,10 +231,8 @@ if args.count >= 3, args[1] == "--image-box" {
         let box = MarBuiltins.imageBox(
             declared: sw == 0 && sh == 0 ? nil : (sw, sh),
             natural: nw == 0 && nh == 0 ? nil : (nw, nh),
-            fillsWidth: f[4].contains("w"),
-            fillsHeight: f[4].contains("h"),
-            available: f[5] == "-" ? nil : Double(f[5]),
-            availableHeight: f[6] == "-" ? nil : Double(f[6]))
+            fills: (f[4].contains("w"), f[4].contains("h")),
+            offered: (f[5] == "-" ? nil : Double(f[5]), f[6] == "-" ? nil : Double(f[6])))
         print("\(box.w) \(box.h)")
     }
     exit(0)

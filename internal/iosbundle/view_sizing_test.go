@@ -396,10 +396,14 @@ func TestThePhoneRendererLaysOutTheSizing(t *testing.T) {
 			t.Errorf("%s does not read %s, the first attr of its axis, as the web does", fn.name, fn.reads)
 		}
 	}
+	inputsSrc, err := os.ReadFile(filepath.Join("template", "Sources", "MarRendererInputs.swift"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"MarUIPicker", "MarUIDatePicker", "MarUITextField", "MarUITextArea"} {
-		body, ok := swiftStructBody(renderer, name)
+		body, ok := swiftStructBody(string(inputsSrc), name)
 		if !ok {
-			t.Fatalf("%s not found in MarRenderer.swift", name)
+			t.Fatalf("%s not found in MarRendererInputs.swift", name)
 		}
 		if !strings.Contains(body, ".frame(maxWidth: widthInPoints(view))") {
 			t.Errorf("%s does not cap its width by `width (chars N)`, as the web's applySizing does", name)

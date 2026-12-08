@@ -1,8 +1,9 @@
 // mar JS runtime. Interprets a mar AST in the browser and runs an MVU loop.
 //
 // Loaded into a page along with the program AST and the entry point. The
-// runtime evaluates the program until it produces a special "mountApp"
-// effect, then takes over and runs the init/update/view loop with real DOM.
+// runtime evaluates the program until it produces the "mountPages" effect
+// (App.frontend, App.fullstack), then takes over and runs the
+// init/update/view loop with real DOM.
 //
 // Dev tooling (time-travel panel, dev dock, SSE reload, error overlay) is
 // gated behind the build-time constant `__MAR_DEV__`. The dev path leaves
@@ -2904,12 +2905,11 @@
     throw new Error('comparison: unsupported types');
   }
 
-  // preservedModel / preservedScreenModels survive across marReload (the
-  // IIFE wrapping this file runs once per page load, not per marRun call).
-  // mountApp / mountScreens read them on entry to restore the user's last
-  // state instead of always starting from init. Discarded if the new view
-  // function rejects the old shape.
-  let preservedModel = null;
+  // preservedScreenModels survives across marReload (the IIFE wrapping this
+  // file runs once per page load, not per marRun call). mountPages reads it
+  // on entry to restore the user's last state instead of always starting
+  // from init. A model is discarded if the new view function rejects its
+  // shape.
   let preservedScreenModels = {};
   // Shared stores carry their models across a reload themselves (see
   // sharedStores). `sharedProgram` says which program load (the first, or a
@@ -13827,7 +13827,6 @@
         if (panel) {
           // Panel's first child is the persistent .mar-sheet-handle:
           // diff starts from index 1.
-          const oldChildren = oldView.children || [];
           const newChildren = newView.children || [];
           // Children render at panel[1..], handle is at panel[0].
           const offset = 1;
@@ -16834,7 +16833,7 @@
   // one from the latest program.json. Called by the SSE reload listener.
   // Tearing down means: stop dispatching (so any listeners still attached
   // to old DOM nodes become no-ops) and clear the mount root. The old
-  // mountApp / mountScreens closures become unreachable garbage.
+  // mountPages closures become unreachable garbage.
   global.marReload = function () {
     currentDispatch = null;
     // The stores stay, each under its key, until the new program mounts and
