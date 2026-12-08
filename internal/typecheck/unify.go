@@ -422,6 +422,13 @@ func occursIn(id int, t Type, s *Subst) bool {
 //   - open vs open: shared fields unify; remaining fields go into a fresh
 //     row variable that becomes the new tail of both.
 func unifyRecords(a, b TRecord, s *Subst) error {
+	// Compare whole records. A tail that unification has already bound to
+	// more fields is part of the record, and leaving it out would hide the
+	// one case the both-open branch below cannot extend its way out of: two
+	// records that end in the same unknown rest.
+	origA, origB := a, b
+	a, b = flattenRow(a, s), flattenRow(b, s)
+
 	// Unify shared fields first
 	shared := []string{}
 	aOnly := []string{}
@@ -453,15 +460,28 @@ func unifyRecords(a, b TRecord, s *Subst) error {
 	switch {
 	case a.Tail == nil && b.Tail == nil:
 		if len(aOnly) > 0 || len(bOnly) > 0 {
-			shapeErr = mismatch(a, b, s)
+			shapeErr = mismatch(origA, origB, s)
 		}
 	case a.Tail == nil && b.Tail != nil:
 		if len(bOnly) > 0 {
-			shapeErr = mismatch(a, b, s)
+			shapeErr = mismatch(origA, origB, s)
 		}
 	case a.Tail != nil && b.Tail == nil:
 		if len(aOnly) > 0 {
-			shapeErr = mismatch(a, b, s)
+			shapeErr = mismatch(origA, origB, s)
+		}
+	case sameRowVar(a.Tail, b.Tail):
+		// `{ r | name : String }` and `{ r | title : String }`: the same rest
+		// with different fields named in front of it. Making them equal
+		// would need r to contain `title`, and so `name` as well, and r with
+		// those in front to be r itself: no finite record is, so there is no
+		// such type. The extension below would chase it forever.
+		if len(aOnly) > 0 || len(bOnly) > 0 {
+			shapeErr = &UnifyError{
+				A:      s.Apply(origA),
+				B:      s.Apply(origB),
+				Reason: "both records have the same unknown rest, so they must name the same fields",
+			}
 		}
 	}
 
@@ -487,6 +507,11 @@ func unifyRecords(a, b TRecord, s *Subst) error {
 	case a.Tail != nil && b.Tail == nil:
 		return Unify(a.Tail, makeRowExtension(bOnly, b, nil), s)
 
+	case sameRowVar(a.Tail, b.Tail):
+		// both open on the same rest, with the same fields (shapeErr above):
+		// the shared fields were the whole job.
+		return nil
+
 	default:
 		// both open: shared unified above; remaining fields combine into a new row
 		freshRow := FreshVar()
@@ -497,6 +522,58 @@ func unifyRecords(a, b TRecord, s *Subst) error {
 		// b.Tail = { aOnly fields | freshRow }    (just freshRow if no aOnly)
 		return Unify(b.Tail, extendTail(aOnly, a, freshRow), s)
 	}
+}
+
+// flattenRow gathers a record's fields across tails the substitution has
+// already bound to further fields, so `{ x | r }` with r := `{ y | r2 }` reads
+// as `{ x, y | r2 }`. The tail it returns is the one at the end of that
+// chain: unbound, closed (nil), or whatever else it resolved to.
+func flattenRow(r TRecord, s *Subst) TRecord {
+	if r.Tail == nil {
+		return r
+	}
+	tail := s.resolve(r.Tail)
+	more, ok := tail.(TRecord)
+	if !ok {
+		if tail == r.Tail {
+			return r
+		}
+		return TRecord{Fields: r.Fields, Order: r.Order, Tail: tail}
+	}
+	fields := make(map[string]Type, len(r.Fields)+len(more.Fields))
+	order := make([]string, 0, len(r.Fields)+len(more.Fields))
+	for _, n := range fieldOrder(r) {
+		fields[n] = r.Fields[n]
+		order = append(order, n)
+	}
+	for {
+		for _, n := range fieldOrder(more) {
+			if _, dup := fields[n]; !dup {
+				fields[n] = more.Fields[n]
+				order = append(order, n)
+			}
+		}
+		if more.Tail == nil {
+			return TRecord{Fields: fields, Order: order}
+		}
+		tail = s.resolve(more.Tail)
+		next, ok := tail.(TRecord)
+		if !ok {
+			return TRecord{Fields: fields, Order: order, Tail: tail}
+		}
+		more = next
+	}
+}
+
+// sameRowVar reports whether two record tails are one and the same unbound
+// variable.
+func sameRowVar(a, b Type) bool {
+	va, ok := a.(TVar)
+	if !ok {
+		return false
+	}
+	vb, ok := b.(TVar)
+	return ok && va.ID == vb.ID
 }
 
 // fieldOrder lists a record's field names in a fixed order: the order they
