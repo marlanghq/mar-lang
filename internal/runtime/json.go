@@ -391,9 +391,9 @@ func appendValue(dst []byte, v Value) ([]byte, error) {
 		return append(dst, "]}"...), nil
 	case VSet:
 		// `{"__set":[i1,i2,...]}`, counterpart to the VDict marker.
-		// Items are already sorted; the decoder sorts again anyway
-		// (setFromWire), so a hand-crafted payload that arrives out of
-		// order still decodes to a valid Set.
+		// Items are already sorted; the decoder sorts again anyway, so
+		// a hand-crafted payload that arrives out of order still decodes
+		// to a valid Set.
 		var err error
 		dst = append(dst, `{"__set":[`...)
 		for i, it := range x.Items {
@@ -618,87 +618,64 @@ func convertJSON(raw any) (Value, error) {
 		}
 		// Tagged dict, `{"__dict": [[k,v], [k,v], ...]}`. Counterpart
 		// to the VDict encoder; rebuilds the sorted-pair invariant
-		// the runtime expects. Pairs come over as arbitrary nested
-		// values; we convertJSON each side and build the dictionary
-		// with dictFromWire, which orders the pairs by key and keeps
-		// the last pair for a repeated key (so e.g. Int keys 10/2/30
-		// land as 2/10/30).
+		// the runtime expects. The pairs are read in order, the keys must
+		// share one orderable shape (wireOrder), and the dictionary is sorted
+		// once, keeping the last pair for a repeated key (so e.g. Int keys
+		// 10/2/30 land as 2/10/30).
+		//
+		// Keys of mixed types are refused as the request's fault, in one
+		// sentence. They are refused as soon as they are found, so a pair
+		// that cannot be read yields to an earlier key that could not be
+		// ordered.
 		if rawPairs, ok := x["__dict"]; ok && len(x) == 1 {
 			arr, ok := rawPairs.([]any)
 			if !ok {
 				return nil, fmt.Errorf("the value should be a list of key/value pairs")
 			}
-			// Same as the set below: a dictionary is sorted by key, so keys
-			// of mixed types fail the comparison rather than the request.
-			//
-			// The pairs are gathered and the dictionary built once
-			// (dictFromWire), not grown a pair at a time. A pair that cannot
-			// be read still yields to an EARLIER pair that could not be
-			// ordered, which is the order the two were found in when every
-			// pair was inserted as soon as it was read.
-			const keysOneType = "the value should be a list of key/value pairs whose keys are one type"
 			pairs := make([]VDictPair, 0, len(arr))
-			refuse := func(err error) (Value, error) {
-				if _, orderErr := dictFromWire(pairs); orderErr != nil {
-					return nil, errors.New(keysOneType)
-				}
-				return nil, err
-			}
+			var order wireOrder
 			for _, p := range arr {
 				pair, ok := p.([]any)
 				if !ok || len(pair) != 2 {
-					return refuse(fmt.Errorf("the value should be a key/value pair of two items"))
+					return nil, fmt.Errorf("the value should be a key/value pair of two items")
 				}
 				k, err := convertJSON(pair[0])
 				if err != nil {
-					return refuse(err)
+					return nil, err
 				}
 				v, err := convertJSON(pair[1])
 				if err != nil {
-					return refuse(err)
+					return nil, err
+				}
+				if !order.add(k) {
+					return nil, errors.New("the value should be a list of key/value pairs whose keys are one type")
 				}
 				pairs = append(pairs, VDictPair{Key: k, Value: v})
 			}
-			d, err := dictFromWire(pairs)
-			if err != nil {
-				return nil, errors.New(keysOneType)
-			}
-			return d, nil
+			return buildDictSorted(pairs)
 		}
 		// Tagged set, `{"__set": [i1, i2, ...]}`. Same idea as __dict:
-		// setFromWire sorts and drops duplicates, so the invariants
+		// the items must share one orderable shape, and the set is sorted
+		// once, keeping the first of two equal items, so the invariants
 		// hold even for a hand-crafted out-of-order payload.
 		if rawItems, ok := x["__set"]; ok && len(x) == 1 {
 			arr, ok := rawItems.([]any)
 			if !ok {
 				return nil, fmt.Errorf("the value should be a list of items")
 			}
-			// A set is sorted, so building one compares its items — and a
-			// payload mixing types made that comparison fail with
-			// `comparison: type mismatch`, which says nothing about the
-			// request. The items are what is wrong, and saying so is the
-			// whole job of a 422.
-			//
-			// Built once from all the items (setFromWire); see the dictionary
-			// above for why an unreadable item defers to an earlier
-			// unorderable one.
-			const itemsOneType = "the value should be a list of items of one type"
 			items := make([]Value, 0, len(arr))
+			var order wireOrder
 			for _, e := range arr {
 				v, err := convertJSON(e)
 				if err != nil {
-					if _, orderErr := setFromWire(items); orderErr != nil {
-						return nil, errors.New(itemsOneType)
-					}
 					return nil, err
+				}
+				if !order.add(v) {
+					return nil, errors.New("the value should be a list of items of one type")
 				}
 				items = append(items, v)
 			}
-			s, err := setFromWire(items)
-			if err != nil {
-				return nil, errors.New(itemsOneType)
-			}
-			return s, nil
+			return buildSetSorted(items)
 		}
 		// Tagged char, `{"__char": "x"}`. Counterpart to VChar's
 		// encoder, and exactly one Unicode scalar or nothing.

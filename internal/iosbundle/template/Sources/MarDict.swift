@@ -27,23 +27,16 @@ enum MarDict {
     /// The binary search every Dict and Set lookup and insert makes: where
     /// `key` goes among `count` sorted entries, and whether one equal to it
     /// is already there. The same probes as Go's sort.Search and runtime.js's
-    /// dictSearch/setSearch, which is what makes a refusal on the wire land
-    /// on the same documents in all three.
-    ///
-    /// `compare` is the one thing that varies: compareMar for a checked
-    /// program, compareChecked for a decoded payload, which has to see a
-    /// comparison fail rather than read it as "equal".
+    /// dictSearch/setSearch.
     private static func position(
-        of key: MarValue, among count: Int, at entry: (Int) -> MarValue,
-        by compare: (MarValue, MarValue) throws -> Int
-    ) rethrows -> (idx: Int, found: Bool) {
+        of key: MarValue, among count: Int, at entry: (Int) -> MarValue
+    ) -> (idx: Int, found: Bool) {
         var lo = 0, hi = count
         while lo < hi {
             let mid = (lo + hi) >> 1
-            let c = try compare(entry(mid), key)
-            if c < 0 { lo = mid + 1 } else { hi = mid }
+            if entry(mid).compareMar(key) < 0 { lo = mid + 1 } else { hi = mid }
         }
-        let found = try lo < count && compare(entry(lo), key) == 0
+        let found = lo < count && entry(lo).compareMar(key) == 0
         return (lo, found)
     }
 
@@ -51,28 +44,15 @@ enum MarDict {
     /// `found` flag. Sort key is compareMar.
     static func search(_ d: MarValue, _ key: MarValue) -> (idx: Int, found: Bool) {
         guard case .dict(let pairs) = d else { return (0, false) }
-        return position(of: key, among: pairs.count, at: { pairs[$0].key }, by: { $0.compareMar($1) })
+        return position(of: key, among: pairs.count, at: { pairs[$0].key })
     }
 
     /// Insert (or replace) the (key, value) pair into d. Caller's `d`
     /// is unmodified; we return a fresh `.dict` with the new pair
     /// spliced in at the right sorted position.
     static func insert(_ d: MarValue, _ key: MarValue, _ value: MarValue) -> MarValue {
-        insert(d, key, value, by: { $0.compareMar($1) })
-    }
-
-    /// insert for a key off the wire, throwing when it cannot be ordered
-    /// against the keys already there. The JSON decoder's `__dict`.
-    static func insertChecked(_ d: MarValue, _ key: MarValue, _ value: MarValue) throws -> MarValue {
-        try insert(d, key, value, by: { try $0.compareChecked($1) })
-    }
-
-    private static func insert(
-        _ d: MarValue, _ key: MarValue, _ value: MarValue,
-        by compare: (MarValue, MarValue) throws -> Int
-    ) rethrows -> MarValue {
         guard case .dict(let pairs) = d else { return .dict([MarPair(key: key, value: value)]) }
-        let (idx, found) = try position(of: key, among: pairs.count, at: { pairs[$0].key }, by: compare)
+        let (idx, found) = position(of: key, among: pairs.count, at: { pairs[$0].key })
         var out = pairs
         if found {
             out[idx] = MarPair(key: key, value: value)
@@ -93,24 +73,12 @@ enum MarDict {
 
     static func setSearch(_ s: MarValue, _ key: MarValue) -> (idx: Int, found: Bool) {
         guard case .set(let items) = s else { return (0, false) }
-        return position(of: key, among: items.count, at: { items[$0] }, by: { $0.compareMar($1) })
+        return position(of: key, among: items.count, at: { items[$0] })
     }
 
     static func setInsert(_ s: MarValue, _ key: MarValue) -> MarValue {
-        setInsert(s, key, by: { $0.compareMar($1) })
-    }
-
-    /// setInsert for an item off the wire, throwing when it cannot be ordered
-    /// against the items already there. The JSON decoder's `__set`.
-    static func setInsertChecked(_ s: MarValue, _ key: MarValue) throws -> MarValue {
-        try setInsert(s, key, by: { try $0.compareChecked($1) })
-    }
-
-    private static func setInsert(
-        _ s: MarValue, _ key: MarValue, by compare: (MarValue, MarValue) throws -> Int
-    ) rethrows -> MarValue {
         guard case .set(let items) = s else { return .set([key]) }
-        let (idx, found) = try position(of: key, among: items.count, at: { items[$0] }, by: compare)
+        let (idx, found) = position(of: key, among: items.count, at: { items[$0] })
         if found { return s }
         var out = items
         out.insert(key, at: idx)
@@ -119,8 +87,8 @@ enum MarDict {
 
     /// A Set of `items`, built once: sorted by compareMar, keeping the first
     /// of two equal items, as setInsert does. For values that are known to
-    /// share one comparable type (a checked program's, or a decoded value
-    /// that passed its shape check). Set.fromList and MarWire.coerce build
+    /// share one comparable type (a checked program's, a decoded value that
+    /// passed its shape check, or a payload that passed WireOrder). Set.fromList and MarWire.coerce build
     /// with it; runtime.js setFromItems and Go's setFromItems are the same
     /// rule, and the corpus's Set.fromList cases compare the three.
     static func setFromItems(_ items: [MarValue]) -> MarValue {

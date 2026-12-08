@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"fmt"
-	"slices"
 	"sort"
 )
 
@@ -936,60 +935,93 @@ func buildDictSorted(pairs []VDictPair) (VDict, error) {
 	return VDict{Pairs: out[:n:n]}, nil
 }
 
-// isCompoundKey reports a key whose comparison looks inside it. Two such keys
-// can compare without error even when they do not have one type ([1,"a"]
-// against [2,3] is decided by the first position), so WHICH pairs get compared
-// decides whether a malformed payload is refused. For those the wire builders
-// below keep the comparisons insertion makes.
-func isCompoundKey(v Value) bool {
-	switch v.(type) {
-	case VList, VTuple:
+// wireOrder decides whether the items of a `{"__set":[...]}` or the keys of a
+// `{"__dict":[...]}` can be sorted, before any of them is compared. A payload
+// is EXTERNAL, so nothing promises that its items share a type, and whether a
+// sort refuses mixed items would otherwise depend on which pairs it happens to
+// compare: [1,"a"] against [2,3] is decided by the first position and never
+// reaches the second. So the rule is about the items, not the comparisons: two
+// or more items are accepted when they have one orderable shape, and then no
+// comparison can fail and the collection is sorted once. One item is never
+// compared, so it is accepted whatever it is.
+//
+// Orderable is what compareValues orders: Int, Decimal, String and Char, and
+// lists of them, a JSON array being a list. Lists are compared position by
+// position, so their shape is too: every item's first element has one shape,
+// every item's second element has one, and so on, which is also what lets a
+// tuple travel as an array. A shorter list, the empty one included, fits.
+// runtime.js wireOrder and MarJSONCodec's WireOrder are the same rule.
+type wireOrder struct {
+	count int
+	first Value
+	shape wireShape
+}
+
+// add reports whether v keeps the items seen so far one orderable shape.
+func (w *wireOrder) add(v Value) bool {
+	w.count++
+	switch w.count {
+	case 1:
+		w.first = v
+		return true
+	case 2:
+		first := w.first
+		w.first = nil
+		if !w.shape.fit(first) {
+			return false
+		}
+	}
+	return w.shape.fit(v)
+}
+
+// wireShape is a shape learned from the items as they arrive. A list's
+// positions are as many as its longest item has shown so far.
+type wireShape struct {
+	kind wireKind
+	at   []wireShape
+}
+
+type wireKind uint8
+
+const (
+	wireOpen wireKind = iota
+	wireInt
+	wireDecimal
+	wireString
+	wireChar
+	wireList
+)
+
+func (s *wireShape) fit(v Value) bool {
+	switch x := v.(type) {
+	case VInt:
+		return s.leaf(wireInt)
+	case VDecimal:
+		return s.leaf(wireDecimal)
+	case VString:
+		return s.leaf(wireString)
+	case VChar:
+		return s.leaf(wireChar)
+	case VList:
+		if !s.leaf(wireList) {
+			return false
+		}
+		for len(s.at) < len(x.Elements) {
+			s.at = append(s.at, wireShape{})
+		}
+		for i, e := range x.Elements {
+			if !s.at[i].fit(e) {
+				return false
+			}
+		}
 		return true
 	}
 	return false
 }
 
-// setFromWire builds the Set a `{"__set":[...]}` payload describes, refusing
-// exactly the payloads one-at-a-time insertion refused.
-//
-// Flat items (numbers, strings, characters, and everything that cannot be
-// ordered at all) fail a comparison precisely when two of them are not one
-// orderable type, whichever two are compared, so sorting refuses the same
-// payloads insertion did. Compound items are inserted one at a time, in place:
-// the same binary search, without rebuilding the slice for each.
-func setFromWire(items []Value) (VSet, error) {
-	if !slices.ContainsFunc(items, isCompoundKey) {
-		return buildSetSorted(items)
+func (s *wireShape) leaf(k wireKind) bool {
+	if s.kind == wireOpen {
+		s.kind = k
 	}
-	out := make([]Value, 0, len(items))
-	for _, it := range items {
-		idx, found, err := setSearch(VSet{Items: out}, it)
-		if err != nil {
-			return VSet{}, err
-		}
-		if !found {
-			out = slices.Insert(out, idx, it)
-		}
-	}
-	return VSet{Items: slices.Clip(out)}, nil
-}
-
-// dictFromWire is setFromWire for `{"__dict":[[k,v],...]}`.
-func dictFromWire(pairs []VDictPair) (VDict, error) {
-	if !slices.ContainsFunc(pairs, func(p VDictPair) bool { return isCompoundKey(p.Key) }) {
-		return buildDictSorted(pairs)
-	}
-	out := make([]VDictPair, 0, len(pairs))
-	for _, p := range pairs {
-		idx, found, err := dictSearch(VDict{Pairs: out}, p.Key)
-		if err != nil {
-			return VDict{}, err
-		}
-		if found {
-			out[idx] = p
-		} else {
-			out = slices.Insert(out, idx, p)
-		}
-	}
-	return VDict{Pairs: slices.Clip(out)}, nil
+	return s.kind == k
 }

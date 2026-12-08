@@ -456,9 +456,9 @@ extension MarValue {
     /// and mixed types from arriving. It is loud rather than silent so that
     /// if a compiler bug ever does reach it, there is something to find.
     ///
-    /// The wire is the exception, and it does not come through here: a
-    /// decoded Set or Dict is built from values no checker has seen, so it
-    /// orders them with compareChecked, which says so instead.
+    /// The wire is the exception: a decoded Set or Dict is built from values
+    /// no checker has seen, so WireOrder (MarJSONCodec) refuses items that do
+    /// not share one orderable shape before any of them reaches this.
     func compareMar(_ other: MarValue) -> Int {
         do {
             return try compareChecked(other)
@@ -480,12 +480,6 @@ extension MarValue {
     /// compareMar, failing where Go's compareValues returns an error and the
     /// web runtime's cmpValues throws: two values that are not one orderable
     /// type, at any depth.
-    ///
-    /// The depth is the point. A JSON document is EXTERNAL, and a list of
-    /// plain numbers can hold an Int beside a Decimal, `[[1],[2.5]]`. The
-    /// decoder's Set and Dict used to order such items with compareMar, which
-    /// called [1] and [2.5] equal and kept one of them: the phone answered Ok
-    /// with an item missing where Go and the browser refused the document.
     func compareChecked(_ other: MarValue) throws(Unordered) -> Int {
         switch (self, other) {
         case (.int(let a), .int(let b)):       return a < b ? -1 : (a > b ? 1 : 0)

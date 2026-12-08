@@ -1123,45 +1123,44 @@
         return d;
       }
       // Dict / Set round-trip. The encoder emits `{__dict:[[k,v],...]}`
-      // and `{__set:[i, ...]}`. We rebuild via the runtime's own
-      // insert helpers so the sorted invariant survives even when the
-      // wire payload arrives out of order (hand-written JSON, network
-      // intermediaries, etc).
+      // and `{__set:[i, ...]}`. The items are read in order, must share
+      // one orderable shape (wireOrder), and the container is sorted once,
+      // so the sorted invariant survives a payload that arrives out of
+      // order (hand-written JSON, network intermediaries, etc). Mixed
+      // types are refused as soon as they are found, in one sentence, so
+      // an item that cannot be read yields to an earlier one that could
+      // not be ordered.
       if (alone && '__dict' in v) {
         if (!Array.isArray(v.__dict)) {
           throw new Error('the value should be a list of key/value pairs');
         }
-        let d = VDict([]);
+        const pairs = [];
+        const order = wireOrder();
         for (const pair of v.__dict) {
           if (!Array.isArray(pair) || pair.length !== 2) {
             throw new Error('the value should be a key/value pair of two items');
           }
-          try {
-            d = dictInsertHelper(d, jsToMar(pair[0]), jsToMar(pair[1]));
-          } catch (e) {
-            // A dictionary is sorted by key, so building one compares the
-            // keys, and mixed types failed that comparison with a message
-            // about comparison rather than about the request.
-            if (e && e.marWire) throw e;
+          const key = jsToMar(pair[0]);
+          const value = jsToMar(pair[1]);
+          if (!order(key)) {
             throw new Error('the value should be a list of key/value pairs whose keys are one type');
           }
+          pairs.push({ key, value });
         }
-        return d;
+        return dictFromPairs(pairs);
       }
       if (alone && '__set' in v) {
         if (!Array.isArray(v.__set)) {
           throw new Error('the value should be a list of items');
         }
-        let s = VSet([]);
+        const items = [];
+        const order = wireOrder();
         for (const it of v.__set) {
-          try {
-            s = setInsertHelper(s, jsToMar(it));
-          } catch (e) {
-            if (e && e.marWire) throw e;
-            throw new Error('the value should be a list of items of one type');
-          }
+          const item = jsToMar(it);
+          if (!order(item)) throw new Error('the value should be a list of items of one type');
+          items.push(item);
         }
-        return s;
+        return setFromItems(items);
       }
       // Sorted, for the same reason marToJs sorts on the way out: a
       // decoded record has no source order to inherit, and the three
@@ -1403,6 +1402,45 @@
     return VSet(arrayWithInserted(s.items, idx, item));
   }
 
+  // Whether the items of a `{"__set":[...]}` or the keys of a
+  // `{"__dict":[...]}` can be sorted, decided before any of them is
+  // compared: Go's wireOrder (internal/runtime/dict.go) has the reasoning,
+  // and MarJSONCodec's WireOrder is the same rule. Two or more items are
+  // accepted when they have one orderable shape (Int, Decimal, String,
+  // Char, or a list of them, taken position by position, a shorter list
+  // fitting); one item is never compared and is accepted whatever it is.
+  // Returns `add`, which answers whether the items so far still qualify.
+  function wireOrder() {
+    let count = 0, first = null;
+    const shape = { k: null, at: null };
+    function fit(s, v) {
+      switch (v.k) {
+        case 'I': case 'De': case 'S': case 'Ch':
+          if (s.k === null) s.k = v.k;
+          return s.k === v.k;
+        case 'L':
+          if (s.k === null) { s.k = 'L'; s.at = []; }
+          if (s.k !== 'L') return false;
+          while (s.at.length < v.xs.length) s.at.push({ k: null, at: null });
+          for (let i = 0; i < v.xs.length; i++) {
+            if (!fit(s.at[i], v.xs[i])) return false;
+          }
+          return true;
+      }
+      return false;
+    }
+    return function add(v) {
+      count++;
+      if (count === 1) { first = v; return true; }
+      if (count === 2) {
+        const f = first;
+        first = null;
+        if (!fit(shape, f)) return false;
+      }
+      return fit(shape, v);
+    };
+  }
+
   // Dict.fromList, Set.fromList and Set.map build a whole container at
   // once. Inserting the items one at a time copies the array once per
   // item, which is quadratic: a 20000-item Set.fromList took seconds.
@@ -1417,11 +1455,9 @@
   // "Equal" is cmpValues answering 0, which is wider than identical:
   // 1.5 and 1.50 are one key, so which one survives is visible.
   // Array.prototype.sort is stable (ES2019), so equal items stay in list
-  // order. Only for the values of a checked program, whose items share
-  // one comparable type, so no comparison can fail and WHICH pairs get
-  // compared changes nothing. The wire decoder (jsToMar) keeps inserting
-  // one at a time: there, whether a malformed payload is refused depends
-  // on the comparisons insertion makes.
+  // order. Only for items that share one comparable type, so no
+  // comparison can fail and WHICH pairs get compared changes nothing: the
+  // values of a checked program, or a payload that passed wireOrder.
   //
   // Both take a FRESH array in list order, sort it in place and keep it.
   function setFromItems(items) {

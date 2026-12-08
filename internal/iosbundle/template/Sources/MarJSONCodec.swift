@@ -192,53 +192,50 @@ enum MarJSONCodec {
             }
             // Dict / Set round-trip. Wire format mirrors the Go and JS
             // sides exactly: `{__dict: [[k, v], ...]}` and
-            // `{__set: [k, ...]}`. We rebuild via the runtime's
-            // insert helpers so the sorted invariant survives even
-            // when the payload arrives out of order.
-            //
-            // A Set and a Dict are SORTED, so building one compares its
-            // members, and members that are not one orderable type fail that
-            // comparison: the payload is refused with one sentence, here as
-            // in Go and the browser. The insert is the CHECKED one. With
-            // compareMar, [1] and [2.5] compared equal and the set kept one
-            // of them; a guard on the outer kind could not see inside a list.
+            // `{__set: [k, ...]}`. The items are read in order, must share
+            // one orderable shape (WireOrder), and the container is sorted
+            // once, so the sorted invariant survives a payload that arrives
+            // out of order. Mixed types are refused as soon as they are
+            // found, in one sentence, here as in Go and the browser, so an
+            // item that cannot be read yields to an earlier one that could
+            // not be ordered. compareMar would have called [1] and [2.5]
+            // equal and kept one of them; WireOrder refuses them first.
             if dict["__dict"] != nil, dict.count == 1 {
                 guard let pairs = dict["__dict"] as? [Any] else {
                     throw MarRuntimeError.message("the value should be a list of key/value pairs")
                 }
-                var d = MarValue.dict([])
+                var out: [MarPair] = []
+                out.reserveCapacity(pairs.count)
+                var order = WireOrder()
                 for p in pairs {
                     guard let arr = p as? [Any], arr.count == 2 else {
                         throw MarRuntimeError.message("the value should be a key/value pair of two items")
                     }
-                    // The whole pair is read before it is ordered: a value
-                    // that cannot be read is reported as itself, as Go does,
-                    // and not as a key that cannot be ordered.
                     let k = try jsonToMar(arr[0])
                     let v = try jsonToMar(arr[1])
-                    do {
-                        d = try MarDict.insertChecked(d, k, v)
-                    } catch {
+                    guard order.add(k) else {
                         throw MarRuntimeError.message(
                             "the value should be a list of key/value pairs whose keys are one type")
                     }
+                    out.append(MarPair(key: k, value: v))
                 }
-                return d
+                return MarDict.dictFromPairs(out)
             }
             if dict["__set"] != nil, dict.count == 1 {
                 guard let items = dict["__set"] as? [Any] else {
                     throw MarRuntimeError.message("the value should be a list of items")
                 }
-                var s = MarValue.set([])
+                var out: [MarValue] = []
+                out.reserveCapacity(items.count)
+                var order = WireOrder()
                 for it in items {
                     let item = try jsonToMar(it)
-                    do {
-                        s = try MarDict.setInsertChecked(s, item)
-                    } catch {
+                    guard order.add(item) else {
                         throw MarRuntimeError.message("the value should be a list of items of one type")
                     }
+                    out.append(item)
                 }
-                return s
+                return MarDict.setFromItems(out)
             }
             var fields: [String: MarValue] = [:]
             var order: [String] = []
@@ -797,5 +794,66 @@ enum MarJSONCodec {
         if n < 0 || n > 0x10FFFF { return Unicode.Scalar(0xFFFD)! }
         if n >= 0xD800 && n <= 0xDFFF { return Unicode.Scalar(0xFFFD)! }
         return Unicode.Scalar(UInt32(n)) ?? Unicode.Scalar(0xFFFD)!
+    }
+}
+
+/// Whether the items of a `{"__set":[...]}` or the keys of a `{"__dict":[...]}`
+/// can be sorted, decided before any of them is compared. Go's wireOrder
+/// (internal/runtime/dict.go) has the reasoning, and runtime.js wireOrder is
+/// the same rule: two or more items are accepted when they have one orderable
+/// shape (Int, Decimal, String, Char, or a list of them, taken position by
+/// position, a shorter list fitting); one item is never compared and is
+/// accepted whatever it is.
+struct WireOrder {
+    private var count = 0
+    private var first: MarValue?
+    private var shape = Shape()
+
+    /// Whether `v` keeps the items seen so far one orderable shape.
+    mutating func add(_ v: MarValue) -> Bool {
+        count += 1
+        switch count {
+        case 1:
+            first = v
+            return true
+        case 2:
+            let f = first!
+            first = nil
+            if !shape.fit(f) { return false }
+        default:
+            break
+        }
+        return shape.fit(v)
+    }
+
+    /// A shape learned from the items as they arrive. A list's positions are
+    /// as many as its longest item has shown so far.
+    private struct Shape {
+        enum Kind { case open, int, decimal, string, char, list }
+        var kind = Kind.open
+        var at: [Shape] = []
+
+        mutating func fit(_ v: MarValue) -> Bool {
+            switch v {
+            case .int: return leaf(.int)
+            case .decimal: return leaf(.decimal)
+            case .string: return leaf(.string)
+            case .char: return leaf(.char)
+            case .list(let xs):
+                guard leaf(.list) else { return false }
+                while at.count < xs.count { at.append(Shape()) }
+                for (i, x) in xs.enumerated() where !at[i].fit(x) {
+                    return false
+                }
+                return true
+            default:
+                return false
+            }
+        }
+
+        private mutating func leaf(_ k: Kind) -> Bool {
+            if kind == .open { kind = k }
+            return kind == k
+        }
     }
 }

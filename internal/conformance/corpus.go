@@ -1437,6 +1437,27 @@ decodeCases =
         -- check with a different sentence.
         , "setUnorderable=" ++ dse (JSON.decode "{\"__set\":[true,false]}")
 
+        -- Mixed items are refused by their shape, not by the comparisons a
+        -- sort happens to make: [2.5,"a"] against [1.5,2.5] is decided at the
+        -- first position, and a sort that compared only that pair would never
+        -- see the second. A tuple travels as an array, so the shape is taken
+        -- position by position (dictNestedOk is Int then Decimal).
+        , "setMixedPastTheDecidingPosition=" ++ dsl (JSON.decode "{\"__set\":[[2.5,\"a\"],[1.5,2.5]]}")
+        , "dictMixedPastTheDecidingPosition=" ++ ddt (JSON.decode "{\"__dict\":[[[1,2.5],\"a\"],[[2,\"x\"],\"b\"]]}")
+
+        -- One item is never compared, so its shape is left to the type.
+        , "setOneItemAnyShape=" ++ dsl (JSON.decode "{\"__set\":[[1.5,\"a\"]]}")
+
+        -- Equal items written differently: a Set keeps the first, a Dict the
+        -- last pair, whatever order they arrive in.
+        , "setEqualKeepsFirst=" ++ dsl (JSON.decode "{\"__set\":[[1.50],[2.5],[1.5]]}")
+        , "dictEqualKeepsLast=" ++ ddt (JSON.decode "{\"__dict\":[[[1,1.5],\"a\"],[[0,2.5],\"c\"],[[1,1.50],\"b\"]]}")
+
+        -- An item that cannot be read is reported as itself, unless an
+        -- earlier item already made the set mixed.
+        , "setUnreadableItem=" ++ dse (JSON.decode "{\"__set\":[1,{\"__dec\":\"x\"}]}")
+        , "setUnreadableAfterMixed=" ++ dse (JSON.decode "{\"__set\":[1,\"a\",{\"__dec\":\"x\"}]}")
+
         -- Time.toIso rendered seconds on the server and milliseconds in the
         -- browser, and the WIRE used the server form: measured, a Time
         -- carrying 1700000000123 encoded to "…:20Z" and decoded back to
@@ -2753,6 +2774,13 @@ const decodeExpectations = "Decode.ok=ok:ana:3\n" +
 	"Decode.dictNestedOk=b,a" + "\n" +
 	"Decode.dictNestedMixedKeys=the value should be a list of key/value pairs whose keys are one type" + "\n" +
 	"Decode.setUnorderable=the value should be a list of items of one type" + "\n" +
+	"Decode.setMixedPastTheDecidingPosition=the value should be a list of items of one type" + "\n" +
+	"Decode.dictMixedPastTheDecidingPosition=the value should be a list of key/value pairs whose keys are one type" + "\n" +
+	"Decode.setOneItemAnyShape=`[0][1]` should be a number, got a string" + "\n" +
+	"Decode.setEqualKeepsFirst=1.50|2.5" + "\n" +
+	"Decode.dictEqualKeepsLast=c,b" + "\n" +
+	"Decode.setUnreadableItem=the value should be a decimal number, got `x`" + "\n" +
+	"Decode.setUnreadableAfterMixed=the value should be a list of items of one type" + "\n" +
 	"Decode.angleOk=eq90deg" + "\n" +
 	"Decode.angleWraps=eq90deg" + "\n" +
 	"Decode.angleFraction=the value should be a whole number of deci-degrees, got 1.5" + "\n" +

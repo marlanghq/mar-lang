@@ -574,6 +574,7 @@ Computed defaults (a slug from a title, a creation time) belong in the handler, 
 - Sum types with payload → `{ "tag": "constructorName", ...payload }`.
 - `Maybe a` → value or `null`. Optional fields on decode.
 - `List a` → JSON array.
+- `Set a` → `{"__set": [item, ...]}`, `Dict k v` → `{"__dict": [[key, value], ...]}`. On decode the items may arrive in any order and repeated: the items of a Set, or the keys of a Dict, must have one type, or the value is refused before any of them is compared, and the collection is then sorted once. Of two equal items a Set keeps the first, and a Dict keeps the last pair for a key.
 - Primitives: `Int`, `String`, `Bool`, `Char`, `Time` (RFC 3339, UTC, years 0000 to 9999), `Date` (`YYYY-MM-DD` under `__date`), `()`.
 
 Mar uses these codecs at the HTTP boundary (request body, response body, path params, query params) and at the DB boundary. User code never sees JSON or constructs codecs manually.
