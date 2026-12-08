@@ -219,8 +219,11 @@ enum Eval {
             // per argument, the interpreter's hottest allocation site: a
             // canvas game's view frame is tens of thousands of
             // applications. Evaluation order matches the nested form (fn
-            // first, then args left to right); in a typechecked program
-            // the skipped intermediate applications are unobservable.
+            // first, then args left to right), and the intermediate
+            // applications skipped here are partials, which do nothing.
+            // That holds only while the function takes every argument
+            // written: one that takes fewer is CALLED partway, before the
+            // arguments after it, and overApply keeps that order.
             var spine: [Expr] = []
             spine.reserveCapacity(8)
             var head = expr
@@ -229,6 +232,9 @@ enum Eval {
                 head = f
             }
             let fv = try eval(head, env)
+            guard case .fn(let f) = fv, f.arity - f.applied.count >= spine.count else {
+                return try overApply(fv, spine, env)
+            }
             var args: [MarValue] = []
             args.reserveCapacity(spine.count)
             for e in spine.reversed() { args.append(try eval(e, env)) }
@@ -444,7 +450,9 @@ enum Eval {
 
         case .app:
             // Same order as eval's: the function, then the arguments left to
-            // right.
+            // right, and a call with more arguments than its function takes
+            // goes to overApply. That call is never a tail call: the
+            // function's own call is not the last thing the body does.
             var spine: [Expr] = []
             spine.reserveCapacity(8)
             var head = expr
@@ -453,10 +461,13 @@ enum Eval {
                 head = f
             }
             let fv = try eval(head, env)
+            guard case .fn(let f) = fv, f.arity - f.applied.count >= spine.count else {
+                return .value(try overApply(fv, spine, env))
+            }
             var args: [MarValue] = []
             args.reserveCapacity(spine.count)
             for e in spine.reversed() { args.append(try eval(e, env)) }
-            if case .fn(let f) = fv, f === selfFn, f.applied.count + args.count == f.arity {
+            if f === selfFn, f.applied.count + args.count == f.arity {
                 return .again(f.applied + args)
             }
             return .value(args.count == 1 ? try apply(fv, args[0]) : try applyMany(fv, args))
@@ -532,6 +543,49 @@ enum Eval {
             return try inCallFrame { try runBody(f, params, body, fnEnv, frame) }
         }
         return try applyMany(fn, [arg])
+    }
+
+    /// Applies `fn` to the arguments written after it when there are more
+    /// of them than it takes, so a call partway through returns the function
+    /// the rest go to. `spine` holds them last to first, as the `.app` cases
+    /// collect them.
+    ///
+    /// The order is the nested form's, `((f a) b) c`: the function is called
+    /// the moment it has every argument it takes, BEFORE the arguments after
+    /// it are evaluated. Mar is pure but not total, so that is observable:
+    /// when the call `f a` and the argument `b` both fail, the failure
+    /// reported is the call's. Same order as evalApp in
+    /// internal/runtime/eval.go and evalApp in runtime.js.
+    ///
+    /// Not inlined: `eval` is the recursive frame every node pays for, and a
+    /// call written with more arguments than its function takes is rare.
+    @inline(never)
+    static func overApply(_ fn: MarValue, _ spine: [Expr], _ env: Env) throws -> MarValue {
+        var cur = fn
+        var next = spine.count
+        while next > 0 {
+            // Something that is not a function takes one argument here, so
+            // that argument is evaluated before apply refuses it, as on the
+            // server and in the browser.
+            var take = 1
+            if case .fn(let f) = cur {
+                take = max(1, min(f.arity - f.applied.count, next))
+            }
+            if take == 1 {
+                next -= 1
+                let arg = try eval(spine[next], env)
+                cur = try apply(cur, arg)
+                continue
+            }
+            var args: [MarValue] = []
+            args.reserveCapacity(take)
+            for _ in 0 ..< take {
+                next -= 1
+                args.append(try eval(spine[next], env))
+            }
+            cur = try applyMany(cur, args)
+        }
+        return cur
     }
 
     /// Applies a function to N arguments at once. When the arguments

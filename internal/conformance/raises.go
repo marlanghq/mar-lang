@@ -13,6 +13,13 @@ package conformance
 // names the running total and the element that took it out of range. `total`
 // and `totalProduct` are polymorphic over `number`, so a call at Int reaches
 // the folds through the `number` dictionary (ADR 0045) rather than directly.
+//
+// The `overApplied` cases pin the ORDER of an application that hands a
+// function more arguments than it takes. `offsetFrom 1 big` calls
+// `offsetFrom 1` the moment it has its one argument, and only then evaluates
+// `big` for the function it returned. Both fail, so which sentence comes out
+// says which ran first. Once at the top of an expression, and once in a
+// function body's tail position, which each runtime evaluates on its own path.
 var RaiseCases = []struct{ Name, Expr, Says string }{
 	{"sumAtTheEdge", "String.fromInt (List.sum [ 9007199254740990, 1 ])", "9007199254740991"},
 	{"sumPastTheEdge", "String.fromInt (List.sum [ 9007199254740991, 1 ])",
@@ -34,6 +41,11 @@ var RaiseCases = []struct{ Name, Expr, Says string }{
 		"Int overflow: 94906267 * 94906267 is outside the range of Int (-9007199254740991 to 9007199254740991)"},
 	{"operatorsAgree", "String.fromInt (94906267 * 94906267)",
 		"Int overflow: 94906267 * 94906267 is outside the range of Int (-9007199254740991 to 9007199254740991)"},
+	{"overApplied", "String.fromInt (offsetFrom 0 (0 - 5))", "9007199254740986"},
+	{"overAppliedFailsInTheFirstCall", "String.fromInt (offsetFrom 1 (9007199254740991 * 2))",
+		"Int overflow: 9007199254740991 + 1 is outside the range of Int (-9007199254740991 to 9007199254740991)"},
+	{"overAppliedInATailPosition", "String.fromInt (offsetFromInABody 1)",
+		"Int overflow: 9007199254740991 + 1 is outside the range of Int (-9007199254740991 to 9007199254740991)"},
 }
 
 // RaisePrelude is the top of every RaiseCases program.
@@ -48,6 +60,20 @@ total xs =
 totalProduct : List number -> number
 totalProduct xs =
     List.product xs
+
+
+offsetFrom : Int -> (Int -> Int)
+offsetFrom a =
+    let
+        base =
+            9007199254740991 + a
+    in
+    \b -> b + base
+
+
+offsetFromInABody : Int -> Int
+offsetFromInABody a =
+    offsetFrom a (9007199254740991 * 2)
 `
 
 // RaiseEntry is the value each RaiseCases program is asked for.
