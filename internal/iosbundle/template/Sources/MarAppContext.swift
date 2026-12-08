@@ -59,6 +59,12 @@ final class AppContext {
         return NavEntry(id: lastEntryID, path: path)
     }
 
+    /// The entries NavigationStack wrote back, each one a navigationLink
+    /// pushed (NavEntry.link) given its number here; the others keep theirs.
+    func seated(_ entries: [NavEntry]) -> [NavEntry] {
+        entries.map { $0.id == NavEntry.unnumbered ? mint($0.path) : $0 }
+    }
+
     /// Whether an entry is still on the stack: what decides if a page's late
     /// result is delivered or dropped.
     func holds(_ id: Int) -> Bool { stack.contains { $0.id == id } }
@@ -483,6 +489,17 @@ struct NavEntry: Hashable {
     /// The entry a page runtime is told it belongs to: none for the unseated
     /// root, which is then treated like the one-page shell, always on top.
     var runtimeEntry: Int? { id == NavEntry.unseated ? nil : id }
+
+    /// An entry for a page not on the stack yet, so with no number yet.
+    static let unnumbered = -1
+
+    /// What a navigationLink row hands NavigationStack. Tapping the row
+    /// appends it through StackShell's path binding, which numbers it
+    /// (AppContext.seated) as Nav.push numbers the entry it appends, so the
+    /// page it opens has an entry of its own to receive its results.
+    static func link(_ path: String) -> NavEntry {
+        NavEntry(id: unnumbered, path: path)
+    }
 }
 
 struct DecodedPage: Identifiable {

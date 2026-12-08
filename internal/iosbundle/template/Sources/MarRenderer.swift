@@ -93,8 +93,10 @@ struct MarRenderer: View {
             //
             //   - Internal mar path (leading "/"): push onto the
             //     ambient NavigationStack via NavigationLink(value:).
-            //     StackShell's navigationDestination(for: String.self)
-            //     wakes up to render the destination.
+            //     The value is a NavEntry, the type StackShell's
+            //     navigationDestination takes (a String value matched
+            //     no destination: the row highlighted and nothing
+            //     opened); its path binding numbers the entry.
             //
             //   - Absolute URL with scheme (https://, mailto:): hand
             //     off to the system via SwiftUI.Link: routes
@@ -117,7 +119,7 @@ struct MarRenderer: View {
             if let href = attrString("href") {
                 let child = view.children.first
                 if href.hasPrefix("/") {
-                    NavigationLink(value: href) {
+                    NavigationLink(value: NavEntry.link(href)) {
                         if let child {
                             MarRenderer(view: child, dispatch: dispatch)
                         }
@@ -189,20 +191,20 @@ struct MarRenderer: View {
             //
             // A row of a form is as tall as what it shows, so nothing in
             // it is given a height to fill (ADR 0044).
+            //
+            // Every child lands in a Section (MarSectionedRows): a form
+            // that mixed sections with loose rows drew some sections
+            // blank on iOS 18.
             Form {
-                ForEach(0..<view.children.count, id: \.self) { i in
-                    MarRenderer(view: view.children[i], dispatch: dispatch)
-                }
-                .environment(\.marHeightGiven, false)
+                MarSectionedRows(children: view.children, dispatch: dispatch)
+                    .environment(\.marHeightGiven, false)
             }
             .environment(\.editMode, .constant(anySectionEditing(view.children) ? .active : .inactive))
 
         case "uiList":
             List {
-                ForEach(0..<view.children.count, id: \.self) { i in
-                    MarRenderer(view: view.children[i], dispatch: dispatch)
-                }
-                .environment(\.marHeightGiven, false)
+                MarSectionedRows(children: view.children, dispatch: dispatch)
+                    .environment(\.marHeightGiven, false)
             }
             .environment(\.editMode, .constant(anySectionEditing(view.children) ? .active : .inactive))
 
@@ -1319,6 +1321,78 @@ func isDisabled(_ view: MarView) -> Bool {
         if case .bool(let b) = a.value { return b }
     }
     return false
+}
+
+/// The children of a Form or List, every one of them inside a Section.
+///
+/// A `section` child is a Section already. The others (a navigationLink, a
+/// vstack, a button: plain rows) are gathered, each run of them between two
+/// sections, into a Section with no header. That is the card SwiftUI draws
+/// for them anyway: handed loose rows next to Sections in one ForEach, it
+/// groups each run into an implicit section. Drawing that card here looks
+/// the same, and it keeps the explicit sections drawn. With the implicit
+/// sections, an update of the whole list (a program reload swaps every view;
+/// a debug build adopting a `mar dev` it found after launch does exactly
+/// that) brought the sections that were off screen back as empty cells on
+/// iOS 18: header, rows and text gone, rows at the default height, only the
+/// separators left. Measured on an iPhone 16 Pro (iOS 18.5) with a form of
+/// sections and loose rows: blank on every fresh install before this,
+/// drawn on every one after. Unwrapping the Section from MarFillSizing, or
+/// giving its rows ids unique across sections, did not bring it back.
+private struct MarSectionedRows: View {
+    let children: [MarView]
+    let dispatch: (MarValue) -> Void
+
+    var body: some View {
+        ForEach(sectionedRowGroups(children)) { group in
+            if group.isSection {
+                MarRenderer(view: children[group.id], dispatch: dispatch)
+            } else {
+                Section {
+                    ForEach(group.indices, id: \.self) { i in
+                        MarRenderer(view: children[i], dispatch: dispatch)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One Section of a Form or List: a `section` child, or a run of the
+/// children between two sections. Its id is the index of its first child,
+/// so it keeps its identity when rows are added after that one, as the
+/// positional ForEach it replaced did.
+struct SectionedRowGroup: Identifiable {
+    let id: Int
+    let indices: [Int]
+    let isSection: Bool
+}
+
+/// Splits a Form's or List's children into its Sections. `empty` draws
+/// nothing, so it neither makes a row nor ends a run, as it did not when
+/// SwiftUI grouped the rows itself.
+func sectionedRowGroups(_ children: [MarView]) -> [SectionedRowGroup] {
+    var groups: [SectionedRowGroup] = []
+    var run: [Int] = []
+    func closeRun() {
+        if let first = run.first {
+            groups.append(SectionedRowGroup(id: first, indices: run, isSection: false))
+            run = []
+        }
+    }
+    for (i, child) in children.enumerated() {
+        switch child.tag {
+        case "uiSection", "uiKeyedList":
+            closeRun()
+            groups.append(SectionedRowGroup(id: i, indices: [i], isSection: true))
+        case "empty":
+            continue
+        default:
+            run.append(i)
+        }
+    }
+    closeRun()
+    return groups
 }
 
 // IdentifiedRow wraps a MarView with a stable String id so the

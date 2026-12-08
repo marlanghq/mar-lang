@@ -142,7 +142,7 @@ private struct LoadedShell: View {
 ///     entry. Mar code doesn't need to know about the pop.
 ///
 /// The "root" of NavigationStack is the first entry of `navPath`;
-/// the rest are pushed via `.navigationDestination(for: String.self)`.
+/// the rest are pushed via `.navigationDestination(for: NavEntry.self)`.
 /// Keeping the first entry as the root (instead of an invisible
 /// placeholder) means swipe-back from the only entry has nothing to
 /// pop, which is the correct behavior: there's no "blank screen"
@@ -185,9 +185,11 @@ private struct StackShell: View {
                 // covered and cannot pop, so the presented entries are
                 // preserved here; each `.sheet`'s own binding is what
                 // removes its entry (swipe down, or a Nav effect from it).
+                // A navigationLink row pushed an entry with no number yet
+                // (NavEntry.link): `seated` gives it one.
                 let stack = ctx.stack
                 let tail = presentedChain(stack, pages)
-                ctx.stack = Array(stack.prefix(1)) + newPushed + tail
+                ctx.stack = Array(stack.prefix(1)) + ctx.seated(newPushed) + tail
             }
         )
 
