@@ -288,9 +288,14 @@ func CheckModuleWith(
 			// before inference) is what keeps the good diagnostics: a
 			// misapplied `Point` reports "the Nth argument to `Point`",
 			// pointing at the offending argument, instead of a generic
-			// "cannot unify" anchored at the whole binding. The runtime
-			// meaning is supplied by a post-typecheck desugar in the loader.
-			if rec, ok := body.(TRecord); ok && rec.Tail == nil {
+			// "cannot unify" anchored at the whole binding. Each use the
+			// checker resolves to it is rewritten into the record-building
+			// lambda once the module is checked (desugarRecordCtors).
+			//
+			// Only an alias whose body is a record type written out is a
+			// constructor, as in Elm: `type alias Spot = Point` names the
+			// same record type and builds nothing, so `Spot` stays a type.
+			if rec, ok := body.(TRecord); ok && rec.Tail == nil && declaresRecordCtor(n) {
 				fieldTypes := make([]Type, len(rec.Order))
 				for i, fname := range rec.Order {
 					fieldTypes[i] = rec.Fields[fname]
@@ -621,6 +626,15 @@ func CheckModuleWith(
 
 	elaborate(res.ExprTypes, CtorsFromEnv(valueEnv), sites)
 	elaborateModuleDicts(mod, s, res.ExprTypes, annotationVars, placeholders, res.ValueTypes)
+
+	// A record alias's constructor is the lambda that builds the record, and
+	// a `<-` binding is Task.andThen: the runtimes are handed exactly those.
+	// Last, because the passes above read the tree as written.
+	for _, d := range mod.Decls {
+		if v, ok := d.(*ast.ValueDecl); ok {
+			v.Body = desugarTaskBinds(desugarRecordCtors(v.Body, res.ExprTypes))
+		}
+	}
 
 	// Everything the runtimes cannot re-derive is now written into the
 	// tree. Mark it, so the evaluating and serializing sides can refuse a

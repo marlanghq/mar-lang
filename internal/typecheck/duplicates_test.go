@@ -171,6 +171,46 @@ type alias Box = { items : List { id : Int, id : String } }
 	checkDuplicate(t, src, "id")
 }
 
+// The same rule for a record VALUE, as Elm has it. A literal or an update
+// that names a field twice would describe one record in its type and build
+// another: one of the two values is dropped, and the runtimes need not agree
+// on which, nor on what JSON.encode writes for it.
+func TestDuplicateFieldInRecordLiteralRejected(t *testing.T) {
+	src := `module M exposing (..)
+doc = JSON.encode { k = 1, k = "a" }
+`
+	msg := checkDuplicate(t, src, "`k` twice")
+	if !strings.Contains(msg, "line 2, column 21") {
+		t.Fatalf("expected the message to point back at the first `k`, got: %v", msg)
+	}
+}
+
+func TestDuplicateFieldInRecordUpdateRejected(t *testing.T) {
+	src := `module M exposing (..)
+base = { m = 1, n = 2 }
+moved = { base | m = 3, m = 4 }
+`
+	checkDuplicate(t, src, "`m` twice")
+}
+
+func TestDuplicateFieldInNestedRecordRejected(t *testing.T) {
+	src := `module M exposing (..)
+outer = { inner = { id = 1, id = 2 } }
+`
+	checkDuplicate(t, src, "`id` twice")
+}
+
+func TestDistinctFieldsInRecordAndUpdateStillWork(t *testing.T) {
+	src := `module M exposing (..)
+base = { m = 1, n = 2 }
+moved = { base | m = 3, n = 4 }
+same = { m = 1, n = { m = 2 } }
+`
+	if _, err := checkSource(t, src); err != nil {
+		t.Fatalf("distinct fields, and one name in two records, should check: %v", err)
+	}
+}
+
 func TestAnnotationAndValuePairingStillWorks(t *testing.T) {
 	// The floor: an annotation and its value share a name on essentially
 	// every declaration in every example, and must stay legal.

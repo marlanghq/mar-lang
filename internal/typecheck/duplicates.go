@@ -80,7 +80,7 @@ func checkDuplicateDecls(mod *ast.Module) error {
 			// `type alias Point = { x : Int }` introduces
 			// `Point : Int -> Point`. An open row (`{ r | x : Int }`)
 			// builds no constructor, so it claims nothing.
-			if rec, ok := n.Body.(*ast.TypeRecord); ok && rec.Extends == "" {
+			if declaresRecordCtor(n) {
 				site := declSite{n.Pos, fmt.Sprintf("the record constructor that `type alias %s` introduces", n.Name), "record constructors"}
 				if err := claim(values, n.Name, site); err != nil {
 					return err

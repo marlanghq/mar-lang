@@ -183,8 +183,8 @@ func replEvalExpr(exprSrc string, tEnv *typecheck.TypeEnv, rEnv *runtime.Env, su
 	if err != nil {
 		return nil, nil, err
 	}
-	typecheck.ElaborateExpr(vd.Body, subst, typecheck.CtorsFromEnv(tEnv))
-	v, err := runtime.Eval(vd.Body, rEnv)
+	body := typecheck.ElaborateExpr(vd.Body, subst, typecheck.CtorsFromEnv(tEnv))
+	v, err := runtime.Eval(body, rEnv)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -208,8 +208,8 @@ func replBind(name, exprSrc string, tEnv *typecheck.TypeEnv, rEnv *runtime.Env, 
 	if err != nil {
 		return err
 	}
-	typecheck.ElaborateExpr(vd.Body, subst, typecheck.CtorsFromEnv(tEnv))
-	v, err := runtime.Eval(vd.Body, rEnv)
+	body := typecheck.ElaborateExpr(vd.Body, subst, typecheck.CtorsFromEnv(tEnv))
+	v, err := runtime.Eval(body, rEnv)
 	if err != nil {
 		return err
 	}

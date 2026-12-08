@@ -416,10 +416,14 @@ func elaborateModuleDicts(mod *ast.Module, s *Subst, exprTypes map[ast.Expr]Type
 
 // ElaborateExpr elaborates one expression checked on its own, as the REPL
 // checks a line: elaborate's per-node decisions, plus the dictionaries of
-// any `let` inside it. s must have had expression tracking on while e was
-// inferred.
-func ElaborateExpr(e ast.Expr, s *Subst, tags CtorLookup) {
+// any `let` inside it, its record-alias constructors written as the lambdas
+// that build the records, and its `<-` bindings written as Task.andThen. It
+// returns the expression to evaluate, which is not e when e itself is a
+// constructor reference or a `let` that starts with a `<-`. s must have had
+// expression tracking on while e was inferred.
+func ElaborateExpr(e ast.Expr, s *Subst, tags CtorLookup) ast.Expr {
 	exprTypes := s.ExtractExprTypes()
 	elaborate(exprTypes, tags, exprWireSites(e, s, exprTypes))
 	newDictElab(s, func(x ast.Expr) Type { return exprTypes[x] }).run(nil, []ast.Expr{e})
+	return desugarTaskBinds(desugarRecordCtors(e, exprTypes))
 }

@@ -6,6 +6,7 @@ import (
 
 	"mar/internal/ast"
 	"mar/internal/parser"
+	"mar/internal/stdnames"
 )
 
 // List.sum is one name over two element types, and the checker is the only
@@ -132,8 +133,8 @@ count =
 	}
 	// Source order: the Decimal one, then the Int one.
 	dec := refs[0]
-	if dec.Impl != "listSumWith" || len(dec.Dicts) != 1 || !dec.Dicts[0].Decimal {
-		t.Errorf("Decimal call site: Impl = %q, Dicts = %+v; want listSumWith with the Decimal dictionary", dec.Impl, dec.Dicts)
+	if dec.Impl != stdnames.ListSumWithDict || len(dec.Dicts) != 1 || !dec.Dicts[0].Decimal {
+		t.Errorf("Decimal call site: Impl = %q, Dicts = %+v; want %s with the Decimal dictionary", dec.Impl, dec.Dicts, stdnames.ListSumWithDict)
 	}
 	if refs[1].Impl != "" || refs[1].Dicts != nil {
 		t.Errorf("Int call site: Impl = %q, Dicts = %+v; want neither (the plain List.sum)", refs[1].Impl, refs[1].Dicts)
@@ -145,9 +146,69 @@ count =
 // keeps the language at one name.
 func TestDecimalImplementationsAreNotWritable(t *testing.T) {
 	env := BaseEnv()
-	for _, name := range []string{"listSumWith", "listProductWith", "Decimal.sum"} {
+	for _, name := range []string{stdnames.ListSumWithDict, stdnames.ListProductWithDict, "Decimal.sum"} {
 		if _, ok := env.Lookup(name); ok {
 			t.Errorf("%s is reachable from Mar source; it must stay internal", name)
 		}
+	}
+}
+
+// Absent from the env is not enough: the runtimes look a reference's Impl up
+// in the environment around it, where a definition of the program hides a
+// builtin of the same name. So the names cannot be ones a program can define,
+// and a program's own listSumWith and listProductWith are ordinary functions
+// that no reference to List.sum or List.product reads.
+func TestDictionaryNativesHaveNamesNoProgramCanDefine(t *testing.T) {
+	for _, name := range []string{stdnames.ListSumWithDict, stdnames.ListProductWithDict} {
+		src := "module Main exposing (..)\n\n\n" + name + " : Int -> Int\n" + name + " n =\n    n\n"
+		if _, err := parser.Parse(src); err == nil {
+			t.Errorf("a program can define %s, so its definition would hide the native", name)
+		}
+	}
+
+	mod, err := parser.Parse(`module Main exposing (..)
+
+
+listSumWith : Int -> Int
+listSumWith n =
+    n * 100
+
+
+listProductWith : Int -> Int
+listProductWith n =
+    n * 1000
+
+
+total : Decimal
+total =
+    List.sum [ 1.5 ] + List.product [ 2.5 ] + Decimal.fromInt (listSumWith 1 + listProductWith 1)
+`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if _, err := CheckModule(mod); err != nil {
+		t.Fatalf("typecheck: %v", err)
+	}
+	var impls []string
+	var walk func(e ast.Expr)
+	walk = func(e ast.Expr) {
+		switch n := e.(type) {
+		case *ast.EQualified:
+			impls = append(impls, n.Name+"="+n.Impl)
+		case *ast.EVar:
+			impls = append(impls, n.Name+"="+n.Impl)
+		}
+		ast.EachChild(e, walk)
+	}
+	for _, d := range mod.Decls {
+		if vd, ok := d.(*ast.ValueDecl); ok && vd.Name == "total" {
+			walk(vd.Body)
+		}
+	}
+	got := strings.Join(impls, " ")
+	want := "sum=" + stdnames.ListSumWithDict + " product=" + stdnames.ListProductWithDict +
+		" fromInt= listSumWith= listProductWith="
+	if got != want {
+		t.Errorf("references in total read %q, want %q", got, want)
 	}
 }

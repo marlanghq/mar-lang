@@ -5132,7 +5132,9 @@
       l.xs.length === 0 ? apply(dict, VInt(unit)) : apply(fold, l));
     const listSumImpl = numericFold('listSum', decAddV, (a, b) => checkedInt(a, '+', b, a + b).n, () => VInt(0));
     def('listSum', listSumImpl);
-    def('listSumWith', numericFoldWith(listSumImpl, 0));
+    // `$` keeps the name out of reach of a program's own definitions, which
+    // would otherwise hide it (internal/stdnames/numdict.go).
+    def('$listSumWith', numericFoldWith(listSumImpl, 0));
     def('List.sum', listSumImpl);
     def('listFilter', native(2, ([fn, l]) => VList(l.xs.filter(x => apply(fn, x).b))));
     def('List.filter', native(2, ([fn, l]) => VList(l.xs.filter(x => apply(fn, x).b))));
@@ -5349,7 +5351,7 @@
     const listProductImpl = numericFold('listProduct', decMulV, (a, b) => checkedInt(a, '*', b, a * b).n, () => VInt(1));
     def('listProduct', listProductImpl);
     def('List.product', listProductImpl);
-    def('listProductWith', numericFoldWith(listProductImpl, 1));
+    def('$listProductWith', numericFoldWith(listProductImpl, 1));
 
     // listSort / listSortBy / listSortWith: Array.prototype.sort is
     // stable in all modern JS engines (ES2019+), so insertion order

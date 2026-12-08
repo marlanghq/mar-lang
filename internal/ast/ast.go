@@ -482,8 +482,9 @@ type EQualified struct {
 	// polymorphic form by every reference that passes anything but Int;
 	// `List.sum : List number -> number` has two zeroes, VInt 0 and
 	// Decimal 0, so the same reference reads the native that takes the
-	// dictionary (listSumWith). Neither name is in the typecheck env, so
-	// what Impl points at stays unwritable from Mar source.
+	// dictionary (stdnames.ListSumWithDict). Every name Impl holds contains
+	// a `$`, which no Mar identifier can, so no definition of the program
+	// can hide what Impl points at.
 	Impl string
 
 	// Dicts: see EVar.Dicts. A definition imported from another module

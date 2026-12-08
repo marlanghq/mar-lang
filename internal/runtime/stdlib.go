@@ -10,6 +10,8 @@ import (
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
+
+	"mar/internal/stdnames"
 )
 
 // maxBuiltinExpansion bounds how many elements (or output bytes) a single
@@ -96,8 +98,8 @@ func stdlib() map[string]Value {
 			}
 			return acc, nil
 		}),
-		"listSum":     nativeFn(1, numericFold("listSum", decAdd, addInts, VInt{V: 0})),
-		"listSumWith": nativeFn(2, numericFoldWith(numericFold("listSum", decAdd, addInts, VInt{V: 0}), 0)),
+		"listSum":                nativeFn(1, numericFold("listSum", decAdd, addInts, VInt{V: 0})),
+		stdnames.ListSumWithDict: nativeFn(2, numericFoldWith(numericFold("listSum", decAdd, addInts, VInt{V: 0}), 0)),
 		"listRange": nativeFn(2, func(args []Value) (Value, error) {
 			from, ok1 := args[0].(VInt)
 			to, ok2 := args[1].(VInt)
@@ -502,8 +504,8 @@ func stdlib() map[string]Value {
 			return VCtor{Tag: "Just", Args: []Value{best}}, nil
 		}),
 		// listProduct : List number -> number, mirrors listSum's shape.
-		"listProduct":     nativeFn(1, numericFold("listProduct", decMul, mulInts, VInt{V: 1})),
-		"listProductWith": nativeFn(2, numericFoldWith(numericFold("listProduct", decMul, mulInts, VInt{V: 1}), 1)),
+		"listProduct":                nativeFn(1, numericFold("listProduct", decMul, mulInts, VInt{V: 1})),
+		stdnames.ListProductWithDict: nativeFn(2, numericFoldWith(numericFold("listProduct", decMul, mulInts, VInt{V: 1}), 1)),
 		// listSort : List a -> List a, comparable elements via the
 		// shared compareValues. Mirrors Elm: stable sort.
 		"listSort": nativeFn(1, func(args []Value) (Value, error) {

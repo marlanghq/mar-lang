@@ -16,7 +16,9 @@ import (
 // with no error at all, and a helper exported from another module stops
 // `mar check` itself. The List.sum and List.product cases are the same
 // question for an empty list, whose answer is the member's 0 or 1; and the
-// program's own `listSum` has to stay its own.
+// program's own `listSum` has to stay its own. So do its own `listSumWith` and
+// `listProductWith`: ordinary names a program may define, which must not stand
+// in for the natives List.sum and List.product read with a dictionary.
 
 // NumDictEntry is the value the runtimes render.
 const NumDictEntry = "Main.results"
@@ -142,6 +144,16 @@ listSum xs =
     List.foldl (\x acc -> x + acc) 100.0 xs
 
 
+listSumWith : Int -> Int
+listSumWith n =
+    n * 100
+
+
+listProductWith : Int -> Int
+listProductWith n =
+    n * 1000
+
+
 results : String
 results =
     let
@@ -188,6 +200,8 @@ results =
         , "sumLet.int=" ++ int (sumL [ 2, 3 ])
         , "sumLet.dec.empty=" ++ dec (sumL [])
         , "ownListSum.dec=" ++ dec (listSum [ 0.5 ])
+        , "prod.dec=" ++ dec (List.product [ 1.5, 2.0 ])
+        , "ownWith.int=" ++ int (listSumWith 2 + listProductWith 1)
         ]
 `,
 }
@@ -230,11 +244,19 @@ var NumDictExpected = map[string]string{
 	"sumLet.int":       "5",
 	"sumLet.dec.empty": "0",
 	"ownListSum.dec":   "100.5",
+	"prod.dec":         "3.00",
+	"ownWith.int":      "1200",
 }
 
 // CheckNumDict compares one runtime's rendering of NumDictEntry with
 // NumDictExpected and returns a line per difference, empty when it is right.
 func CheckNumDict(who, out string) []string {
+	return checkCases(who, out, NumDictExpected)
+}
+
+// checkCases compares out, cases written `label=answer` and joined by `;`,
+// with expected, and returns a line per difference, empty when they agree.
+func checkCases(who, out string, expected map[string]string) []string {
 	got := map[string]string{}
 	for _, c := range strings.Split(out, ";") {
 		if j := strings.Index(c, "="); j > 0 {
@@ -242,7 +264,7 @@ func CheckNumDict(who, out string) []string {
 		}
 	}
 	var problems []string
-	for name, want := range NumDictExpected {
+	for name, want := range expected {
 		g, ok := got[name]
 		switch {
 		case !ok:
@@ -252,7 +274,7 @@ func CheckNumDict(who, out string) []string {
 		}
 	}
 	for name, g := range got {
-		if _, ok := NumDictExpected[name]; !ok {
+		if _, ok := expected[name]; !ok {
 			problems = append(problems, fmt.Sprintf("%s: %s answers %s, and no expectation covers it", name, who, g))
 		}
 	}

@@ -53,29 +53,34 @@ func TestTheInferencerVisitsEveryExpression(t *testing.T) {
 		if err != nil {
 			continue // a file that does not parse is not this test's subject
 		}
+		// The sites are the tree as parsed. Once it has elaborated a
+		// module, the checker writes each `<-` as Task.andThen and each
+		// record alias's constructor as the lambda that builds the record
+		// (desugarTaskBinds, desugarRecordCtors). The nodes those add are
+		// lambdas, their parameters, records of the parameters and a
+		// reference to Task.andThen: none takes a mark, and every node
+		// they wrap is one of these sites.
+		var nodes []exprSite
+		for _, d := range mod.Decls {
+			if v, ok := d.(*ast.ValueDecl); ok {
+				collectExprSites(v.Body, len(v.Params) == 0, &nodes)
+			}
+		}
 		res, err := CheckModule(mod)
 		if err != nil || res == nil || res.ExprTypes == nil {
 			continue
 		}
 		checked++
-		for _, d := range mod.Decls {
-			v, ok := d.(*ast.ValueDecl)
-			if !ok {
+		for _, site := range nodes {
+			total++
+			if _, seen := res.ExprTypes[site.expr]; seen || site.pathLiteral {
 				continue
 			}
-			var nodes []exprSite
-			collectExprSites(v.Body, len(v.Params) == 0, &nodes)
-			for _, site := range nodes {
-				total++
-				if _, seen := res.ExprTypes[site.expr]; seen || site.pathLiteral {
-					continue
-				}
-				kind := fmt.Sprintf("%T", site.expr)
-				unvisited[kind]++
-				if len(where) < 10 {
-					p := site.expr.Position()
-					where = append(where, fmt.Sprintf("%s:%d:%d %s", filepath.Base(f), p.Line, p.Column, kind))
-				}
+			kind := fmt.Sprintf("%T", site.expr)
+			unvisited[kind]++
+			if len(where) < 10 {
+				p := site.expr.Position()
+				where = append(where, fmt.Sprintf("%s:%d:%d %s", filepath.Base(f), p.Line, p.Column, kind))
 			}
 		}
 	}

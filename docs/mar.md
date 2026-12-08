@@ -140,6 +140,8 @@ Rules:
 - **No cycles.** If `A` imports `B`, `B` cannot import `A`.
 - **Path = module name.** `Backend/Posts.mar` is `module Backend.Posts`.
 - **Private by default.** Only what's in `exposing (...)` is visible.
+- **A module's own names come first.** A constructor the module declares, of a custom type or a record alias, hides one with the same name that an import exposes, as in Elm. The imported one is still reachable qualified: `Geo.Point`.
+- **Between two imports, the later one wins.** When two imports both expose a name, the bare name means the one from the import listed last, and the other is reachable qualified. Elm refuses such a bare name as ambiguous.
 - **`exposing (..)`** is recommended for builder DSLs (`Entity`, `Default`); qualified imports are recommended for `Repo` and similar.
 
 ### 2.4 Migrations
@@ -247,8 +249,10 @@ Standard Elm syntax:
 - `\x -> body` for lambdas
 - `case expr of ...` for pattern matching
 - `let x = ... in body` for local bindings
-- `let x <- task in body` for chaining backend Tasks (sugared `Task.andThen`)
+- `let x <- task in body` for chaining Tasks (sugar for `Task.andThen`, see 3.7; Elm has no `<-`)
 - `|>` for pipelines
+
+A record alias's name also builds the record, as in Elm: `type alias Point = { x : Int, y : Int }` gives `Point : Int -> Int -> Point`. Only an alias written as a record type builds one; `type alias Spot = Point` is the same type under another name, and `Spot` builds nothing. The record alias's name is a function and not a constructor a `case` can match, because a record carries no tag; a pattern takes a record apart by its fields, `{ x, y }`. A record literal or a record update names each field once.
 
 Booleans combine with `&&` and `||`. Negation is the function `not`, not a prefix operator — Mar has none — so it is written `not busy` and composes like anything else: `List.filter (\m -> not m.seen) rows`.
 
@@ -405,7 +409,7 @@ Neither type carries an error index. On the backend a `Task` aborts with `Task.f
 
 ### 3.7 Task chaining: `let <-`
 
-Sugar for `Task.andThen`, on the backend. Each `<-` binds the result of one `Task` before the next runs:
+Sugar for `Task.andThen`. Inside a `let`, `name <- task` runs a `Task` and binds what it produces; the bindings after it and the body run once it has, so each `<-` finishes before the next starts:
 
 ```elm
 toggle id =
@@ -417,7 +421,15 @@ toggle id =
         Nothing   -> Task.succeed Nothing
 ```
 
-Equivalent to `Repo.findById tasks id |> Task.andThen (\found -> ...)`.
+Equivalent to `Repo.findById tasks id |> Task.andThen (\found -> ...)`. The rules follow from that reading:
+
+- The right side of `<-` has to be a `Task`. Anything else is a type error that names the `<-`; a plain value is bound with `=`.
+- A `let` with a `<-` is a `Task` itself, so what it ends with has to be a `Task` too. Wrap a plain result in `Task.succeed`.
+- `=` and `<-` bindings mix in any order. A binding after a `<-` can use what it bound.
+- The left side is a name, `_`, or a pattern that matches every value, as in any `let`: `( rows, total ) <- loadPage`.
+- What a `<-` binds has one type, as a lambda parameter does. It is not generalized the way a `let x = ...` binding is.
+
+Elm has no `<-`: there the same chain is written with `Task.andThen` and a lambda, which works in Mar as well. The compiler rewrites each `<-` into exactly that before the program runs, so the server, the browser and the phone all run `Task.andThen`.
 
 ### 3.8 Error handling
 

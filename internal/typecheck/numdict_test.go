@@ -5,6 +5,7 @@ import (
 
 	"mar/internal/ast"
 	"mar/internal/parser"
+	"mar/internal/stdnames"
 )
 
 // What the dictionary pass (numdict.go, ADR 0045) writes onto the tree. The
@@ -283,9 +284,9 @@ func TestNumDictListSumTakesTheEnclosingDictionary(t *testing.T) {
 	if len(refs) != 1 || refs[0].Name != "sum" {
 		t.Fatalf("expected the one List.sum reference in total")
 	}
-	if refs[0].Impl != "listSumWith" || len(refs[0].Dicts) != 1 || refs[0].Dicts[0].Param != total.Dicts[0] {
-		t.Errorf("List.sum in total: Impl %q, Dicts %+v; want listSumWith with total's %q",
-			refs[0].Impl, refs[0].Dicts, total.Dicts[0])
+	if refs[0].Impl != stdnames.ListSumWithDict || len(refs[0].Dicts) != 1 || refs[0].Dicts[0].Param != total.Dicts[0] {
+		t.Errorf("List.sum in total: Impl %q, Dicts %+v; want %s with total's %q",
+			refs[0].Impl, refs[0].Dicts, stdnames.ListSumWithDict, total.Dicts[0])
 	}
 }
 

@@ -395,16 +395,34 @@ func inferLet(n *ast.ELet, env *TypeEnv, s *Subst) (Type, error) {
 	if err := checkPatternNames(blockPats...); err != nil {
 		return nil, err
 	}
+	return inferLetFrom(n, 0, env, s)
+}
 
-	cur := env
-	for i := range n.Bindings {
+// inferLetFrom checks the bindings of n from index `from` on, then its body,
+// with cur holding everything bound before them.
+//
+// A `pattern <- task` binding is Task.andThen: its right side has to be a
+// `Task a`, the pattern binds the `a` it produces, and the bindings after it
+// with the body are the function Task.andThen hands that value to. So the
+// rest of the block is checked as that function's body, and has to come to
+// a Task too, which is what the whole block then is. desugarTaskBinds writes
+// the same reading onto the tree for the runtimes.
+func inferLetFrom(n *ast.ELet, from int, cur *TypeEnv, s *Subst) (Type, error) {
+	for i := from; i < len(n.Bindings); i++ {
 		b := &n.Bindings[i]
-		// IsBind (`x <- effect` syntax) currently checks like a regular
-		// binding. Strict typing of effect bind chains would unwrap the
-		// Effect on the RHS and bind `x` to the inner type.
 		tBound, err := Infer(b.Body, cur, s)
 		if err != nil {
 			return nil, err
+		}
+		if b.IsBind {
+			produced := FreshVar()
+			if err := Unify(tBound, TTask(produced), s); err != nil {
+				return nil, errorfExpr(b.Body,
+					"the right side of `<-` has to be a Task, but its type is %s.\n"+
+						"  `%s <- task` runs the Task and binds what it produces. To bind a value that is not a Task, write `%s = ...`",
+					Pretty(s.Apply(tBound)), patternText(b.Pattern), patternText(b.Pattern))
+			}
+			tBound = produced
 		}
 		// Simple variable / wildcard binders keep the let-polymorphism
 		// path: Generalize the bound type so the binding gets a forall
@@ -419,6 +437,12 @@ func inferLet(n *ast.ELet, env *TypeEnv, s *Subst) (Type, error) {
 		// records of polymorphic values are exotic.
 		switch b.Pattern.(type) {
 		case *ast.PVar, *ast.PWildcard:
+			if b.IsBind {
+				// What a Task produces reaches the rest of the block as a
+				// lambda parameter does: one type, not a scheme.
+				cur = bindPattern(b.Pattern, tBound, cur)
+				break
+			}
 			scheme := Generalize(cur, tBound, s)
 			if f, ok := scheme.(TForall); ok && s.lets != nil {
 				if _, named := b.Pattern.(*ast.PVar); named {
@@ -453,8 +477,34 @@ func inferLet(n *ast.ELet, env *TypeEnv, s *Subst) (Type, error) {
 			}
 			cur = newEnv
 		}
+		if b.IsBind {
+			tRest, err := inferLetFrom(n, i+1, cur, s)
+			if err != nil {
+				return nil, err
+			}
+			result := FreshVar()
+			if err := Unify(tRest, TTask(result), s); err != nil {
+				return nil, errorfExpr(n.Body,
+					"this `let` binds with `<-` on line %d, so what it ends with has to be a Task too, but its type is %s.\n"+
+						"  Everything after `%s <- ...` runs once that Task has produced its value. Wrap a plain value with `Task.succeed`",
+					b.Pos.Line, Pretty(s.Apply(tRest)), patternText(b.Pattern))
+			}
+			return s.Apply(TTask(result)), nil
+		}
 	}
 	return Infer(n.Body, cur, s)
+}
+
+// patternText spells a binding's pattern the way a message quotes it back:
+// the name for a variable, `_` for a wildcard, and `...` for anything larger.
+func patternText(p ast.Pattern) string {
+	switch pat := p.(type) {
+	case *ast.PVar:
+		return pat.Name
+	case *ast.PWildcard:
+		return "_"
+	}
+	return "..."
 }
 
 func inferTuple(n *ast.ETuple, env *TypeEnv, s *Subst) (Type, error) {
@@ -490,6 +540,11 @@ func inferList(n *ast.EList, env *TypeEnv, s *Subst) (Type, error) {
 }
 
 func inferRecord(n *ast.ERecord, env *TypeEnv, s *Subst) (Type, error) {
+	if err := checkFieldsOnce(n.Fields, "this record gives the field `%s` twice: the first is on line %d, column %d.\n"+
+		"  A record holds one value per field, so one of the two would be lost.\n"+
+		"  Delete one of them, or rename it"); err != nil {
+		return nil, err
+	}
 	fields := make(map[string]Type, len(n.Fields))
 	order := make([]string, 0, len(n.Fields))
 	for _, f := range n.Fields {
@@ -510,6 +565,11 @@ func inferRecordUpdate(n *ast.ERecordUpdate, env *TypeEnv, s *Subst) (Type, erro
 	if err != nil {
 		return nil, err
 	}
+	if err := checkFieldsOnce(n.Fields, "this update sets the field `%s` twice: the first is on line %d, column %d.\n"+
+		"  A record holds one value per field, so one of the two would be lost.\n"+
+		"  Delete one of them"); err != nil {
+		return nil, err
+	}
 	// Each updated field must exist on the record. Use row polymorphism:
 	// require base to be { row | fi : ti } where ti is the type of vi.
 	updateFields := make(map[string]Type, len(n.Fields))
@@ -528,6 +588,22 @@ func inferRecordUpdate(n *ast.ERecordUpdate, env *TypeEnv, s *Subst) (Type, erro
 		return nil, errorf(n.Pos, "record update: %v", err)
 	}
 	return s.Apply(tBase), nil
+}
+
+// checkFieldsOnce refuses a record literal or a record update that names one
+// field twice, as Elm does: a record holds one value per field, so one of the
+// two values would be dropped without a word, and the program does not say
+// which. msg takes the field's name and the line and column of its first
+// occurrence; the error points at the second.
+func checkFieldsOnce(fields []ast.RecField, msg string) error {
+	seen := make(map[string]ast.Pos, len(fields))
+	for _, f := range fields {
+		if prior, dup := seen[f.Name]; dup {
+			return errorf(f.Pos, msg, f.Name, prior.Line, prior.Column)
+		}
+		seen[f.Name] = f.Pos
+	}
+	return nil
 }
 
 // inferFieldAccess: expr.field
@@ -677,6 +753,27 @@ func instantiateCtorArg(argType Type, ctorResult Type, subjectArgs []Type) Type 
 	return substituteVars(argType, subst)
 }
 
+// appliedResult is what a function or constructor type gives once every
+// argument is applied: the type after its last arrow.
+func appliedResult(t Type) Type {
+	for {
+		arrow, ok := t.(TArrow)
+		if !ok {
+			return t
+		}
+		t = arrow.To
+	}
+}
+
+// recordPatternHint spells the record pattern that binds every field of rec,
+// in declaration order: `{ left, right }`.
+func recordPatternHint(rec TRecord) string {
+	if len(rec.Order) == 0 {
+		return "{}"
+	}
+	return "{ " + strings.Join(rec.Order, ", ") + " }"
+}
+
 // inferPattern returns the type the pattern matches and an extended env
 // with any bound variables.
 func inferPattern(p ast.Pattern, env *TypeEnv, s *Subst) (Type, *TypeEnv, error) {
@@ -711,6 +808,15 @@ func inferPattern(p ast.Pattern, env *TypeEnv, s *Subst) (Type, *TypeEnv, error)
 			return nil, env, errorf(pat.Pos, "unknown constructor: %s", lookupName)
 		}
 		ctorType := Instantiate(ctorScheme)
+		if rec, ok := recordCtorResult(ctorType); ok {
+			// A record alias's name builds the record when it is applied,
+			// but there is no tag in the value for a pattern to match: the
+			// branch could never be taken. Elm refuses it the same way.
+			return nil, env, errorf(pat.Pos,
+				"`%s` builds a record when it is called as a function, but a pattern cannot take a record apart with it.\n"+
+					"  Match the record with a name, or with its fields as `%s`, and read the fields from there",
+				lookupName, recordPatternHint(rec))
+		}
 		// The constructor has type "a1 -> a2 -> ... -> Result". We unify
 		// each pattern arg with the corresponding param type.
 		curEnv := env

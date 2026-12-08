@@ -1257,9 +1257,10 @@ func stdlibBindings() map[string]Type {
 		// listSum : List number -> number. Its answer on an empty list
 		// depends on the member, so it takes a `number` dictionary like a
 		// polymorphic definition does (ADR 0045): a reference at Int reads
-		// listSum, any other passes the dictionary to listSumWith.
+		// listSum, any other passes the dictionary to the native named by
+		// stdnames.ListSumWithDict.
 		"listSum": TForall{Vars: []int{num.ID}, Body: TArrow{From: TList(num), To: num},
-			Dicts: []int{num.ID}, Poly: "listSumWith"},
+			Dicts: []int{num.ID}, Poly: stdnames.ListSumWithDict},
 		"listRange":   TArrow{From: TInt, To: TArrow{From: TInt, To: TList(TInt)}},
 		"listReverse": TForall{Vars: []int{a.ID}, Body: TArrow{From: TList(a), To: TList(a)}},
 		"listHead":    TForall{Vars: []int{a.ID}, Body: TArrow{From: TList(a), To: TMaybe(a)}},
@@ -1372,7 +1373,7 @@ func stdlibBindings() map[string]Type {
 		},
 		// listProduct : List number -> number (same shape as listSum)
 		"listProduct": TForall{Vars: []int{num.ID}, Body: TArrow{From: TList(num), To: num},
-			Dicts: []int{num.ID}, Poly: "listProductWith"},
+			Dicts: []int{num.ID}, Poly: stdnames.ListProductWithDict},
 		// listSort : List comparable -> List comparable
 		"listSort": TForall{
 			Vars: []int{ord.ID},

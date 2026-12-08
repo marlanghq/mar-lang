@@ -684,7 +684,9 @@ enum MarBuiltins {
         let listSum = numericFold(DecMath.decAdd, MarInt.add, .int(0))
         env.define("listSum",  .fn(listSum))
         env.define("List.sum", .fn(listSum))
-        env.define("listSumWith", .fn(numericFoldWith(DecMath.decAdd, { $0 + $1 }, 0)))
+        // `$` keeps the name out of reach of a program's own definitions,
+        // which would otherwise hide it (internal/stdnames/numdict.go).
+        env.define("$listSumWith", .fn(numericFoldWith(DecMath.decAdd, MarInt.add, 0)))
 
         let listFilter = MarFn.native(2) { args in
             guard case .list(let xs) = args[1] else {

@@ -58,3 +58,56 @@ func EachChild(e Expr, visit func(Expr)) {
 		visit(n.Inner)
 	}
 }
+
+// MapChildren replaces every expression directly inside e with what rewrite
+// returns for it, in source order, and returns e. Like EachChild it does not
+// recurse: a rewrite of the whole tree calls itself from rewrite. Leaves are
+// returned as they are.
+func MapChildren(e Expr, rewrite func(Expr) Expr) Expr {
+	switch n := e.(type) {
+	case *EApp:
+		n.Fn = rewrite(n.Fn)
+		n.Arg = rewrite(n.Arg)
+	case *EBinop:
+		n.Left = rewrite(n.Left)
+		n.Right = rewrite(n.Right)
+	case *ELambda:
+		n.Body = rewrite(n.Body)
+	case *EIf:
+		n.Cond = rewrite(n.Cond)
+		n.Then = rewrite(n.Then)
+		n.Else = rewrite(n.Else)
+	case *ECase:
+		n.Subject = rewrite(n.Subject)
+		for i := range n.Branches {
+			n.Branches[i].Body = rewrite(n.Branches[i].Body)
+		}
+	case *ELet:
+		for i := range n.Bindings {
+			n.Bindings[i].Body = rewrite(n.Bindings[i].Body)
+		}
+		n.Body = rewrite(n.Body)
+	case *ETuple:
+		for i := range n.Members {
+			n.Members[i] = rewrite(n.Members[i])
+		}
+	case *EList:
+		for i := range n.Elements {
+			n.Elements[i] = rewrite(n.Elements[i])
+		}
+	case *ERecord:
+		for i := range n.Fields {
+			n.Fields[i].Value = rewrite(n.Fields[i].Value)
+		}
+	case *ERecordUpdate:
+		n.Record = rewrite(n.Record)
+		for i := range n.Fields {
+			n.Fields[i].Value = rewrite(n.Fields[i].Value)
+		}
+	case *EFieldAccess:
+		n.Record = rewrite(n.Record)
+	case *ENegate:
+		n.Inner = rewrite(n.Inner)
+	}
+	return e
+}
