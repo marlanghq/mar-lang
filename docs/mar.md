@@ -989,6 +989,8 @@ update msg model =
 
 The `Result` the page receives carries `Service.Error` in its `Err` (transport failure) and the declared response in `Ok`, which holds any domain outcome. See section 3.6 for the full error model.
 
+The program sent to the browser and the phone holds what the pages reach: each page, the top-level values it names, and the ones those name, across modules. A top-level value no page reaches stays on the server, even in a module a page imports, and so does every service implementation. A local of the same name (a parameter, a `let`, a `case` branch) is the local, so a page whose `update` says `Got (Ok questions) ->` does not ship a server-side `questions`.
+
 ### 6.1 Noticing a deploy from an open tab
 
 A page load pins the runtime and the program together: the HTML carries the program inline, both revalidate on every load, and a fresh load is always internally consistent. The case a fresh load cannot cover is the tab nobody reloads. Leave an app open, deploy, and that tab keeps running last week's code while its service calls land on today's server.

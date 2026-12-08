@@ -102,7 +102,8 @@ func (idx *declIndex) reach(module, name string) {
 		return // builtin, stdlib, or a name from a module we were not given
 	}
 	idx.reached[key] = true
-	idx.walk(module, vd.Body)
+	bound := locals{}
+	bound.with(patternsBinding(vd.Params), func() { idx.walk(module, vd.Body, bound) })
 }
 
 // candidates resolves a bare name as written inside module `from`: the
@@ -137,23 +138,78 @@ func (idx *declIndex) candidates(from, name string) []string {
 	return out
 }
 
-func (idx *declIndex) walk(from string, e ast.Expr) {
+// walk marks the declarations e refers to. A name bound around it (a
+// parameter, a lambda's, a `let`'s or a case branch's) is a local and refers
+// to no declaration, whatever top-level value shares its name: a page's
+// `Got (Ok questions) -> ...` must not ship a server-only `questions`.
+//
+// The scopes are the type checker's (walkScoped in internal/typecheck): a
+// `let` binding sees the bindings before it and not itself, and the body sees
+// them all. Where a runtime binds more than that, the walk only keeps more.
+func (idx *declIndex) walk(from string, e ast.Expr, bound locals) {
 	switch x := e.(type) {
 	case nil:
 		return
 	case *ast.EVar:
+		if bound[x.Name] > 0 {
+			return
+		}
 		for _, m := range idx.candidates(from, x.Name) {
 			idx.reach(m, x.Name)
 		}
+		return
 	case *ast.EQualified:
 		// The checker has already replaced an import alias with the module it
 		// stands for, so the qualifier is a module name. An unknown module
 		// here simply finds nothing.
 		idx.reach(joinModuleName(x.Module), x.Name)
+		return
+	case *ast.ELambda:
+		bound.with(patternsBinding(x.Params), func() { idx.walk(from, x.Body, bound) })
+		return
+	case *ast.ELet:
+		var names []string
+		for _, b := range x.Bindings {
+			bound.with(names, func() { idx.walk(from, b.Body, bound) })
+			names = ast.PatternNames(b.Pattern, names)
+		}
+		bound.with(names, func() { idx.walk(from, x.Body, bound) })
+		return
+	case *ast.ECase:
+		idx.walk(from, x.Subject, bound)
+		for _, b := range x.Branches {
+			bound.with(ast.PatternNames(b.Pattern, nil), func() { idx.walk(from, b.Body, bound) })
+		}
+		return
 	}
-	// Every other kind reaches a declaration only through its children, if it
-	// has any (literals, EUnit, ECtor and EFieldAccessor have none).
-	ast.EachChild(e, func(child ast.Expr) { idx.walk(from, child) })
+	// Every other kind binds nothing and reaches a declaration only through
+	// its children, if it has any (literals, EUnit, ECtor and EFieldAccessor
+	// have none).
+	ast.EachChild(e, func(child ast.Expr) { idx.walk(from, child, bound) })
+}
+
+// locals counts, for each name, the binders around the current node that
+// introduce it.
+type locals map[string]int
+
+func (l locals) with(names []string, f func()) {
+	for _, n := range names {
+		l[n]++
+	}
+	f()
+	for _, n := range names {
+		if l[n]--; l[n] == 0 {
+			delete(l, n)
+		}
+	}
+}
+
+func patternsBinding(ps []ast.Pattern) []string {
+	var out []string
+	for _, p := range ps {
+		out = ast.PatternNames(p, out)
+	}
+	return out
 }
 
 // backendOnlyLeak reports a declaration that survived pruning and still calls

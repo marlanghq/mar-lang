@@ -250,28 +250,7 @@ func (s scope) with(names []string, f func()) {
 
 // patternNames appends the names a pattern binds.
 func patternNames(p ast.Pattern, out []string) []string {
-	switch q := p.(type) {
-	case *ast.PVar:
-		out = append(out, q.Name)
-	case *ast.PCtor:
-		for _, a := range q.Args {
-			out = patternNames(a, out)
-		}
-	case *ast.PTuple:
-		for _, m := range q.Members {
-			out = patternNames(m, out)
-		}
-	case *ast.PRecord:
-		out = append(out, q.Fields...)
-	case *ast.PList:
-		for _, el := range q.Elements {
-			out = patternNames(el, out)
-		}
-	case *ast.PCons:
-		out = patternNames(q.Head, out)
-		out = patternNames(q.Tail, out)
-	}
-	return out
+	return ast.PatternNames(p, out)
 }
 
 func patternsNames(ps []ast.Pattern) []string {
