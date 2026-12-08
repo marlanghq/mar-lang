@@ -69,6 +69,40 @@ func scramble(n int64) uint64 {
 	return s
 }
 
+// intOffset is Random.int's draw: a number in [0, span) and the state after
+// it. span is at least 1 and at most 2^54 - 1, the most values two Ints can
+// bound. runtime.js (randomInt, intOffsetWide) and MarBuiltins.swift
+// (randomIntOffset) take the same steps, so a seed gives the same numbers on
+// every runtime.
+//
+// A span of up to 2^32 takes one 32-bit output reduced modulo the span. That
+// reduction favors the low end whenever the span does not divide 2^32: each
+// value below 2^32 mod span comes up once more per 2^32 outputs than the
+// others, which is nothing for a die and twice as often as the rest for a
+// span just above 2^31. Seeded games replay these numbers, so this mapping is
+// frozen (ADR 0010).
+//
+// A wider span takes two outputs, the first as the high half of a 64-bit
+// number, and reduces that modulo the span. A number below 2^64 mod span is
+// one of the few that would favor the low end, so it is replaced by the one
+// the next two outputs make, which leaves every value in the range equally
+// likely.
+func intOffset(state, span uint64) (offset, next uint64) {
+	if span <= 1<<32 {
+		after, out := pcgStep(state)
+		return uint64(out) % span, after
+	}
+	threshold := -span % span // 2^64 mod span
+	for {
+		var hi, lo uint32
+		state, hi = pcgStep(state)
+		state, lo = pcgStep(state)
+		if x := uint64(hi)<<32 | uint64(lo); x >= threshold {
+			return x % span, state
+		}
+	}
+}
+
 // entropySeed draws 8 bytes of OS entropy and packs them into a Seed.
 func entropySeed(where string) (Value, error) {
 	var b [8]byte
@@ -148,7 +182,6 @@ func randomBuiltins() map[string]Value {
 		}),
 
 		// Random.int : Int -> Int -> Generator Int (inclusive range).
-		// One 32-bit draw, so ranges up to ~2^32 are uniform: ample for games.
 		"randomInt": nativeFn(2, func(args []Value) (Value, error) {
 			lo, ok1 := args[0].(VInt)
 			hi, ok2 := args[1].(VInt)
@@ -160,15 +193,8 @@ func randomBuiltins() map[string]Value {
 				a, b = b, a
 			}
 			return asGen(func(seed Value) (Value, Value, error) {
-				newSt, out := pcgStep(seedState(seed))
-				span := uint64(b-a) + 1 // unsigned distance; 0 == full 64-bit range
-				var v int64
-				if span == 0 {
-					v = a + int64(out)
-				} else {
-					v = a + int64(uint64(out)%span)
-				}
-				return VInt{V: v}, makeSeed(newSt), nil
+				off, newSt := intOffset(seedState(seed), uint64(b-a)+1)
+				return VInt{V: a + int64(off)}, makeSeed(newSt), nil
 			}), nil
 		}),
 

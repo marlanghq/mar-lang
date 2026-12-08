@@ -184,10 +184,11 @@ func decString(v VDecimal) string {
 	return out
 }
 
-// splitDecimalText reads the canonical form (optional sign, digits, optional
-// point and digits) and answers its parts, or ok=false for anything else.
+// splitDecimalText reads the canonical form (optional sign, ASCII digits,
+// optional point and ASCII digits, isMarSpace at either end) and answers its
+// parts, or ok=false for anything else.
 func splitDecimalText(s string) (neg bool, intPart, fracPart string, ok bool) {
-	t := strings.TrimSpace(s)
+	t := trimMarSpace(s)
 	if t == "" {
 		return false, "", "", false
 	}

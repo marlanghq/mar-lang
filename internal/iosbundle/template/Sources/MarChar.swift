@@ -29,6 +29,16 @@ enum MarChar {
         return c
     }
 
+    /// General_Category L: Lu, Ll, Lt, Lm or Lo.
+    static func isLetter(_ c: Unicode.Scalar) -> Bool {
+        switch c.properties.generalCategory {
+        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter:
+            return true
+        default:
+            return false
+        }
+    }
+
     static func register(_ env: Env) {
         // Char.toCode / fromCode
         let toCode = MarFn.native(1) { args in
@@ -49,14 +59,17 @@ enum MarChar {
         env.define("charFromCode",  .fn(fromCode))
         env.define("Char.fromCode", .fn(fromCode))
 
-        // Predicates: Unicode-aware via the scalar's properties. The
-        // CharacterSet checks read the .value directly so they line up
-        // with the Go side's `unicode.IsDigit` / `unicode.IsLetter`.
+        // Predicates: the scalar's Unicode General_Category, the property Go's
+        // unicode.IsLetter / IsUpper / IsLower / IsDigit and the browser's
+        // \p{L} / \p{Lu} / \p{Ll} / \p{Nd} read. Foundation's CharacterSet
+        // is a different set: its letters include the combining marks (M*)
+        // and leave out the Tangut ideographs, and its uppercaseLetters
+        // include the titlecase letters (Lt).
         let isDigit = MarFn.native(1) { args in
             guard case .char(let c) = args[0] else {
                 throw MarRuntimeError.typeMismatch(expected: "Char", got: Eval.typeOf(args[0]))
             }
-            return .bool(CharacterSet.decimalDigits.contains(c))
+            return .bool(c.properties.generalCategory == .decimalNumber)
         }
         env.define("charIsDigit",  .fn(isDigit))
         env.define("Char.isDigit", .fn(isDigit))
@@ -65,7 +78,7 @@ enum MarChar {
             guard case .char(let c) = args[0] else {
                 throw MarRuntimeError.typeMismatch(expected: "Char", got: Eval.typeOf(args[0]))
             }
-            return .bool(CharacterSet.letters.contains(c))
+            return .bool(isLetter(c))
         }
         env.define("charIsAlpha",  .fn(isAlpha))
         env.define("Char.isAlpha", .fn(isAlpha))
@@ -74,7 +87,7 @@ enum MarChar {
             guard case .char(let c) = args[0] else {
                 throw MarRuntimeError.typeMismatch(expected: "Char", got: Eval.typeOf(args[0]))
             }
-            return .bool(CharacterSet.uppercaseLetters.contains(c))
+            return .bool(c.properties.generalCategory == .uppercaseLetter)
         }
         env.define("charIsUpper",  .fn(isUpper))
         env.define("Char.isUpper", .fn(isUpper))
@@ -83,7 +96,7 @@ enum MarChar {
             guard case .char(let c) = args[0] else {
                 throw MarRuntimeError.typeMismatch(expected: "Char", got: Eval.typeOf(args[0]))
             }
-            return .bool(CharacterSet.lowercaseLetters.contains(c))
+            return .bool(c.properties.generalCategory == .lowercaseLetter)
         }
         env.define("charIsLower",  .fn(isLower))
         env.define("Char.isLower", .fn(isLower))
@@ -225,5 +238,33 @@ enum MarChar {
         }
         env.define("stringAny",  .fn(stringAny))
         env.define("String.any", .fn(stringAny))
+    }
+}
+
+
+/// The whitespace String.trim removes and String.toInt and Decimal.fromString
+/// read past at either end of their text: ECMAScript's WhiteSpace and
+/// LineTerminator, which is what JavaScript's String.prototype.trim strips and
+/// so what Elm's String.trim strips. Foundation's whitespacesAndNewlines is a
+/// different set (it counts U+0085 and U+200B and not U+FEFF), so the list is
+/// written out, the same list as isMarSpace in internal/runtime/space.go and
+/// isMarSpaceCode in runtime.js.
+enum MarSpace {
+    static func contains(_ c: Unicode.Scalar) -> Bool {
+        switch c.value {
+        case 0x09...0x0D, 0x20, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F,
+             0x205F, 0x3000, 0xFEFF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// s without MarSpace at either end.
+    static func trim(_ s: String) -> String {
+        let scalars = s.unicodeScalars
+        guard let first = scalars.firstIndex(where: { !contains($0) }),
+              let last = scalars.lastIndex(where: { !contains($0) }) else { return "" }
+        return String(scalars[first...last])
     }
 }

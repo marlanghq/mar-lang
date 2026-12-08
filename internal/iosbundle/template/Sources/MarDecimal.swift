@@ -259,11 +259,20 @@ enum DecMath {
         return out
     }
 
-    /// Canonical form only (optional sign, digits, optional point +
-    /// digits): exponents and anything else return nil, and so does a text
-    /// that does not fit both bounds. parseDecimalString in decimal.go.
+    /// The value of an ASCII digit, 0 to 9, and nil for every other scalar.
+    /// Character.wholeNumberValue is not this: it reads any numeric character
+    /// (Arabic-Indic and Devanagari digits, fullwidth digits, superscripts,
+    /// circled numbers, CJK numerals), and Go and the browser read 0 to 9 only.
+    static func asciiDigit(_ c: Unicode.Scalar) -> UInt8? {
+        c.value >= 0x30 && c.value <= 0x39 ? UInt8(c.value - 0x30) : nil
+    }
+
+    /// Canonical form only (optional sign, ASCII digits, optional point +
+    /// ASCII digits, MarSpace at either end): exponents and anything else
+    /// return nil, and so does a text that does not fit both bounds.
+    /// parseDecimalString in decimal.go.
     static func parseDecimalString(_ s: String) -> MarDec? {
-        var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        var t = MarSpace.trim(s)
         if t.isEmpty { return nil }
         var neg = false
         if t.hasPrefix("-") { neg = true; t.removeFirst() } else if t.hasPrefix("+") { t.removeFirst() }
@@ -273,11 +282,11 @@ enum DecMath {
         let fracPart = parts.count == 2 ? String(parts[1]) : ""
         if intPart.isEmpty && fracPart.isEmpty { return nil }
         var digits: [UInt8] = []
-        for ch in (intPart + fracPart) {
-            guard let d = ch.wholeNumberValue, d >= 0, d <= 9 else { return nil }
-            digits.append(UInt8(d))
+        for c in (intPart + fracPart).unicodeScalars {
+            guard let d = asciiDigit(c) else { return nil }
+            digits.append(d)
         }
-        return decimalFromDigits(negative: neg, digits, fracPart.count)
+        return decimalFromDigits(negative: neg, digits, fracPart.unicodeScalars.count)
     }
 
     /// `digits` may carry leading zeros; `scale` is how many digits sit after

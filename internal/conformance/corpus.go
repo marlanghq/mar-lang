@@ -132,6 +132,22 @@ stringCases =
         , "toLower=" ++ String.toLower "AbC"
         , "toUpper=" ++ String.toUpper "AbC"
         , "trim=" ++ String.trim "  hi  "
+
+        -- String.toInt reads an optional sign and ASCII digits. JavaScript's
+        -- Number reads every one of the first nine as an integer, and the
+        -- browser handed them on as Just.
+        , "toIntNotJsSyntax=" ++ String.join "," (List.map (\t -> mi (String.toInt t)) [ "1.0", "2.", "1e3", "0x10", ".5e1", "9e15", "0b101", "0o17", "Infinity", "1_000", "", "+", "-" ])
+        , "toIntSigns=" ++ String.join "," (List.map (\t -> mi (String.toInt t)) [ "+5", "-5", "007", "-0", " 5 " ])
+        , "toIntOtherDigits=" ++ String.join "," (List.map (\t -> mi (String.toInt t)) [ "١٢", "１２", "²" ])
+
+        -- One whitespace set, ECMAScript's WhiteSpace and LineTerminator,
+        -- for trim and for the space toInt and Decimal.fromString read past.
+        -- Each host has its own: Go's adds U+0085 and drops U+FEFF, Swift's
+        -- adds U+0085 and U+200B and drops U+FEFF. sweep.go checks every
+        -- scalar; these are the ones the hosts disagree on.
+        , "trimStrips=" ++ is (List.map Char.toCode (String.toList (String.trim (String.fromList [ '\u{FEFF}', '\u{3000}', 'a', '\u{2029}', '\u{00A0}' ]))))
+        , "trimKeeps=" ++ is (List.map Char.toCode (String.toList (String.trim (String.fromList [ '\u{0085}', '\u{200B}', 'a', '\u{180E}', '\u{0085}' ]))))
+        , "toIntSpace=" ++ String.join "," (List.map (\c -> mi (String.toInt (String.fromList [ c, '5', c ]))) [ '\u{FEFF}', '\u{0085}', '\u{200B}', '\u{3000}' ])
         ]
 
 
@@ -393,6 +409,18 @@ charCases =
         , "toCode=" ++ String.fromInt (Char.toCode 'A')
         , "toLower=" ++ String.fromList [ Char.toLower 'A' ]
         , "toUpper=" ++ String.fromList [ Char.toUpper 'a' ]
+
+        -- The predicates are General_Category: L, Lu, Ll and Nd. A combining
+        -- mark is not a letter, a titlecase letter is neither upper nor
+        -- lower, and a superscript two is a number but not a decimal digit.
+        , "alphaMark=" ++ yn (Char.isAlpha '\u{0301}')
+        , "alphaVowelSigns=" ++ is (List.map Char.toCode (String.toList (String.filter Char.isAlpha (String.fromList [ '\u{0939}', '\u{093F}', '\u{0902}', '\u{0926}', '\u{0940}' ]))))
+        , "alphaTangut=" ++ yn (Char.isAlpha '\u{17000}')
+        , "alphaTitlecase=" ++ yn (Char.isAlpha '\u{01C5}')
+        , "upperTitlecase=" ++ yn (Char.isUpper '\u{01C5}')
+        , "lowerTitlecase=" ++ yn (Char.isLower '\u{01C5}')
+        , "digitArabicIndic=" ++ yn (Char.isDigit '\u{0663}')
+        , "digitSuperscript=" ++ yn (Char.isDigit '\u{00B2}')
         ]
 
 
@@ -967,6 +995,9 @@ decimalCases =
         , "compare=" ++ ordStr (Decimal.compare 1.5 1.50)
         , "fromStringOk=" ++ maybeDec (Decimal.fromString "12.50")
         , "fromStringBad=" ++ maybeDec (Decimal.fromString "nope")
+        -- ASCII digits only, as String.toInt reads.
+        , "fromStringOtherDigits=" ++ String.join "," (List.map (\t -> maybeDec (Decimal.fromString t)) [ "١٢.٥٠", "五", "²", "④", "１.５", "१२" ])
+        , "fromStringSpace=" ++ String.join "," (List.map (\c -> maybeDec (Decimal.fromString (String.fromList [ c, '5', c ]))) [ '\u{FEFF}', '\u{0085}', '\u{200B}', '\u{3000}' ])
         , "zero=" ++ Decimal.toString Decimal.zero
 
         -- List.sum / List.product over Decimal: the polymorphic half of
@@ -1212,7 +1243,30 @@ randomCases =
         , "sequence=" ++ ss (List.map String.fromInt (rollThree (Random.initialSeed 42)))
         , "map2=" ++ String.fromInt (Tuple.first (Random.step (Random.map2 (\a b -> a * 100 + b) (Random.int 1 6) (Random.int 1 6)) (Random.initialSeed 42)))
         , "map3=" ++ String.fromInt (Tuple.first (Random.step (Random.map3 (\a b c -> a * 10000 + b * 100 + c) (Random.int 1 6) (Random.int 1 6) (Random.int 1 6)) (Random.initialSeed 42)))
+
+        -- A span of up to 2^32 values is one output modulo the span, which
+        -- seeded games replay: these two pin it, at the widest span it covers
+        -- and at one just above 2^31.
+        , "intSpan2p32=" ++ is (draws 3 0 4294967295 42)
+        , "intSpanAbove2p31=" ++ is (draws 3 0 3221225471 42)
+
+        -- A wider span is two outputs as one 64-bit number, replaced by the
+        -- next two while it is below 2^64 mod span. One output could only
+        -- ever reach the first 2^32 values of the range.
+        , "intSpan2p32Plus1=" ++ is (draws 3 0 4294967296 42)
+        , "intWideSpan=" ++ is (draws 3 (0 - 10000000000) 10000000000 42)
+        , "intWidest=" ++ is (draws 3 (0 - 9007199254740991) 9007199254740991 7)
+        , "intWideSpread=" ++ String.fromInt (List.length (List.filter (\n -> n > 0) (draws 1000 (0 - 10000000000) 10000000000 42)))
+        -- Seed 1109's first 64-bit number for a span of 2^53 + 1 is below
+        -- 2^64 mod span, so the draw takes four outputs; the second value
+        -- shows the seed came out after all four.
+        , "intWideRedraw=" ++ pairStr (Tuple.first (Random.step (Random.pair (Random.int (0 - 4503599627370496) 4503599627370496) (Random.int 0 1000000)) (Random.initialSeed 1109)))
         ]
+
+
+draws : Int -> Int -> Int -> Int -> List Int
+draws n lo hi seed =
+    Tuple.first (Random.step (Random.list n (Random.int lo hi)) (Random.initialSeed seed))
 
 
 pairStr : ( Int, Int ) -> String
@@ -1671,7 +1725,33 @@ patternCases =
         , "decodedTrue=" ++ decodedFlag (JSON.decode "true")
         , "decodedFalse=" ++ decodedFlag (JSON.decode "false")
         , "fromDict=" ++ maybeFlag (Dict.get 1 (Dict.fromList [ ( 1, 1 < 2 ) ]))
+
+        -- A String pattern matches by scalar, as == compares (ADR 0038): the
+        -- combining spelling of a word is not its precomposed literal.
+        , "stringLiteral=" ++ cafe "café"
+        , "stringCombining=" ++ cafe ("cafe" ++ String.fromList [ '\u{0301}' ])
+        , "stringInTuple=" ++ cafeFirst ( "cafe" ++ String.fromList [ '\u{0301}' ], 1 )
         ]
+
+
+cafe : String -> String
+cafe s =
+    case s of
+        "café" ->
+            "composed"
+
+        _ ->
+            "other"
+
+
+cafeFirst : ( String, Int ) -> String
+cafeFirst pair =
+    case pair of
+        ( "café", _ ) ->
+            "composed"
+
+        _ ->
+            "other"
 
 
 results =
@@ -1990,6 +2070,12 @@ String.toList=3
 String.toLower=abc
 String.toUpper=ABC
 String.trim=hi
+String.toIntNotJsSyntax=-,-,-,-,-,-,-,-,-,-,-,-,-
+String.toIntSigns=5,-5,7,0,5
+String.toIntOtherDigits=-,-,-
+String.trimStrips=97
+String.trimKeeps=133,8203,97,6158,133
+String.toIntSpace=5,-,-,5
 
 Text.lenAcute=4
 Text.lenCJK=2
@@ -2123,6 +2209,14 @@ Char.isUpper=F
 Char.toCode=65
 Char.toLower=a
 Char.toUpper=A
+Char.alphaMark=F
+Char.alphaVowelSigns=2361,2342
+Char.alphaTangut=T
+Char.alphaTitlecase=T
+Char.upperTitlecase=F
+Char.lowerTitlecase=F
+Char.digitArabicIndic=T
+Char.digitSuperscript=F
 
 Dict.fromList=a:1,b:2
 Dict.empty=T
@@ -2277,6 +2371,9 @@ Pattern.ctorFalse=false
 Pattern.decodedTrue=true
 Pattern.decodedFalse=false
 Pattern.fromDict=true
+Pattern.stringLiteral=composed
+Pattern.stringCombining=other
+Pattern.stringInTuple=other
 ` + decodeExpectations + decimalExpectations + timeExpectations + dateExpectations + randomExpectations + linkExpectations
 
 // Expectations parses the hand-written answers. Blank lines only group them for
@@ -2428,6 +2525,13 @@ const randomExpectations = "" +
 	"Random.pair=3/6" + "\n" +
 	"Random.sequence=95,20,60" + "\n" +
 	"Random.uniform=30" + "\n" +
+	"Random.intSpan2p32=242089394,3457789919,3637502659" + "\n" +
+	"Random.intSpanAbove2p31=242089394,236564447,416277187" + "\n" +
+	"Random.intSpan2p32Plus1=3215700525,677061468,3680855104" + "\n" +
+	"Random.intWideSpan=3344260242,8756489147,-6863376328" + "\n" +
+	"Random.intWidest=-3471132080445211,7411579654385458,-222405470566360" + "\n" +
+	"Random.intWideSpread=502" + "\n" +
+	"Random.intWideRedraw=-3556686569769809/562595" + "\n" +
 	""
 
 const dateExpectations = "" +
@@ -2553,6 +2657,8 @@ const decimalExpectations = "" +
 	"Decimal.floor=-3" + "\n" +
 	"Decimal.fromCents=12.34" + "\n" +
 	"Decimal.fromStringBad=Nothing" + "\n" +
+	"Decimal.fromStringOtherDigits=Nothing,Nothing,Nothing,Nothing,Nothing,Nothing" + "\n" +
+	"Decimal.fromStringSpace=5,Nothing,Nothing,5" + "\n" +
 	"Decimal.fromStringOk=12.50" + "\n" +
 	"Decimal.intDiv=3" + "\n" +
 	"Decimal.intDivNeg=-3" + "\n" +

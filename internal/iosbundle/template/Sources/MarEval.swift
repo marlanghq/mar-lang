@@ -440,7 +440,10 @@ enum Eval {
             if case .int(let n) = v, n == i { return true }
             return false
         case .string(let s):
-            if case .string(let str) = v, str == s { return true }
+            // By scalar, as `==` compares (ADR 0038 clause 4). Swift's own ==
+            // is canonical equivalence, which would let a precomposed literal
+            // match the combining spelling that `==` calls a different String.
+            if case .string(let str) = v, str.utf8.elementsEqual(s.utf8) { return true }
             return false
         case .char(let c):
             if case .char(let other) = v, other == c { return true }

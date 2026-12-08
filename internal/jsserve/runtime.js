@@ -444,13 +444,35 @@
     return out;
   }
 
-  // Parse the canonical form (optional sign, digits, optional point +
-  // digits). Anything else, exponents included, returns null, and so does a
-  // text that does not fit both bounds. The bounds are applied to the TEXT,
-  // so what BigInt reads is at most 34 digits. parseDecimalString in
-  // decimal.go.
+  // isMarSpaceCode is the whitespace String.trim removes and String.toInt
+  // and Decimal.fromString read past at either end of their text:
+  // ECMAScript's WhiteSpace and LineTerminator, which is what
+  // String.prototype.trim strips and so what Elm's String.trim strips. The
+  // list is written out so it cannot move with the engine's Unicode tables,
+  // and it is the same list as isMarSpace in internal/runtime/space.go and
+  // MarSpace in MarChar.swift. Every member is in the BMP, so a UTF-16 code
+  // unit is enough to test.
+  function isMarSpaceCode(c) {
+    return (c >= 0x09 && c <= 0x0d) || c === 0x20 || c === 0xa0 || c === 0x1680 ||
+      (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f ||
+      c === 0x205f || c === 0x3000 || c === 0xfeff;
+  }
+
+  // marTrim removes isMarSpaceCode from both ends of s.
+  function marTrim(s) {
+    let i = 0, j = s.length;
+    while (i < j && isMarSpaceCode(s.charCodeAt(i))) i++;
+    while (j > i && isMarSpaceCode(s.charCodeAt(j - 1))) j--;
+    return i === 0 && j === s.length ? s : s.slice(i, j);
+  }
+
+  // Parse the canonical form (optional sign, ASCII digits, optional point +
+  // ASCII digits, isMarSpaceCode at either end). Anything else, exponents
+  // included, returns null, and so does a text that does not fit both
+  // bounds. The bounds are applied to the TEXT, so what BigInt reads is at
+  // most 34 digits. parseDecimalString in decimal.go.
   function parseDecString(s) {
-    let t = String(s).trim();
+    let t = marTrim(String(s));
     if (t === '') return null;
     let neg = false;
     if (t[0] === '-') { neg = true; t = t.slice(1); }
@@ -4874,9 +4896,8 @@
     def('stringJoin', stringJoinImpl);
     def('String.join', stringJoinImpl);
 
-    // String.trim: strip leading + trailing whitespace including
-    // newlines, matching strings.TrimSpace in Go.
-    const stringTrimImpl = native(1, ([s]) => VString(s.s.trim()));
+    // String.trim: strip isMarSpaceCode from both ends.
+    const stringTrimImpl = native(1, ([s]) => VString(marTrim(s.s)));
     def('stringTrim', stringTrimImpl);
     def('String.trim', stringTrimImpl);
 
@@ -4886,20 +4907,21 @@
     def('stringEndsWith', stringEndsWithImpl);
     def('String.endsWith', stringEndsWithImpl);
 
-    // String.toInt : String -> Maybe Int, Number.isInteger after
-    // Number(s) rejects floats, NaN, whitespace-only strings (Number
-    // would happily return 0 on " ": we don't want that). parseInt
-    // would accept "12abc" as 12; Number(...) doesn't, which matches
-    // Elm's stricter behavior.
+    // String.toInt : String -> Maybe Int. The text is an optional sign and
+    // ASCII digits, with isMarSpaceCode at either end, which is what Go's
+    // strconv.ParseInt and Swift's Int(_:) read. The grammar is checked
+    // before Number sees the text, because Number also reads "1.0", "2.",
+    // "1e3", "0x10", "0b101" and "0o17" as integers.
     const stringToIntImpl = native(1, ([s]) => {
-      const trimmed = s.s.trim();
-      if (trimmed === '') return VCtor('Nothing');
+      const trimmed = marTrim(s.s);
+      if (!/^[+-]?[0-9]+$/.test(trimmed)) return VCtor('Nothing');
       const n = Number(trimmed);
       // A number too big to BE an Int is a parse failure like any other, not
       // an error: the type already says this text might not be a number.
-      // isSafeInteger folds the integer check and the range check into one.
+      // isSafeInteger is the range check.
       if (!Number.isSafeInteger(n)) return VCtor('Nothing');
-      return VCtor('Just', [VInt(n)]);
+      // "-0" reads as the Int 0, as it does on the other runtimes.
+      return VCtor('Just', [VInt(n === 0 ? 0 : n)]);
     });
     def('stringToInt', stringToIntImpl);
     def('String.toInt', stringToIntImpl);
@@ -4994,7 +5016,8 @@
     // was never elaborated. The empty list has nothing to inspect: a
     // reference at Int reads this fold, whose answer is `empty`, and any
     // other reads numericFoldWith's, which the checker hands the member's
-    // dictionary (ADR 0045).
+    // dictionary (ADR 0045). The Int step goes through checkedInt, so
+    // leaving the range of Int raises the sentence `+` and `*` raise.
     const numericFold = (who, dec, int, empty) => native(1, ([l]) => {
       if (l.xs.length === 0) return empty();
       if (l.xs[0].k === 'De') {
@@ -5018,7 +5041,7 @@
     // it answers as fold does.
     const numericFoldWith = (fold, unit) => native(2, ([dict, l]) =>
       l.xs.length === 0 ? apply(dict, VInt(unit)) : apply(fold, l));
-    const listSumImpl = numericFold('listSum', decAddV, (a, b) => a + b, () => VInt(0));
+    const listSumImpl = numericFold('listSum', decAddV, (a, b) => checkedInt(a, '+', b, a + b).n, () => VInt(0));
     def('listSum', listSumImpl);
     def('listSumWith', numericFoldWith(listSumImpl, 0));
     def('List.sum', listSumImpl);
@@ -5234,7 +5257,7 @@
     def('listMinimum', listMinimumImpl);
     def('List.minimum', listMinimumImpl);
 
-    const listProductImpl = numericFold('listProduct', decMulV, (a, b) => a * b, () => VInt(1));
+    const listProductImpl = numericFold('listProduct', decMulV, (a, b) => checkedInt(a, '*', b, a * b).n, () => VInt(1));
     def('listProduct', listProductImpl);
     def('List.product', listProductImpl);
     def('listProductWith', numericFoldWith(listProductImpl, 1));
@@ -7147,10 +7170,36 @@
       return VUnit();
     }, 'randomGenerate'));
     def('randomGenerate', randomGenerate); def('Random.generate', randomGenerate);
+    // intOffset is Random.int's draw, the steps of intOffset in
+    // internal/runtime/random.go (see there for why): a span of up to 2^32
+    // takes one output modulo the span; a wider one takes two outputs as one
+    // 64-bit number, replaced by the next two while it is below 2^64 mod
+    // span, and reduces it modulo the span. A wide span can pass 2^53, so
+    // that path counts in BigInt. The next Seed's halves are left in pcgHi /
+    // pcgLo.
+    const TWO_POW_64 = 1n << 64n;
+    const intOffsetWide = (seed, span) => {
+      const threshold = TWO_POW_64 % span;
+      let hi = seed.xs[0].n >>> 0, lo = seed.xs[1].n >>> 0;
+      for (;;) {
+        const top = pcgStep(hi, lo);
+        const bottom = pcgStep(pcgHi, pcgLo);
+        hi = pcgHi; lo = pcgLo;
+        const x = (BigInt(top) << 32n) | BigInt(bottom);
+        if (x >= threshold) return x % span;
+      }
+    };
     const randomInt = native(2, ([lo, hi]) => {
       let a = lo.n, b = hi.n; if (a > b) { const t = a; a = b; b = t; }
       const span = b - a + 1;
-      return asGen((seed) => { const out = stepSeed(seed); return [VInt(a + (out % span)), makeSeed(pcgHi, pcgLo)]; });
+      if (span <= 4294967296) {
+        return asGen((seed) => { const out = stepSeed(seed); return [VInt(a + (out % span)), makeSeed(pcgHi, pcgLo)]; });
+      }
+      const wide = BigInt(b) - BigInt(a) + 1n;
+      return asGen((seed) => {
+        const off = intOffsetWide(seed, wide);
+        return [VInt(Number(BigInt(a) + off)), makeSeed(pcgHi, pcgLo)];
+      });
     });
     def('randomInt', randomInt); def('Random.int', randomInt);
     const randomConstant = native(1, ([v]) => asGen((seed) => [v, seed]));

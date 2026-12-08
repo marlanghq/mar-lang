@@ -141,6 +141,10 @@ func TestStdlibSwiftConformance(t *testing.T) {
 	if !t.Failed() {
 		t.Logf("%d stdlib answers from the Swift runtime match the hand-written expectations", len(cases))
 	}
+
+	// The same binary answers the cases that cannot ride in the corpus.
+	t.Run("raises", func(t *testing.T) { swiftRaises(t, bin, dir) })
+	t.Run("sweep", func(t *testing.T) { swiftSweep(t, swiftc, bin, dir) })
 }
 
 // extractHeadlessSwift writes the shipped Swift sources into dir, leaving out

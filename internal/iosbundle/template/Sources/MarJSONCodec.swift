@@ -474,7 +474,7 @@ enum MarJSONCodec {
     private static func isPlainInteger(_ s: String) -> Bool {
         var body = Substring(s)
         if body.hasPrefix("-") { body = body.dropFirst() }
-        return !body.isEmpty && body.allSatisfy { $0.isNumber }
+        return !body.isEmpty && body.unicodeScalars.allSatisfy { DecMath.asciiDigit($0) != nil }
     }
 
     /// Reads a JSON number's text into an exact Decimal, applying the exponent
@@ -510,9 +510,9 @@ enum MarJSONCodec {
         let frac = parts.count > 1 ? parts[1] : ""
         if intPart.isEmpty && frac.isEmpty { return nil }
         var digits: [UInt8] = []
-        for ch in intPart + frac {
-            guard let d = ch.wholeNumberValue, d >= 0, d <= 9 else { return nil }
-            digits.append(UInt8(d))
+        for c in (intPart + frac).unicodeScalars {
+            guard let d = DecMath.asciiDigit(c) else { return nil }
+            digits.append(d)
         }
         let sig = DecMath.trim(digits)
         let sigCount = sig == [0] ? 0 : sig.count
@@ -782,9 +782,9 @@ enum MarJSONCodec {
     private static func decimalLiteral(_ coef: String, scale: Int) -> MarDec? {
         var digits: [UInt8] = []
         digits.reserveCapacity(coef.count)
-        for ch in coef {
-            guard let d = ch.wholeNumberValue, d >= 0, d <= 9 else { return nil }
-            digits.append(UInt8(d))
+        for c in coef.unicodeScalars {
+            guard let d = DecMath.asciiDigit(c) else { return nil }
+            digits.append(d)
         }
         return MarDec(negative: false, digits: DecMath.trim(digits), scale: scale)
     }

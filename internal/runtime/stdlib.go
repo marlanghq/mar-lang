@@ -1089,7 +1089,7 @@ func stdlib() map[string]Value {
 			if !ok {
 				return nil, fmt.Errorf("stringTrim: expected String")
 			}
-			return VString{V: strings.TrimSpace(s.V)}, nil
+			return VString{V: trimMarSpace(s.V)}, nil
 		}),
 		// stringEndsWith : String suffix -> String s -> Bool
 		"stringEndsWith": nativeFn(2, func(args []Value) (Value, error) {
@@ -1101,8 +1101,9 @@ func stdlib() map[string]Value {
 			return VBool{V: strings.HasSuffix(s.V, suf.V)}, nil
 		}),
 		// stringToInt : String -> Maybe Int, Nothing on parse failure.
-		// strconv.ParseInt(_, 10, 64) accepts a leading sign and rejects
-		// empty / non-digit / overflow.
+		// strconv.ParseInt(_, 10, 64) reads an optional sign and ASCII
+		// digits, nothing else: no point, exponent, base prefix or digit
+		// separator. Whitespace at either end is isMarSpace's.
 		"stringToInt": nativeFn(1, func(args []Value) (Value, error) {
 			s, ok := args[0].(VString)
 			if !ok {
@@ -1112,7 +1113,7 @@ func stdlib() map[string]Value {
 			// not an error: the type already says this text might not be a
 			// number, so `Nothing` is the answer that fits. Arithmetic raises
 			// instead, because there the caller had no way to ask.
-			n, err := strconv.ParseInt(strings.TrimSpace(s.V), 10, 64)
+			n, err := strconv.ParseInt(trimMarSpace(s.V), 10, 64)
 			if err != nil || !inIntRange(n) {
 				return VCtor{Tag: "Nothing"}, nil
 			}

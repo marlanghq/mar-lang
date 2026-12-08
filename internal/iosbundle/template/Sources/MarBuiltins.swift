@@ -517,14 +517,12 @@ enum MarBuiltins {
         env.define("stringJoin",  .fn(stringJoin))
         env.define("String.join", .fn(stringJoin))
 
-        // String.trim : String -> String
-        // Strip leading + trailing whitespace, including newlines, to
-        // match the Go runtime's strings.TrimSpace semantics.
+        // String.trim : String -> String, MarSpace removed from both ends.
         let stringTrim = MarFn.native(1) { args in
             guard case .string(let s) = args[0] else {
                 throw MarRuntimeError.typeMismatch(expected: "String", got: Eval.typeOf(args[0]))
             }
-            return .string(s.trimmingCharacters(in: .whitespacesAndNewlines))
+            return .string(MarSpace.trim(s))
         }
         env.define("stringTrim",  .fn(stringTrim))
         env.define("String.trim", .fn(stringTrim))
@@ -541,7 +539,9 @@ enum MarBuiltins {
         env.define("String.endsWith", .fn(stringEndsWith))
 
         // String.toInt : Maybe-returning parser, Nothing on any parse
-        // failure (empty / non-digit / overflow).
+        // failure. Int(_:) reads an optional sign and ASCII digits, nothing
+        // else, which is what Go's strconv.ParseInt reads; MarSpace at either
+        // end is read past first.
         let stringToInt = MarFn.native(1) { args in
             guard case .string(let s) = args[0] else {
                 throw MarRuntimeError.typeMismatch(expected: "String", got: Eval.typeOf(args[0]))
@@ -550,7 +550,7 @@ enum MarBuiltins {
             // not an error: the type already says this text might not be a
             // number. Missing this check is what the conformance corpus caught
             //: the arithmetic was bounded and this was not.
-            if let n = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)), MarInt.inRange(n) {
+            if let n = Int(MarSpace.trim(s)), MarInt.inRange(n) {
                 return .ctor(tag: "Just", args: [.int(n)])
             }
             return .ctor(tag: "Nothing", args: [])
@@ -678,8 +678,10 @@ enum MarBuiltins {
         // settles its own type from the first element. The empty list has
         // nothing to inspect: a reference at Int reads this fold, whose
         // answer is `empty`, and any other reads numericFoldWith's, which the
-        // checker hands the member's dictionary (ADR 0045).
-        let listSum = numericFold(DecMath.decAdd, { $0 + $1 }, .int(0))
+        // checker hands the member's dictionary (ADR 0045). An Int fold adds
+        // and multiplies through MarInt, so leaving the range of Int raises
+        // the sentence `+` and `*` raise.
+        let listSum = numericFold(DecMath.decAdd, MarInt.add, .int(0))
         env.define("listSum",  .fn(listSum))
         env.define("List.sum", .fn(listSum))
         env.define("listSumWith", .fn(numericFoldWith(DecMath.decAdd, { $0 + $1 }, 0)))
@@ -1015,10 +1017,10 @@ enum MarBuiltins {
         env.define("List.minimum", .fn(listMinimum))
 
         // MARK: List.product : List number -> number
-        let listProduct = numericFold(DecMath.decMul, { $0 * $1 }, .int(1))
+        let listProduct = numericFold(DecMath.decMul, MarInt.mul, .int(1))
         env.define("listProduct",  .fn(listProduct))
         env.define("List.product", .fn(listProduct))
-        env.define("listProductWith", .fn(numericFoldWith(DecMath.decMul, { $0 * $1 }, 1)))
+        env.define("$listProductWith", .fn(numericFoldWith(DecMath.decMul, MarInt.mul, 1)))
 
         // MARK: List.sort / sortBy / sortWith
         // Swift's Array.sort(by:) is stable since Swift 5.0.
@@ -1936,6 +1938,27 @@ enum MarBuiltins {
         }
         env.define("randomGenerate", .fn(randomGenerate))
         env.define("Random.generate", .fn(randomGenerate))
+        // randomIntOffset is Random.int's draw, the steps of intOffset in
+        // internal/runtime/random.go (see there for why): a span of up to
+        // 2^32 takes one output modulo the span; a wider one takes two outputs
+        // as one 64-bit number, replaced by the next two while it is below
+        // 2^64 mod span, and reduces it modulo the span. It answers the offset
+        // and the state after the draw.
+        func randomIntOffset(_ state: UInt64, _ span: UInt64) -> (UInt64, UInt64) {
+            if span <= 1 << 32 {
+                let (ns, out) = pcgStep(state)
+                return (UInt64(out) % span, ns)
+            }
+            let threshold = (0 &- span) % span  // 2^64 mod span
+            var st = state
+            while true {
+                let (afterHi, hi) = pcgStep(st)
+                let (afterLo, lo) = pcgStep(afterHi)
+                st = afterLo
+                let x = (UInt64(hi) << 32) | UInt64(lo)
+                if x >= threshold { return (x % span, st) }
+            }
+        }
         let randomInt = MarFn.native(2) { args in
             guard case .int(let lo) = args[0], case .int(let hi) = args[1] else {
                 throw MarRuntimeError.typeMismatch(expected: "(Int, Int)", got: Eval.typeOf(args[0]))
@@ -1943,9 +1966,8 @@ enum MarBuiltins {
             let a = min(lo, hi), b = max(lo, hi)
             let span = UInt64(bitPattern: Int64(b &- a)) &+ 1
             return asGen { seed in
-                let (ns, out) = pcgStep(seedState(seed))
-                let v: Int = span == 0 ? a &+ Int(out) : a &+ Int(bitPattern: UInt(UInt64(out) % span))
-                return (.int(v), makeSeed(ns))
+                let (off, ns) = randomIntOffset(seedState(seed), span)
+                return (.int(a &+ Int(bitPattern: UInt(off))), makeSeed(ns))
             }
         }
         env.define("randomInt", .fn(randomInt))
@@ -3551,7 +3573,7 @@ enum MarBuiltins {
     @MainActor
     static func numericFold(
         _ dec: @escaping (MarDec, MarDec) throws -> MarDec,
-        _ ints: @escaping (Int, Int) -> Int,
+        _ ints: @escaping (Int, Int) throws -> Int,
         _ empty: MarValue
     ) -> MarFn {
         MarFn.native(1) { args in
@@ -3570,7 +3592,7 @@ enum MarBuiltins {
     @MainActor
     static func numericFoldWith(
         _ dec: @escaping (MarDec, MarDec) throws -> MarDec,
-        _ ints: @escaping (Int, Int) -> Int,
+        _ ints: @escaping (Int, Int) throws -> Int,
         _ unit: Int
     ) -> MarFn {
         MarFn.native(2) { args in
@@ -3587,7 +3609,7 @@ enum MarBuiltins {
     static func foldNumbers(
         _ xs: [MarValue],
         _ dec: (MarDec, MarDec) throws -> MarDec,
-        _ ints: (Int, Int) -> Int
+        _ ints: (Int, Int) throws -> Int
     ) throws -> MarValue {
         let first = xs[0]
         if case .decimal(let d0) = first {
@@ -3605,7 +3627,7 @@ enum MarBuiltins {
             guard case .int(let n) = x else {
                 throw MarRuntimeError.typeMismatch(expected: "Int", got: Eval.typeOf(x))
             }
-            acc = ints(acc, n)
+            acc = try ints(acc, n)
         }
         return .int(acc)
     }
