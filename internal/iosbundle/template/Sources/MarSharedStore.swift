@@ -26,14 +26,24 @@ final class MarSharedStore {
     private(set) var model: MarValue = .unit
 
     @ObservationIgnored let key: String
+    /// The `(model, Cmd)` the store starts from, at launch and whenever the
+    /// session changes (MarSharedRegistry.followSession).
+    @ObservationIgnored let initValue: MarValue
     @ObservationIgnored private let updateFn: MarValue
     @ObservationIgnored private let subscriptionsFn: MarValue
 
-    init(key: String, model: MarValue, updateFn: MarValue, subscriptionsFn: MarValue) {
+    init(key: String, model: MarValue, initValue: MarValue, updateFn: MarValue, subscriptionsFn: MarValue) {
         self.key = key
         self.model = model
+        self.initValue = initValue
         self.updateFn = updateFn
         self.subscriptionsFn = subscriptionsFn
+    }
+
+    /// Back to the init model, for a session that is not the one the store
+    /// was made in.
+    func startOver(_ initial: MarValue) {
+        model = initial
     }
 
     /// One message through the store's own update. Returns nothing: callers
@@ -197,6 +207,7 @@ enum MarSharedRegistry {
         let made = MarSharedStore(
             key: key,
             model: preserved ?? initial,
+            initValue: initFn,
             updateFn: updateFn,
             subscriptionsFn: subscriptionsFn)
         stores[key] = made
@@ -282,7 +293,13 @@ enum MarSharedRegistry {
     /// still in flight lands on the store that holds that model now.
     static func runEffect(_ v: MarValue, owner key: String) {
         guard case .effect(let eff) = v else { return }
-        let reply: MarReply = { msg in MarSharedRegistry.lookup(key)?.dispatch(msg) }
+        let era = eras[key, default: 0]
+        let reply: MarReply = { msg in
+            // A reply to a request the store made before it started over
+            // belongs to the session before: dropped.
+            guard MarSharedRegistry.eras[key, default: 0] == era else { return }
+            MarSharedRegistry.lookup(key)?.dispatch(msg)
+        }
         do {
             _ = try MarDispatcher.shared.issuing(reply) { try eff.run() }
         } catch {
@@ -299,5 +316,52 @@ enum MarSharedRegistry {
         let queued = pendingInitEffects
         pendingInitEffects = []
         for q in queued { runEffect(q.effect, owner: q.key) }
+    }
+
+    // MARK: - Session
+
+    /// The session the stores were made in (ADR 0053).
+    private static var session = MarStoreSession()
+
+    /// How many times each store has started over, by key. An effect's reply
+    /// carries the count it was issued in (runEffect), and one from before is
+    /// dropped. Kept by key, so a program reload does not reset it.
+    private static var eras: [String: Int] = [:]
+
+    /// The app learned who is signed in now: `next` is a key
+    /// (MarStoreSession.key), or nil for nobody. `answer` is true for a whoami
+    /// answer, false for a sign-in, a sign-out or a 401. Mirrors
+    /// storesFollowSession in runtime.js.
+    static func followSession(_ next: String?, answer: Bool) {
+        if session.follow(next, answer: answer) { restartStores() }
+    }
+
+    /// Every store goes back to its init model and runs its init Cmd again, as
+    /// at launch. What its state sources handed the old model is forgotten, so
+    /// each hands the new one the state as it is. A store whose init Cmd has
+    /// not run yet keeps it queued. Mirrors restartStores in runtime.js.
+    private static func restartStores() {
+        var restarted: [(key: String, effect: MarValue)] = []
+        for key in keys {
+            guard let store = stores[key] else { continue }
+            var initial = store.initValue
+            var effect: MarValue?
+            if case .tuple(let parts) = store.initValue, parts.count >= 1 {
+                initial = parts[0]
+                if parts.count >= 2 { effect = parts[1] }
+            }
+            store.startOver(initial)
+            preservedModels[key] = initial
+            eras[key, default: 0] += 1
+            MarSubscriptions.shared.storeStartedOver(key)
+            guard let effect, !pendingInitEffects.contains(where: { $0.key == key }) else { continue }
+            if initEffectsRan {
+                restarted.append((key, effect))
+            } else {
+                pendingInitEffects.append((key, effect))
+            }
+        }
+        notifyChanged()
+        for r in restarted { runEffect(r.effect, owner: r.key) }
     }
 }

@@ -933,6 +933,7 @@ Semantics worth knowing:
 - A shared change repaints the page on screen: its builders are re-applied with the new values. The page's own model is untouched and its `update` is **not** called.
 - A `Cmd.toShared` issued before a navigation still applies after it. Shared is page-independent, so unlike a page msg it is never dropped at the dispatch boundary.
 - `subscriptions` here are alive for the life of the store, not the page, whatever page is on screen. A `Time.every` is an app-wide heartbeat. A page's own subscriptions run only while it is the page on screen: a page a push or a sheet covers stops listening until it is shown again.
+- A store belongs to the person signed in. A sign-in, a sign-out, or a `Service.call` answered 401, that leaves someone else signed in starts every store over: its model goes back to the `init` model, its `init` `Cmd` runs again, and the reply to anything it asked for before is dropped. One person's profile never shows to the next, and the store loads the new person's. Opening the app already signed in runs `init` once (ADR-0053).
 - The store dies with the tab. Persistence is out of scope; a `localStorage`-backed variant is future work.
 
 Shared is not a server cache. There is no revalidation or staleness policy — if the data can rot, the app decides when to refresh it. And it is not a place for page state: if only one screen cares, it stays in that screen's model.

@@ -43,6 +43,7 @@ enum MarInput { static func register(_ env: Env) {} }
 @MainActor final class MarSubscriptions {
     static let shared = MarSubscriptions()
     func refresh() { fatalError("headless harness: MarSubscriptions.refresh is the app's, outside the stdlib") }
+    func storeStartedOver(_ key: String) { fatalError("headless harness: MarSubscriptions.storeStartedOver is the app's, outside the stdlib") }
 }
 `
 

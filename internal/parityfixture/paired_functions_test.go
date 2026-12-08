@@ -196,13 +196,21 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// tail_call_test.go, internal/jsserve tail_call_browser_test.go,
 	// internal/iosbundle tail_call_test.go), and every `let` in the corpus.
 	//
+	// `restartStores` (browser and phone) starts every shared store over when
+	// the person signed in changes (ADR 0053). What compares them is the rule
+	// both run before it, the same news and keys, tested end to end in the
+	// browser (internal/jsserve store_session_test.go) and on the phone's
+	// interpreter core (internal/iosbundle store_session_test.go, which also
+	// reads that the phone's restart checks the era of every reply). The
+	// phone's restart itself lives in the app, which no headless test runs.
+	//
 	// Counting names alone misses a function gaining a THIRD implementation:
 	// adding decToScale to the browser, where the phone and the server already
 	// had it, left the name count unmoved and the test silent. Measured, not
 	// reasoned -- the sabotage was supposed to fail and did not.
 	const (
-		pairs           = 117
-		implementations = 276
+		pairs           = 118
+		implementations = 278
 	)
 
 	js := namesIn(t, []string{"../jsserve/runtime.js"},

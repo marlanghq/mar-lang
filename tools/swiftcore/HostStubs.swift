@@ -50,6 +50,13 @@ enum MarSharedRegistry {
         guard case .ctor("__Shared", let args) = value, args.count == 3 else { return value }
         MarStubTrap.hit("MarSharedRegistry.nameStore of a store")
     }
+    /// What the core told the stores about the session, in order: the key
+    /// (or "nobody") and whether it was an answer. The stores themselves are
+    /// outside the core; the driver's `session` step prints this.
+    @MainActor static var sessionNews: [String] = []
+    @MainActor static func followSession(_ next: String?, answer: Bool) {
+        sessionNews.append((next ?? "nobody") + (answer ? " answer" : " change"))
+    }
 }
 
 // The one stand-in that answers, because the Keychain is a store and the

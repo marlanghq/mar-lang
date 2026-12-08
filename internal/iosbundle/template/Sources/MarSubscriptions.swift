@@ -137,6 +137,19 @@ final class MarSubscriptions {
         if subBaseRuntime === page { subBaseRuntime = nil }
     }
 
+    /// A store went back to its init model (MarSharedRegistry.followSession):
+    /// what each state source handed it belongs to the model it had, so each
+    /// hands the new one the state as it is. Mirrors restartStores in
+    /// runtime.js.
+    func storeStartedOver(_ key: String) {
+        let owner = Self.storeOwnerPrefix + key
+        storeStateSeen = storeStateSeen.filter { !$0.key.hasPrefix(owner + "\u{0}") }
+        for (sourceKey, live) in activeSubs where live.owners.contains(owner) {
+            live.handed[owner] = nil
+            seedOwners(sourceKey, live, [owner])
+        }
+    }
+
     /// A new showing's owner, numbered from the count both places share.
     private func newShowing() -> String {
         subPageShowing += 1

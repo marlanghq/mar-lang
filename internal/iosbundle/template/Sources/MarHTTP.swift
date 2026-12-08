@@ -277,6 +277,7 @@ enum MarHTTP {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             if status == 401 {
                 Task { @MainActor in
+                    MarSharedRegistry.followSession(nil, answer: false)
                     // Token's no good: wipe it so the sign-in screen
                     // doesn't keep re-trying the same dead credential
                     // and so the next cold start lands on sign-in
@@ -391,6 +392,9 @@ enum MarHTTP {
                     }
                 }
                 Task { @MainActor in
+                    if case .okJSON(let found) = outcome {
+                        MarSharedRegistry.followSession(MarStoreSession.key(ofAnswer: found), answer: true)
+                    }
                     deliverMsg(result: outcome, toMsg: toMsg, reply: reply)
                 }
             }.resume()
@@ -519,6 +523,11 @@ enum MarHTTP {
                     okOutcome: outcomes.ok, mapCode: outcomes.code, userShape: userShape
                 )
                 Task { @MainActor in
+                    // A sign-in starts a session, the stores' first news of it.
+                    if case .ctor("Ok", let ok) = resultValue,
+                       case .ctor("SignedIn", let signed)? = ok.first, let user = signed.first {
+                        MarSharedRegistry.followSession(MarStoreSession.key(of: user), answer: false)
+                    }
                     deliverServiceResult(resultValue, toMsg: toMsg, reply: reply)
                 }
             }.resume()

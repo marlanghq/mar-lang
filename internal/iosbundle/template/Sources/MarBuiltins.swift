@@ -2678,6 +2678,7 @@ enum MarBuiltins {
                     // token cannot answer "signed in" after this.
                     AppContext.shared.forgetUser()
                     AppContext.shared.currentUser = .ctor(tag: "Nothing", args: [])
+                    MarSharedRegistry.followSession(nil, answer: false)
                     // Dispatch Ok(()) so the mar update fires its
                     // post-logout action (typically Auth.completeSignIn).
                     let msg = (try? Eval.apply(toMsg, .ctor(tag: "Ok", args: [.unit]))) ?? .unit

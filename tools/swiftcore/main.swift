@@ -585,6 +585,21 @@ if args.count >= 3, args[1] == "--server-origin" {
     exit(0)
 }
 
+// The stores' session (MarStoreSession): each argument is one piece of news,
+// "change:KEY", "change:nobody", "answer:KEY" or "answer:nobody"; prints
+// "restart" or "keep" for each, in order.
+if args.count >= 2, args[1] == "--store-session" {
+    var session = MarStoreSession()
+    var out: [String] = []
+    for news in args.dropFirst(2) {
+        let parts = news.split(separator: ":", maxSplits: 1).map(String.init)
+        let who: String? = parts.count > 1 && parts[1] != "nobody" ? parts[1] : nil
+        out.append(session.follow(who, answer: parts[0] == "answer") ? "restart" : "keep")
+    }
+    print(out.joined(separator: " "))
+    exit(0)
+}
+
 // Eighth mode: the network, for real. The program's Cmds run through the real
 // builtins and URLSession against servers the test started, with
 // MarDispatcher's baseURL set to the app's server, so what reaches each server
@@ -603,6 +618,9 @@ if args.count >= 3, args[1] == "--server-origin" {
 //   logout      MarHTTP.fireLogout, the network half of Auth.logout (the rest
 //               of it is the app's), then wait until its POST is answered
 //   forget      MarHTTP.forgetSessionCookies, as at launch
+//   session     print "session: " and what the core told the stores about
+//               the session since the last `session` (MarSharedRegistry in
+//               HostStubs.swift)
 //
 // Run with HOME and CFFIXED_USER_HOME pointed at a scratch folder: the shared
 // jar of a command-line process is a file under the home folder.
@@ -649,6 +667,9 @@ if args.count >= 4, args[1] == "--net" {
                     }
                 case "forget":
                     MarHTTP.forgetSessionCookies()
+                case "session":
+                    print("session: " + MarSharedRegistry.sessionNews.joined(separator: ", "))
+                    MarSharedRegistry.sessionNews = []
                 default:
                     guard case .effect(let eff) = env.lookup(step) else {
                         throw MarRuntimeError.message("not a Cmd: \(step)")

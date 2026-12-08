@@ -432,6 +432,9 @@ private struct ProtectedRoute: View {
             }
             ctx.currentUser = result ?? .ctor(tag: "Nothing", args: [])
             ctx.authPending = false
+            if let result {
+                MarSharedRegistry.followSession(MarStoreSession.key(ofAnswer: result), answer: true)
+            }
         }
     }
 

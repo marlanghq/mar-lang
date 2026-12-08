@@ -3070,7 +3070,12 @@
   // An effect with no issuer (a test hook running a Cmd directly) still goes
   // to the page on screen.
   function deliverFrom(issuer, msg) {
-    if (issuer && issuer.shared) { sharedDispatch(issuer.shared, msg); return; }
+    if (issuer && issuer.shared) {
+      const store = sharedStores.get(issuer.shared.__originKey);
+      if (store && issuer.era !== undefined && issuer.era !== store.era) return;
+      sharedDispatch(issuer.shared, msg);
+      return;
+    }
     if (issuer && issuer.key && pageDeliverHook) { pageDeliverHook(issuer, msg); return; }
     if (currentDispatch) currentDispatch(msg);
   }
@@ -3168,10 +3173,75 @@
     const initTuple = def.args[0];
     const initial = initTuple.xs[0];
     const kept = store !== undefined && sameShape(store.model, initial);
-    const made = { def, model: kept ? store.model : initial, update: def.args[1], subscriptions: def.args[2] };
+    const made = {
+      def, model: kept ? store.model : initial, update: def.args[1], subscriptions: def.args[2],
+      era: store ? store.era : 0,
+    };
     sharedStores.set(key, made);
     if (!kept) pendingSharedCmds.push({ def, cmd: initTuple.xs[1] });
     return made;
+  }
+
+  // Who a store's effect answers: the store under the def's key, in the era it
+  // has now. A store that starts over (restartStores) moves to the next era, so
+  // a reply to a request made before is dropped rather than written into the
+  // model of the session that followed.
+  function storeIssuer(def) {
+    const store = sharedStores.get(def.__originKey);
+    return { shared: def, era: store ? store.era : 0 };
+  }
+
+  // The session the stores were made in (ADR 0053): undefined while the page
+  // has not learned it, null when nobody is signed in, or the signed-in user's
+  // key (sessionKeyOf). A store holds what its init and its messages fetched
+  // for one person, so when the session changes every store starts over.
+  let storeSession;
+
+  // The key a signed-in user is told apart by: the row's id, or the whole
+  // record when it has none.
+  function sessionKeyOf(raw) {
+    if (raw == null) return null;
+    if (typeof raw === 'object' && raw.id !== undefined) return 'id:' + JSON.stringify(raw.id);
+    return JSON.stringify(raw);
+  }
+
+  // The page learned who is signed in now: `next` is a key, or null for
+  // nobody. A sign-in, a sign-out and a 401 change the session (answer false).
+  // A whoami answer only reports it (answer true): the first one says which
+  // session the stores were made in, since the page loaded with whatever
+  // session the browser had, and starts nothing over.
+  function storesFollowSession(next, answer) {
+    if (storeSession === undefined && answer) { storeSession = next; return; }
+    if (storeSession === next) return;
+    storeSession = next;
+    restartStores();
+  }
+
+  // Every store goes back to its init model and runs its init Cmd again, as at
+  // launch. What its state sources handed the old model is forgotten, so each
+  // hands the new one the state as it is. A store whose init Cmd has not run
+  // yet keeps it queued.
+  function restartStores() {
+    const cmds = [];
+    for (const store of sharedStores.values()) {
+      const initTuple = store.def.args[0];
+      const owner = store.def.__originKey;
+      store.model = initTuple.xs[0];
+      store.era += 1;
+      for (const seen of [...storeStateSeen.keys()]) {
+        if (seen.startsWith(owner + '\u0000')) storeStateSeen.delete(seen);
+      }
+      for (const rec of activeSubs.values()) {
+        if (rec.owners.indexOf(owner) >= 0) seedSub(rec, [owner]);
+      }
+      if (!pendingSharedCmds.some((c) => c.def.__originKey === owner)) {
+        cmds.push({ def: store.def, cmd: initTuple.xs[1] });
+      }
+    }
+    if (sharedRerender) sharedRerender();
+    runEffectsAsOne(() => {
+      for (const c of cmds) runEffectAs(storeIssuer(c.def), c.cmd);
+    });
   }
 
   function sharedDispatch(def, msg) {
@@ -3188,7 +3258,7 @@
       return;
     }
     store.model = out.model;
-    runEffectAs({ shared: store.def }, out.effect);
+    runEffectAs(storeIssuer(store.def), out.effect);
     // Repaint: pages read shared through their builder, so a change to the
     // model is a change to the view even though no page model moved.
     if (sharedRerender) sharedRerender();
@@ -8200,6 +8270,7 @@
             // The Err is NOT dispatched: user code never sees this
             // case. This keeps "session expired" out of every update
             // function across the app.
+            if (r.status === 401) storesFollowSession(null, false);
             if (r.status === 401 && handleAuthExpired()) return;
             if (!r.ok) {
               const msg = apply(toMsg, VCtor('Err', [serviceErrorFromResponse(r.status, r.body)]));
@@ -8451,6 +8522,13 @@
                 ? VCtor('Ok', [domain])
                 : VCtor('Err', [serviceErrorFromResponse(r.status, r.body)]);
             }
+            // A sign-in starts a session, the stores' first news of it.
+            const outcome = result.tag === 'Ok' ? result.args[0] : null;
+            if (outcome && outcome.tag === 'SignedIn') {
+              let raw = null;
+              try { raw = JSON.parse(r.body); } catch (_) { raw = r.body; }
+              storesFollowSession(sessionKeyOf(raw), false);
+            }
             deliverFrom(issuer, apply(toMsg, result));
           })
           .catch(() => {
@@ -8542,6 +8620,7 @@
         // the user in the task it queues for its reply.
         afterEffects(() => {
           if (globalThis.__marAuthForget) globalThis.__marAuthForget();
+          storesFollowSession(null, false);
           deliverFrom(issuer, msg);
         });
       }, 'authLogout');
@@ -8575,6 +8654,7 @@
               parsed = raw == null
                 ? VCtor('Nothing', [])
                 : VCtor('Just', [shape ? checkedMarUser(jsToMar(raw), shape) : jsToMar(raw)]);
+              storesFollowSession(sessionKeyOf(raw), true);
             } catch (e) {
               const text = (e && e.marWire) ? e.message
                 : 'decode failed: ' + (e && e.message || e);
@@ -14323,6 +14403,7 @@
           authUser = raw == null
             ? VCtor('Nothing', [])
             : VCtor('Just', [jsToMar(raw)]);
+          storesFollowSession(sessionKeyOf(raw), true);
           return authUser;
         })
         .catch(() => {
@@ -16566,7 +16647,7 @@
     const cmds = pendingSharedCmds;
     pendingSharedCmds = [];
     runEffectsAsOne(() => {
-      for (const c of cmds) runEffectAs({ shared: c.def }, c.cmd);
+      for (const c of cmds) runEffectAs(storeIssuer(c.def), c.cmd);
     });
     return VUnit();
   }
