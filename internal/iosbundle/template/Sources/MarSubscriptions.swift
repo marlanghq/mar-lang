@@ -57,6 +57,13 @@ final class MarSubscriptions {
 
     private var activeSubs: [String: LiveSub] = [:]
 
+    /// The content key of each Sound.loop / Sound.once worked out in the last
+    /// reconcile, by the voice list it came from. A Sound handed back
+    /// unchanged (a top-level song, one kept in the model) is the same list,
+    /// so it is keyed once rather than on every reconcile: MarSound.contentKey
+    /// formats every field of every voice.
+    private var soundKeys: [(voices: [MarValue], key: String)] = []
+
     /// The pages SwiftUI has mounted, oldest first. Weak: a page whose host
     /// went away without an unmount must not be taken for the page on top.
     private struct Mounted { weak var page: PageRuntime? }
@@ -291,6 +298,7 @@ final class MarSubscriptions {
             if let tagger { desired[key]!.append(tagger); desiredOwners[key]!.append(owner) }
         }
 
+        var nextSoundKeys: [(voices: [MarValue], key: String)] = []
         let allItems = items.map(\.item)
         let itemOwners = items.map(\.owner)
         if !allItems.isEmpty {
@@ -330,7 +338,7 @@ final class MarSubscriptions {
                     let held = mode == "voice" || mode == "glide"
                     let key = held
                         ? "sound:\(mode):\(MarSound.heldKey(snd, withFreq: mode == "voice"))"
-                        : "sound:\(mode):\(MarSound.contentKey(snd))"
+                        : "sound:\(mode):\(soundContentKey(snd, into: &nextSoundKeys))"
                     if held && payloads[key] == nil { payloads[key] = snd }
                     want(key, nil, owner) { [weak self] in self?.makeSound(mode, snd) ?? LiveSub(taggers: []) {} }
                 default:
@@ -338,6 +346,7 @@ final class MarSubscriptions {
                 }
             }
         }
+        soundKeys = nextSoundKeys
         // Stop sources no longer desired (collect keys first, never mutate
         // while iterating).
         for key in activeSubs.keys.filter({ desired[$0] == nil }) {
@@ -362,6 +371,26 @@ final class MarSubscriptions {
                 activeSubs[key] = live
                 seedOwners(key, live, owners)
             }
+        }
+    }
+
+    /// MarSound.contentKey of `snd`: the last reconcile's key when `snd` holds
+    /// the same voice list (one array, so the same voices), otherwise worked
+    /// out now. Either way it is kept in `next` for the next reconcile.
+    private func soundContentKey(_ snd: MarValue, into next: inout [(voices: [MarValue], key: String)]) -> String {
+        guard case .ctor("__Snd", let args) = snd, case .list(let voices)? = args.first else {
+            return MarSound.contentKey(snd)
+        }
+        let key = soundKeys.first(where: { Self.sameStorage($0.voices, voices) })?.key ?? MarSound.contentKey(snd)
+        next.append((voices, key))
+        return key
+    }
+
+    /// Whether two arrays share one storage. A kept array holds its storage
+    /// alive and unchanged, so sharing it means holding the same elements.
+    private static func sameStorage(_ a: [MarValue], _ b: [MarValue]) -> Bool {
+        a.count == b.count && a.withUnsafeBufferPointer { pa in
+            b.withUnsafeBufferPointer { pb in pa.baseAddress == pb.baseAddress }
         }
     }
 

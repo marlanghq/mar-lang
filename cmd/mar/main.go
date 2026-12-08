@@ -1595,11 +1595,17 @@ func printError(prefix string, err error) string {
 func watchAndReload(root string, compile func() error, hub *jsserve.ReloadHub, lp *jsserve.LiveProgram) {
 	snapshot := func() map[string]fileState {
 		out := map[string]fileState{}
-		_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
-			if err != nil || info == nil || info.IsDir() {
+		// WalkDir reads each directory's entries without a stat per
+		// entry; only the files the snapshot keeps are stat'ed.
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d == nil || d.IsDir() {
 				return nil
 			}
 			if !strings.HasSuffix(p, ".mar") && !strings.HasSuffix(p, ".json") {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
 				return nil
 			}
 			out[p] = fileState{mtime: info.ModTime(), size: info.Size()}

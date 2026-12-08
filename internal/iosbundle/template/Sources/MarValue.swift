@@ -291,9 +291,11 @@ extension MarValue {
             for (x, y) in zip(aa, ab) where !x.equalsMar(y) { return false }
             return true
         case (.record(let fa, _), .record(let fb, _)):
-            guard fa.keys == fb.keys else { return false }
-            for k in fa.keys where !(fa[k]?.equalsMar(fb[k] ?? .unit) ?? false) {
-                return false
+            // Same count, and every field of one is in the other with an
+            // equal value: the same field names, each compared once.
+            guard fa.count == fb.count else { return false }
+            for (k, va) in fa {
+                guard let vb = fb[k], va.equalsMar(vb) else { return false }
             }
             return true
         case (.dict(let a), .dict(let b)):

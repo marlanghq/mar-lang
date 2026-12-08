@@ -12,19 +12,27 @@ extension MarSound {
         // from the generated registry: see MarBuiltinCtors.swift.
 
         // --- builders: assemble the opaque Sound value ---
+        // A fresh voice's fields, built once: each voice copies them and sets
+        // its wave, freq and ms.
+        let voiceDefaults: [String: MarValue] = [
+            "wave": .string(""), "freq": .int(0), "ms": .int(0),
+            "endFreq": .int(0), "holdMs": .int(0), "volume": .int(60),
+            "delayMs": .int(0), "duty": .int(0), "vibDepth": .int(0),
+            "vibRate": .int(0), "tremDepth": .int(0), "tremRate": .int(0), "arp": .unit,
+            "lowCut": .int(0), "highCut": .int(0),
+            "decay": .int(0), "sustain": .int(100), "detune": .int(0),
+            "pan": .int(0)
+        ]
+        let voiceOrder = [
+            "wave", "freq", "ms", "endFreq", "holdMs", "volume", "delayMs", "duty",
+            "vibDepth", "vibRate", "tremDepth", "tremRate", "arp", "lowCut", "highCut",
+            "decay", "sustain", "detune", "pan"]
         func mkVoice(wave: String, freq: Int, ms: Int) -> MarValue {
-            .record(fields: [
-                "wave": .string(wave), "freq": .int(freq), "ms": .int(ms),
-                "endFreq": .int(0), "holdMs": .int(0), "volume": .int(60),
-                "delayMs": .int(0), "duty": .int(0), "vibDepth": .int(0),
-                "vibRate": .int(0), "tremDepth": .int(0), "tremRate": .int(0), "arp": .unit,
-                "lowCut": .int(0), "highCut": .int(0),
-                "decay": .int(0), "sustain": .int(100), "detune": .int(0),
-                "pan": .int(0)
-            ], order: [
-                "wave", "freq", "ms", "endFreq", "holdMs", "volume", "delayMs", "duty",
-                "vibDepth", "vibRate", "tremDepth", "tremRate", "arp", "lowCut", "highCut",
-                "decay", "sustain", "detune", "pan"])
+            var fields = voiceDefaults
+            fields["wave"] = .string(wave)
+            fields["freq"] = .int(freq)
+            fields["ms"] = .int(ms)
+            return .record(fields: fields, order: voiceOrder)
         }
         func mkSound(_ voices: [MarValue]) -> MarValue { .ctor(tag: "__Snd", args: [.list(voices)]) }
         func voicesOfVal(_ snd: MarValue) -> [MarValue] {

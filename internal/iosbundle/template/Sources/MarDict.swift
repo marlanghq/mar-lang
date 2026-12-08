@@ -310,8 +310,7 @@ enum MarDict {
             var out: [MarPair] = []
             out.reserveCapacity(pairs.count)
             for p in pairs {
-                let partial = try Eval.apply(args[0], p.key)
-                let v = try Eval.apply(partial, p.value)
+                let v = try Eval.applyMany(args[0], [p.key, p.value])
                 out.append(MarPair(key: p.key, value: v))
             }
             return .dict(out)
@@ -325,9 +324,7 @@ enum MarDict {
             }
             var acc = args[1]
             for p in pairs {
-                let p1 = try Eval.apply(args[0], p.key)
-                let p2 = try Eval.apply(p1, p.value)
-                acc = try Eval.apply(p2, acc)
+                acc = try Eval.applyMany(args[0], [p.key, p.value, acc])
             }
             return acc
         }
@@ -340,9 +337,7 @@ enum MarDict {
             }
             var acc = args[1]
             for p in pairs.reversed() {
-                let p1 = try Eval.apply(args[0], p.key)
-                let p2 = try Eval.apply(p1, p.value)
-                acc = try Eval.apply(p2, acc)
+                acc = try Eval.applyMany(args[0], [p.key, p.value, acc])
             }
             return acc
         }
@@ -355,8 +350,7 @@ enum MarDict {
             }
             var out: [MarPair] = []
             for p in pairs {
-                let p1 = try Eval.apply(args[0], p.key)
-                let res = try Eval.apply(p1, p.value)
+                let res = try Eval.applyMany(args[0], [p.key, p.value])
                 guard case .bool(let keep) = res else {
                     throw MarRuntimeError.message("Dict.filter: predicate didn't return Bool")
                 }
@@ -374,8 +368,7 @@ enum MarDict {
             var yes: [MarPair] = []
             var no: [MarPair] = []
             for p in pairs {
-                let p1 = try Eval.apply(args[0], p.key)
-                let res = try Eval.apply(p1, p.value)
+                let res = try Eval.applyMany(args[0], [p.key, p.value])
                 guard case .bool(let keep) = res else {
                     throw MarRuntimeError.message("Dict.partition: predicate didn't return Bool")
                 }
@@ -537,8 +530,7 @@ enum MarDict {
             }
             var acc = args[1]
             for it in items {
-                let p = try Eval.apply(args[0], it)
-                acc = try Eval.apply(p, acc)
+                acc = try Eval.applyMany(args[0], [it, acc])
             }
             return acc
         }
@@ -551,8 +543,7 @@ enum MarDict {
             }
             var acc = args[1]
             for it in items.reversed() {
-                let p = try Eval.apply(args[0], it)
-                acc = try Eval.apply(p, acc)
+                acc = try Eval.applyMany(args[0], [it, acc])
             }
             return acc
         }

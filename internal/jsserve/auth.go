@@ -769,20 +769,24 @@ func bearerToken(r *http.Request) string {
 const bearerTokenHeader = "X-Mar-Auth-Token"
 
 // sessionUserID returns the user_id for a valid (unexpired) session
-// token, or false if the token doesn't match a live session.
+// token, or false if the token doesn't match a live session. It records
+// the second the session was used in last_used_at, and skips the write
+// when that second is already recorded.
 func sessionUserID(db *sql.DB, secret, rawToken string) (int64, bool) {
 	now := time.Now().Unix()
 	tokenHash := auth.Hash(secret, rawToken)
-	var userID int64
+	var userID, lastUsed int64
 	row := db.QueryRow(
-		`SELECT user_id FROM _mar_auth_sessions WHERE token_hash = ? AND expires_at >= ?`,
+		`SELECT user_id, last_used_at FROM _mar_auth_sessions WHERE token_hash = ? AND expires_at >= ?`,
 		tokenHash, now,
 	)
-	if err := row.Scan(&userID); err != nil {
+	if err := row.Scan(&userID, &lastUsed); err != nil {
 		return 0, false
 	}
-	_, _ = db.Exec(`UPDATE _mar_auth_sessions SET last_used_at = ? WHERE token_hash = ?`,
-		now, tokenHash)
+	if lastUsed != now {
+		_, _ = db.Exec(`UPDATE _mar_auth_sessions SET last_used_at = ? WHERE token_hash = ?`,
+			now, tokenHash)
+	}
 	return userID, true
 }
 

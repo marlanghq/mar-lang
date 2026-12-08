@@ -6,10 +6,11 @@ import Foundation
 
 indirect enum Expr {
     case int(Int)
-    /// Decimal literal. `coef` is the digit string exactly as the
-    /// serializer shipped it (34 digits overflow Int, so it rides as
-    /// text); scale is the number of fractional places.
-    case decimal(coef: String, scale: Int)
+    /// Decimal literal, read once at decode from the digit string the
+    /// serializer ships (34 digits overflow Int, so it rides as text) and
+    /// its scale, the number of fractional places. nil when that text is
+    /// not all digits, which the evaluator reports.
+    case decimal(MarDec?)
     case string(String)
     /// Single Unicode scalar value. Wire format from Go side: EChar
     /// payload carries the int code point; we wrap it in Unicode.Scalar.
@@ -17,8 +18,10 @@ indirect enum Expr {
     case unit
 
     case `var`(String)
-    case ctor(module: [String], name: String)
-    case qualified(module: [String], name: String)
+    /// `key` is `Module.name`, joined once at decode; "" when the reference
+    /// has no module.
+    case ctor(key: String, name: String)
+    case qualified(key: String, name: String)
     /// `JSON.decode` at a call site whose result type the checker pinned.
     /// The shape rides on the node because the call site is the only place
     /// that type exists; see MarWire.swift. Resolved at DECODE time, the
@@ -47,7 +50,8 @@ indirect enum Expr {
 
     case tuple([Expr])
     case list([Expr])
-    case record([RecordField])
+    /// `order` is the field names in source order, collected once at decode.
+    case record([RecordField], order: [String])
     case recordUpdate(record: Expr, fields: [RecordField])
     case fieldAccess(record: Expr, field: String)
     case fieldAccessor(field: String)

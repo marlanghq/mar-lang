@@ -73,6 +73,10 @@ type message struct {
 	Params  json.RawMessage `json:"params,omitempty"`
 	Result  json.RawMessage `json:"result,omitempty"`
 	Error   *rpcError       `json:"error,omitempty"`
+
+	// superseded marks a didChange that a later didChange of the same
+	// document, already waiting in the same batch, replaces (see loop).
+	superseded bool
 }
 
 type rpcError struct {
@@ -145,16 +149,70 @@ func (s *Server) notify(method string, params any) {
 // --- Top-level loop ---
 
 func (s *Server) loop() error {
-	for {
-		msg, err := s.readMessage()
-		if errors.Is(err, io.EOF) {
-			return nil
+	// Frames are read on their own goroutine and handled here, one at a
+	// time and in arrival order. Each turn takes every frame already
+	// waiting, so a didChange that a later didChange of the same document
+	// replaces can skip its project analysis (markSupersededChanges).
+	frames := make(chan *message, 64)
+	go func() {
+		defer close(frames)
+		for {
+			msg, err := s.readMessage()
+			if errors.Is(err, io.EOF) {
+				return
+			}
+			if err != nil {
+				// Skip malformed frames; the editor will retry.
+				continue
+			}
+			frames <- msg
 		}
-		if err != nil {
-			// Skip malformed frames; the editor will retry.
+	}()
+	for msg := range frames {
+		batch := []*message{msg}
+	waiting:
+		for {
+			select {
+			case next, ok := <-frames:
+				if !ok {
+					break waiting
+				}
+				batch = append(batch, next)
+			default:
+				break waiting
+			}
+		}
+		markSupersededChanges(batch)
+		for _, m := range batch {
+			s.handle(m)
+		}
+	}
+	return nil
+}
+
+// markSupersededChanges flags each didChange in batch that a later
+// didChange of the same document in batch replaces. Sync is full-text,
+// so the later one carries the whole document, and its diagnostics are
+// the ones that stand: analyzing the earlier text would only delay every
+// frame behind it. Only a change handleDidChange analyzes (one that
+// decodes and carries text) replaces an earlier one.
+func markSupersededChanges(batch []*message) {
+	if len(batch) < 2 {
+		return
+	}
+	last := map[string]*message{}
+	for _, m := range batch {
+		if m.Method != "textDocument/didChange" {
 			continue
 		}
-		s.handle(msg)
+		var p didChangeParams
+		if err := json.Unmarshal(m.Params, &p); err != nil || len(p.ContentChanges) == 0 {
+			continue
+		}
+		if prev, ok := last[p.TextDocument.URI]; ok {
+			prev.superseded = true
+		}
+		last[p.TextDocument.URI] = m
 	}
 }
 
@@ -408,6 +466,11 @@ func (s *Server) handleDidChange(msg *message) {
 	}
 	text := p.ContentChanges[len(p.ContentChanges)-1].Text
 	s.updateDoc(p.TextDocument.URI, text)
+	if msg.superseded {
+		// A later change of this document is already waiting; its
+		// analysis publishes the diagnostics.
+		return
+	}
 	s.publishDiagnostics(p.TextDocument.URI, text)
 }
 

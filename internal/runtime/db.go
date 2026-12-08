@@ -145,12 +145,19 @@ func getDB() (*sql.DB, error) {
 //     the database. Markedly faster writes than the default (full).
 //   - foreign_keys(on): SQLite ships with FK enforcement off for
 //     legacy reasons; turn it on so declared relations are enforced.
+//   - journal_size_limit(64 MiB): SQLite reuses the WAL file rather than
+//     shrinking it, so one large transaction (a migration that rewrites a
+//     table) would leave a WAL that size on disk for good. With a limit,
+//     the WAL is cut back to it the next time it restarts after a
+//     checkpoint. Not stored in the database file; ordinary traffic keeps
+//     the WAL far below it (SQLite checkpoints it at about 4 MB).
 func appDSN(path string) string {
 	return path +
 		"?_pragma=busy_timeout(5000)" +
 		"&_pragma=journal_mode(wal)" +
 		"&_pragma=synchronous(normal)" +
-		"&_pragma=foreign_keys(on)"
+		"&_pragma=foreign_keys(on)" +
+		"&_pragma=journal_size_limit(67108864)"
 }
 
 // OpenSnapshotDB opens an independent SQLite handle for read-only

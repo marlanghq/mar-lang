@@ -89,16 +89,11 @@ enum Eval {
     static func eval(_ expr: Expr, _ env: Env) throws -> MarValue {
         switch expr {
         case .int(let n):       return .int(n)
-        case .decimal(let coef, let scale):
-            var digits: [UInt8] = []
-            digits.reserveCapacity(coef.count)
-            for ch in coef {
-                guard let d = ch.wholeNumberValue, d >= 0, d <= 9 else {
-                    throw MarRuntimeError.internalError("the parser accepted a decimal literal the evaluator cannot read")
-                }
-                digits.append(UInt8(d))
+        case .decimal(let value):
+            guard let value else {
+                throw MarRuntimeError.internalError("the parser accepted a decimal literal the evaluator cannot read")
             }
-            return .decimal(MarDec(negative: false, digits: DecMath.trim(digits), scale: scale))
+            return .decimal(value)
         case .string(let s):    return .string(s)
         case .char(let c):      return .char(c)
         case .unit:             return .unit
@@ -109,9 +104,9 @@ enum Eval {
             }
             return v
 
-        case .ctor(let module, let name),
-             .qualified(let module, let name):
-            return try lookupQualified(env: env, module: module, name: name)
+        case .ctor(let key, let name),
+             .qualified(let key, let name):
+            return try lookupQualified(env: env, key: key, name: name)
 
         case .jsonDecode(let shape):
             // This occurrence of JSON.decode knows what it is decoding INTO,
@@ -141,7 +136,13 @@ enum Eval {
                 throw MarRuntimeError.internalError("negate applied to something that is not a number")
             }
 
-        case .app:
+        case .app(let fnE, let argE):
+            // `f x`, one argument: applied directly, with no spine and no
+            // argument array. Same order as below: the function, then the
+            // argument.
+            guard case .app = fnE else {
+                return try apply(try eval(fnE, env), try eval(argE, env))
+            }
             // Collapse the application spine `f a b c` into ONE saturated
             // call. Evaluating nested EApp nodes one at a time builds an
             // intermediate partial MarFn (plus a copied `applied` array)
@@ -151,6 +152,7 @@ enum Eval {
             // first, then args left to right); in a typechecked program
             // the skipped intermediate applications are unobservable.
             var spine: [Expr] = []
+            spine.reserveCapacity(8)
             var head = expr
             while case .app(let f, let a) = head {
                 spine.append(a)
@@ -195,9 +197,15 @@ enum Eval {
             // (MarBuiltins.swift); operand shapes not handled here fall
             // through to the generic path so coercions keep working.
             switch op {
-            case "+": if case .int(let a) = l, case .int(let b) = r { return .int(try MarInt.add(a, b)) }
-            case "-": if case .int(let a) = l, case .int(let b) = r { return .int(try MarInt.sub(a, b)) }
-            case "*": if case .int(let a) = l, case .int(let b) = r { return .int(try MarInt.mul(a, b)) }
+            case "+":
+                if case .int(let a) = l, case .int(let b) = r { return .int(try MarInt.add(a, b)) }
+                if case .decimal(let a) = l, case .decimal(let b) = r { return .decimal(try DecMath.decAdd(a, b)) }
+            case "-":
+                if case .int(let a) = l, case .int(let b) = r { return .int(try MarInt.sub(a, b)) }
+                if case .decimal(let a) = l, case .decimal(let b) = r { return .decimal(try DecMath.decSub(a, b)) }
+            case "*":
+                if case .int(let a) = l, case .int(let b) = r { return .int(try MarInt.mul(a, b)) }
+                if case .decimal(let a) = l, case .decimal(let b) = r { return .decimal(try DecMath.decMul(a, b)) }
             case "//": if case .int(let a) = l, case .int(let b) = r { return .int(b == 0 ? 0 : a / b) }
             case "/": if case .decimal(let a) = l, case .decimal(let b) = r { return .division(num: a, den: b) }
             case "==": return .bool(l.equalsMar(r))
@@ -211,8 +219,8 @@ enum Eval {
                 if case .string(let a) = l, case .string(let b) = r { return .string(a + b) }
                 if case .list(let a) = l, case .list(let b) = r { return .list(a + b) }
             case "::": if case .list(let tail) = r { return .list([l] + tail) }
-            case "|>": return try applyMany(r, [l])
-            case "<|": return try applyMany(l, [r])
+            case "|>": return try apply(r, l)
+            case "<|": return try apply(l, r)
             default: break
             }
             guard let opFn = env.lookup(op) else {
@@ -255,12 +263,11 @@ enum Eval {
         case .list(let xs):
             return .list(try xs.map { try eval($0, env) })
 
-        case .record(let fields):
+        case .record(let fields, let order):
             var fs: [String: MarValue] = [:]
-            var order: [String] = []
+            fs.reserveCapacity(fields.count)
             for f in fields {
                 fs[f.name] = try eval(f.value, env)
-                order.append(f.name)
             }
             return .record(fields: fs, order: order)
 
@@ -319,15 +326,12 @@ enum Eval {
     /// fails, by the bare name. Mirrors how the JS interpreter falls
     /// back so `import UI exposing (form)` works AND fully
     /// qualified `UI.form` keeps working.
-    private static func lookupQualified(env: Env, module: [String], name: String) throws -> MarValue {
-        if !module.isEmpty {
-            let key = module.joined(separator: ".") + "." + name
+    private static func lookupQualified(env: Env, key: String, name: String) throws -> MarValue {
+        if !key.isEmpty {
             if let v = env.lookup(key) { return v }
         }
         if let v = env.lookup(name) { return v }
-        throw MarRuntimeError.unboundName(
-            (module.isEmpty ? "" : module.joined(separator: ".") + ".") + name
-        )
+        throw MarRuntimeError.unboundName(key.isEmpty ? name : key)
     }
 
     // MARK: - Function application
@@ -473,8 +477,7 @@ enum Eval {
             return true
         case .cons(let head, let tail):
             guard case .list(let xs) = v, !xs.isEmpty else { return false }
-            if !matchInto(head, xs[0], &bag) { return false }
-            return matchInto(tail, .list(Array(xs.dropFirst())), &bag)
+            return matchCons(head, tail, xs[...], &bag)
         case .record(let fields):
             // `{ f1, f2 }`: bind each listed field's value. Partial
             // match: extra fields on the value are silently ignored.
@@ -487,6 +490,24 @@ enum Eval {
                 bag.append(EnvBinding(name: fname, value: fv))
             }
             return true
+        }
+    }
+
+    /// `head :: tail` against the non-empty `xs`. The rest of the list is
+    /// copied into a new list only for a tail pattern that binds or inspects
+    /// it as a whole: `_` takes it as it is, and a nested `::` goes on
+    /// matching inside the same storage.
+    private static func matchCons(_ head: Pat, _ tail: Pat, _ xs: ArraySlice<MarValue>, _ bag: inout [EnvBinding]) -> Bool {
+        if !matchInto(head, xs[xs.startIndex], &bag) { return false }
+        let rest = xs.dropFirst()
+        switch tail {
+        case .wildcard:
+            return true
+        case .cons(let h, let t):
+            guard !rest.isEmpty else { return false }
+            return matchCons(h, t, rest, &bag)
+        default:
+            return matchInto(tail, .list(Array(rest)), &bag)
         }
     }
 

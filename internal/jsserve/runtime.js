@@ -785,35 +785,43 @@
   // The scan only has to know one thing to be correct: outside a string, JSON
   // has no digits except in numbers. `true`, `false` and `null` have none.
   function liftNumberLiterals(text) {
+    // The text between numbers is copied in runs: `from` is where the run
+    // not yet copied starts.
     let out = '';
+    let from = 0;
     let i = 0;
     while (i < text.length) {
-      const c = text[i];
-      if (c === '"') {
-        // Copy the string whole, escapes included, so a digit inside it is
+      const c = text.charCodeAt(i);
+      if (c === 34 /* " */) {
+        // Skip the string whole, escapes included, so a digit inside it is
         // never mistaken for a number.
         let j = i + 1;
         while (j < text.length) {
-          if (text[j] === '\\') { j += 2; continue; }
-          if (text[j] === '"') { j++; break; }
+          const d = text.charCodeAt(j);
+          if (d === 92 /* \ */) { j += 2; continue; }
+          if (d === 34) { j++; break; }
           j++;
         }
-        out += text.slice(i, j);
         i = j;
         continue;
       }
-      if (c === '-' || (c >= '0' && c <= '9')) {
+      if (c === 45 /* - */ || (c >= 48 && c <= 57)) {
         let j = i;
-        if (text[j] === '-') j++;
-        while (j < text.length && /[0-9.eE+\-]/.test(text[j])) j++;
-        out += '{"__num":' + JSON.stringify(text.slice(i, j)) + '}';
+        if (c === 45) j++;
+        while (j < text.length && isNumberLiteralChar(text.charCodeAt(j))) j++;
+        out += text.slice(from, i) + '{"__num":' + JSON.stringify(text.slice(i, j)) + '}';
         i = j;
+        from = j;
         continue;
       }
-      out += c;
       i++;
     }
-    return out;
+    return out + text.slice(from);
+  }
+
+  // The characters a JSON number is read up to: 0-9 . e E + -
+  function isNumberLiteralChar(c) {
+    return (c >= 48 && c <= 57) || c === 46 || c === 101 || c === 69 || c === 43 || c === 45;
   }
 
   // rawNumberOf reads a JSON number that may have been lifted out of the text,
@@ -1877,6 +1885,22 @@
   // the pattern lists them; on failure it returns null, and the frames it had
   // built are unreachable. A `case` used to fill an object for every branch it
   // TRIED and copy it into a fresh frame for the branch that matched.
+  // `head :: tail` against xs from index `at` on, where xs has an element at
+  // `at`. The rest of the list is copied into a new list only for a tail
+  // pattern that binds or inspects it as a whole: `_` takes it as it is, and
+  // a nested `::` goes on matching inside the same array.
+  function matchConsAt(pat, xs, at, env) {
+    env = matchInto(pat.head, xs[at], env);
+    if (env === null) return null;
+    const tail = pat.tail;
+    if (tail.kind === 'PWildcard') return env;
+    if (tail.kind === 'PCons') {
+      if (at + 1 >= xs.length) return null;
+      return matchConsAt(tail, xs, at + 1, env);
+    }
+    return matchInto(tail, VList(xs.slice(at + 1)), env);
+  }
+
   function matchInto(pat, v, env) {
     switch (pat.kind) {
       case 'PWildcard': return env;
@@ -1915,9 +1939,7 @@
         return env;
       case 'PCons':
         if (v.k !== 'L' || v.xs.length === 0) return null;
-        env = matchInto(pat.head, v.xs[0], env);
-        if (env === null) return null;
-        return matchInto(pat.tail, VList(v.xs.slice(1)), env);
+        return matchConsAt(pat, v.xs, 0, env);
       case 'PRecord':
         // `{ f1, f2, ... }`: bind each listed field's value into
         // the scope. Partial-match: the value record may carry
@@ -2289,7 +2311,8 @@
       case 'EInt':    return VInt(e.value);
       // coef ships as a string (34 digits overflow Number): see the
       // serializer note in internal/jsserve/serialize.go.
-      case 'EDecimal': return VDec(BigInt(e.coef), e.scale);
+      // The coefficient is read from its text once, on the node.
+      case 'EDecimal': return VDec(e._coef !== undefined ? e._coef : nodeCache(e, '_coef', BigInt(e.coef)), e.scale);
       case 'EString': return VString(e.value);
       case 'EChar':   return VChar(e.value);
       case 'EUnit':   return VUnit();
@@ -2440,7 +2463,11 @@
       case 'ERecordUpdate': {
         const base = evalExpr(e.record, env);
         if (base.k !== 'R') throw new Error('record update on non-record');
-        const fields = Object.assign({}, base.fields);
+        // Spread, not Object.assign: V8 copies a spread with the source's
+        // shape and keeps the copy a fast object. Object.assign adds the
+        // fields one at a time, and past about 17 fields that makes the
+        // copy a hash table, 7 to 12x slower to build.
+        const fields = { ...base.fields };
         for (const f of e.fields) fields[f.name] = evalExpr(f.value, env);
         return VRecord(fields, base.order);
       }
@@ -7528,10 +7555,21 @@
     // BGM. ambient : Sound -> Sub msg  (steady bed; keyed WITHOUT volume so the same
     // bed at a new level retunes live instead of restarting: see subSources).
     const soundFullKey = (snd) => { try { return JSON.stringify((snd && snd.voices) || []); } catch (e) { return 'x'; } };
-    const soundLoopImpl = native(1, ([snd]) => ({ k: 'SUB', items: [{ src: 'loop', key: 'loop:' + soundFullKey(snd), sound: snd, tagger: null }] }));
+    // The item key of a Sound value is kept with it, per source: a Sound is
+    // never changed after it is built, and a song held in a top-level value
+    // is the same value on every render, so its voices are serialized, and
+    // the key built and hashed, once.
+    const soundItemKeys = new WeakMap();
+    const soundItemKey = (src, snd) => {
+      if (!snd || typeof snd !== 'object') return src + ':' + soundFullKey(snd);
+      let keys = soundItemKeys.get(snd);
+      if (!keys) { keys = {}; soundItemKeys.set(snd, keys); }
+      return keys[src] || (keys[src] = src + ':' + soundFullKey(snd));
+    };
+    const soundLoopImpl = native(1, ([snd]) => ({ k: 'SUB', items: [{ src: 'loop', key: soundItemKey('loop', snd), sound: snd, tagger: null }] }));
     def('soundLoop', soundLoopImpl); def('Sound.loop', soundLoopImpl);
     // once : Sound -> Sub msg (play through a single time; unsubscribe cancels).
-    const soundOnceImpl = native(1, ([snd]) => ({ k: 'SUB', items: [{ src: 'once', key: 'once:' + soundFullKey(snd), sound: snd, tagger: null }] }));
+    const soundOnceImpl = native(1, ([snd]) => ({ k: 'SUB', items: [{ src: 'once', key: soundItemKey('once', snd), sound: snd, tagger: null }] }));
     def('soundOnce', soundOnceImpl); def('Sound.once', soundOnceImpl);
     const soundVoiceImpl = native(1, ([snd]) => ({ k: 'SUB', items: [{ src: 'voice', key: 'voice:' + heldKey(snd, true), sound: snd, tagger: null }] }));
     def('soundVoice', soundVoiceImpl); def('Sound.voice', soundVoiceImpl);
@@ -9412,6 +9450,16 @@
     if (ownSizing) return;
     node.style.width = (w && w.unit === 'chars') ? w.amount + 'ch' : '';
     node.style.height = (h && h.unit === 'lines') ? h.amount + 'lh' : '';
+  }
+
+  // hasLayoutAttrs says whether a view has an attr applyLayoutAttrs
+  // or applyAlignAttr reads.
+  function hasLayoutAttrs(view) {
+    if (!view.attrs) return false;
+    for (const a of view.attrs) {
+      if (a.name === 'width' || a.name === 'height' || a.name === 'align') return true;
+    }
+    return false;
   }
 
   // applyAlignAttr maps a stack's `align` attr onto its cross axis
@@ -12826,13 +12874,26 @@
     // a as a percent int (Mar has no floats). Anything else → transparent.
     if (!c || c.k !== 'C' || !c.args) return 'transparent';
     const r = canvasNum(c.args[0]) | 0, g = canvasNum(c.args[1]) | 0, b = canvasNum(c.args[2]) | 0;
-    if (c.tag === 'rgb') return 'rgb(' + r + ',' + g + ',' + b + ')';
-    if (c.tag === 'rgba') {
-      const a = Math.max(0, Math.min(100, canvasNum(c.args[3]) | 0));
-      return 'rgba(' + r + ',' + g + ',' + b + ',' + (a / 100) + ')';
+    if (c.tag !== 'rgb' && c.tag !== 'rgba') return 'transparent';
+    const a = c.tag === 'rgba' ? Math.max(0, Math.min(100, canvasNum(c.args[3]) | 0)) : -1;
+    // The text of a color whose channels are bytes is kept, by channels
+    // and alpha, so a color drawn many times a frame is built once.
+    const bytes = (r | g | b) >= 0 && (r | g | b) <= 255;
+    const memo = bytes ? (a + 1) * 16777216 + (r << 16) + (g << 8) + b : -1;
+    if (memo >= 0) {
+      const known = canvasColorText.get(memo);
+      if (known !== undefined) return known;
     }
-    return 'transparent';
+    const text = a < 0
+      ? 'rgb(' + r + ',' + g + ',' + b + ')'
+      : 'rgba(' + r + ',' + g + ',' + b + ',' + (a / 100) + ')';
+    if (memo >= 0) {
+      if (canvasColorText.size >= 4096) canvasColorText.clear();
+      canvasColorText.set(memo, text);
+    }
+    return text;
   }
+  const canvasColorText = new Map();
 
   function canvasTextAlign(a) {
     if (a && a.k === 'C') {
@@ -13318,9 +13379,13 @@
     // the width / height classes + styles and the stack `align`
     // class on every patch, so dynamically swapped sizing attrs
     // (`if compact then width (chars 12) else width fill`) track the
-    // model. Idempotent and cheap (classList.toggle + style writes).
-    applyLayoutAttrs(node, newView);
-    if (newView.tag === 'hstack' || newView.tag === 'vstack') applyAlignAttr(node, newView);
+    // model. Idempotent (classList.toggle + style writes). Skipped
+    // when neither view has width, height or align: the node then
+    // carries none of what the pass would clear.
+    if (hasLayoutAttrs(oldView) || hasLayoutAttrs(newView)) {
+      applyLayoutAttrs(node, newView);
+      if (newView.tag === 'hstack' || newView.tag === 'vstack') applyAlignAttr(node, newView);
+    }
 
     switch (newView.tag) {
       case 'canvas':

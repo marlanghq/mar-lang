@@ -617,8 +617,7 @@ enum MarJSONCodec {
         case "EInt":
             return .int(intOf(dict["value"]))
         case "EDecimal":
-            return .decimal(coef: stringOf(dict["coef"]),
-                            scale: intOf(dict["scale"]))
+            return .decimal(decimalLiteral(stringOf(dict["coef"]), scale: intOf(dict["scale"])))
         case "EString":
             return .string(stringOf(dict["value"]))
         case "EChar":
@@ -633,7 +632,7 @@ enum MarJSONCodec {
             if let impl = elaboratedImpl(dict) { return .var(impl) }
             return .var(stringOf(dict["name"]))
         case "ECtor":
-            return .ctor(module: stringList(dict["module"]),
+            return .ctor(key: qualifiedKey(dict),
                          name: stringOf(dict["name"]))
         case "EQualified":
             if let impl = elaboratedImpl(dict) { return .var(impl) }
@@ -649,7 +648,7 @@ enum MarJSONCodec {
                 if qualified == "Auth.verifyCode" { return .authVerify(shape: shape) }
                 if qualified == "Auth.me" { return .authMe(shape: shape) }
             }
-            return .qualified(module: stringList(dict["module"]),
+            return .qualified(key: qualifiedKey(dict),
                               name: stringOf(dict["name"]))
         case "ENegate":
             return .negate(try decodeExpr(dict["inner"] ?? [:]))
@@ -684,7 +683,7 @@ enum MarJSONCodec {
                 RecordField(name: stringOf(f["name"]),
                             value: try decodeExpr(f["value"] ?? [:]))
             }
-            return .record(fields)
+            return .record(fields, order: fields.map(\.name))
         case "ERecordUpdate":
             let fields = try (dict["fields"] as? [[String: Any]] ?? []).map { f -> RecordField in
                 RecordField(name: stringOf(f["name"]),
@@ -760,6 +759,13 @@ enum MarJSONCodec {
         v as? [String] ?? []
     }
 
+    /// The `Module.name` a qualified reference is looked up by, or "" when it
+    /// has no module.
+    private static func qualifiedKey(_ dict: [String: Any]) -> String {
+        let module = stringList(dict["module"])
+        return module.isEmpty ? "" : module.joined(separator: ".") + "." + stringOf(dict["name"])
+    }
+
     /// `impl` is the implementation the typechecker chose for this
     /// reference (ast.EVar.Impl / ast.EQualified.Impl): the polymorphic form
     /// of a definition that takes `number` dictionaries, or the List.sum /
@@ -769,6 +775,18 @@ enum MarJSONCodec {
     private static func elaboratedImpl(_ dict: [String: Any]) -> String? {
         guard let impl = dict["impl"] as? String, !impl.isEmpty else { return nil }
         return impl
+    }
+
+    /// A Decimal literal's value: its digit string at `scale`, or nil when a
+    /// character of it is not a digit.
+    private static func decimalLiteral(_ coef: String, scale: Int) -> MarDec? {
+        var digits: [UInt8] = []
+        digits.reserveCapacity(coef.count)
+        for ch in coef {
+            guard let d = ch.wholeNumberValue, d >= 0, d <= 9 else { return nil }
+            digits.append(UInt8(d))
+        }
+        return MarDec(negative: false, digits: DecMath.trim(digits), scale: scale)
     }
 
     /// Build a Unicode.Scalar from an Int code point, substituting

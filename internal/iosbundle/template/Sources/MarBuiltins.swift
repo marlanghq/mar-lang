@@ -717,8 +717,7 @@ enum MarBuiltins {
                 throw MarRuntimeError.typeMismatch(expected: "List", got: Eval.typeOf(args[2]))
             }
             for x in xs {
-                let partial = try Eval.apply(fn, x)
-                acc = try Eval.apply(partial, acc)
+                acc = try Eval.applyMany(fn, [x, acc])
             }
             return acc
         }
@@ -882,8 +881,7 @@ enum MarBuiltins {
                 throw MarRuntimeError.typeMismatch(expected: "List", got: Eval.typeOf(args[2]))
             }
             for x in xs.reversed() {
-                let partial = try Eval.apply(args[0], x)
-                acc = try Eval.apply(partial, acc)
+                acc = try Eval.applyMany(args[0], [x, acc])
             }
             return acc
         }
@@ -898,8 +896,7 @@ enum MarBuiltins {
             var out: [MarValue] = []
             out.reserveCapacity(xs.count)
             for (i, x) in xs.enumerated() {
-                let partial = try Eval.apply(args[0], .int(i))
-                out.append(try Eval.apply(partial, x))
+                out.append(try Eval.applyMany(args[0], [.int(i), x]))
             }
             return .list(out)
         }
@@ -1062,8 +1059,7 @@ enum MarBuiltins {
             let sorted = xs.sorted { a, b in
                 guard box.err == nil else { return false }
                 do {
-                    let partial = try Eval.apply(args[0], a)
-                    let v = try Eval.apply(partial, b)
+                    let v = try Eval.applyMany(args[0], [a, b])
                     if case .ctor(let tag, _) = v {
                         switch tag {
                         case "LT": return true

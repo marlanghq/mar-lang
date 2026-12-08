@@ -340,14 +340,15 @@ func ensureMigrated(entity VEntity) (*sql.DB, error) {
 // runSelectMany emits `SELECT col1, col2, ... FROM table [whereClause]` and
 // decodes every row into a record matching the entity's row shape.
 func runSelectMany(db *sql.DB, entity VEntity, whereClause string, params []any) (Value, error) {
-	rows, err := db.Query(buildSelectSQL(entity, whereClause), params...)
+	rows, err := queryRows(db, buildSelectSQL(entity, whereClause), params)
 	if err != nil {
 		return nil, fmt.Errorf("query failed: %w", err)
 	}
 	defer rows.Close()
+	scanner := newRowScanner(entity)
 	var out []Value
 	for rows.Next() {
-		rec, err := scanRow(rows, entity)
+		rec, err := scanner.scan(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -362,7 +363,7 @@ func runSelectMany(db *sql.DB, entity VEntity, whereClause string, params []any)
 // runSelectOne emits the same SELECT but expects at most one row. Returns
 // `Just record` on hit, `Nothing` on no rows.
 func runSelectOne(db *sql.DB, entity VEntity, whereClause string, params []any) (Value, error) {
-	rows, err := db.Query(buildSelectSQL(entity, whereClause)+" LIMIT 1", params...)
+	rows, err := queryRows(db, buildSelectSQL(entity, whereClause)+" LIMIT 1", params)
 	if err != nil {
 		return nil, fmt.Errorf("query failed: %w", err)
 	}
@@ -381,6 +382,64 @@ func runSelectOne(db *sql.DB, entity VEntity, whereClause string, params []any) 
 		return nil, err
 	}
 	return VCtor{Tag: "Just", Args: []Value{rec}}, nil
+}
+
+// stmtCache holds the statements Repo reads with, each prepared once on the
+// app's handle and reused, instead of prepared and finalized on every call.
+// The SQL texts come from the entity declarations and the filter records the
+// program writes, so the set is small and fixed by the program;
+// maxCachedStmts bounds it anyway. A different handle (SetDBPath reopened the
+// database) starts an empty cache: closing a handle closes its statements.
+// SQLite compiles a prepared statement again by itself when the schema it was
+// compiled against has changed (sqlite3_prepare_v3).
+var stmtCache struct {
+	mu    sync.Mutex
+	db    *sql.DB
+	stmts map[string]*sql.Stmt
+}
+
+const maxCachedStmts = 512
+
+// queryRows runs a read through stmtCache. A text that cannot be prepared, or
+// one past the cache's bound, runs as a plain query, which reports any error
+// the same way.
+func queryRows(db *sql.DB, query string, params []any) (*sql.Rows, error) {
+	if st := cachedStmt(db, query); st != nil {
+		return st.Query(params...)
+	}
+	return db.Query(query, params...)
+}
+
+// cachedStmt returns the cached statement for query on db, preparing it on
+// first use, or nil. The lock is not held while preparing, which waits for
+// the connection.
+func cachedStmt(db *sql.DB, query string) *sql.Stmt {
+	stmtCache.mu.Lock()
+	if stmtCache.db != db {
+		stmtCache.db = db
+		stmtCache.stmts = map[string]*sql.Stmt{}
+	}
+	st, ok := stmtCache.stmts[query]
+	full := len(stmtCache.stmts) >= maxCachedStmts
+	stmtCache.mu.Unlock()
+	if ok {
+		return st
+	}
+	if full {
+		return nil
+	}
+	st, err := db.Prepare(query)
+	if err != nil {
+		return nil
+	}
+	stmtCache.mu.Lock()
+	defer stmtCache.mu.Unlock()
+	if prev, ok := stmtCache.stmts[query]; ok || stmtCache.db != db {
+		_ = st.Close()
+		return prev
+	}
+	stmtCache.stmts[query] = st
+	return st
 }
 
 // runWriteReturning runs an INSERT or UPDATE that ends in `RETURNING <the
@@ -554,25 +613,48 @@ func marValueToSQLForField(field *EntityField, v Value) (any, error) {
 // the entity's fields. Each column is decoded according to its declared
 // SQLType: INTEGER → VInt, TEXT → VString, BOOLEAN → VBool.
 func scanRow(rows *sql.Rows, entity VEntity) (VRecord, error) {
-	vals := make([]any, len(entity.Fields))
-	ptrs := make([]any, len(entity.Fields))
-	for i := range vals {
-		ptrs[i] = &vals[i]
+	return newRowScanner(entity).scan(rows)
+}
+
+// rowScanner decodes the rows of one query. The scan buffers and the field
+// order are the same for every row, so they are built once per query: each
+// record gets its own field map, and all of them share the one Order slice,
+// which no record operation modifies in place.
+type rowScanner struct {
+	entity VEntity
+	order  []string
+	vals   []any
+	ptrs   []any
+}
+
+func newRowScanner(entity VEntity) *rowScanner {
+	s := &rowScanner{
+		entity: entity,
+		order:  make([]string, len(entity.Fields)),
+		vals:   make([]any, len(entity.Fields)),
+		ptrs:   make([]any, len(entity.Fields)),
 	}
-	if err := rows.Scan(ptrs...); err != nil {
+	for i, f := range entity.Fields {
+		s.order[i] = f.Name
+		s.ptrs[i] = &s.vals[i]
+	}
+	return s
+}
+
+// scan reads the current row into a record.
+func (s *rowScanner) scan(rows *sql.Rows) (VRecord, error) {
+	if err := rows.Scan(s.ptrs...); err != nil {
 		return VRecord{}, fmt.Errorf("scan: %w", err)
 	}
-	fields := make(map[string]Value, len(entity.Fields))
-	order := make([]string, len(entity.Fields))
-	for i, f := range entity.Fields {
-		order[i] = f.Name
-		v, err := decodeColumn(entity.Table, f, vals[i])
+	fields := make(map[string]Value, len(s.entity.Fields))
+	for i, f := range s.entity.Fields {
+		v, err := decodeColumn(s.entity.Table, f, s.vals[i])
 		if err != nil {
 			return VRecord{}, err
 		}
 		fields[f.Name] = v
 	}
-	return VRecord{Fields: fields, Order: order}, nil
+	return VRecord{Fields: fields, Order: s.order}, nil
 }
 
 // decodeColumn maps a raw SQL value into a runtime Value typed per the
@@ -637,6 +719,11 @@ func decodeColumn(table string, f EntityField, raw any) (Value, error) {
 		if err != nil {
 			return nil, err
 		}
+		// The refusal names the stored value; it is formatted only when
+		// there is one to make.
+		if t, err := timeOf("", n); err == nil {
+			return t, nil
+		}
 		return timeOf(fmt.Sprintf("%d milliseconds from the database", n), n)
 
 	case "DATE":
@@ -645,6 +732,9 @@ func decodeColumn(table string, f EntityField, raw any) (Value, error) {
 		n, err := storedInt(table, f, raw)
 		if err != nil {
 			return nil, err
+		}
+		if d, err := dateOf("", n); err == nil {
+			return d, nil
 		}
 		return dateOf(fmt.Sprintf("%d days from the database", n), n)
 

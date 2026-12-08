@@ -294,7 +294,6 @@ func (m *Migrator) planIdentityIndexCreate(
 	if found && onTable == ent.Table && have == want && !replaced {
 		return nil, nil, nil
 	}
-
 	if rowsToCheck {
 		clashes, err := m.identityClashes(ent, col)
 		if err != nil {
@@ -310,7 +309,6 @@ func (m *Migrator) planIdentityIndexCreate(
 			}, nil
 		}
 	}
-
 	var stmts []string
 	if found && !(onTable == ent.Table && replaced) {
 		stmts = append(stmts, "DROP INDEX "+quoteIdent(name))

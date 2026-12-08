@@ -202,8 +202,7 @@ enum MarChar {
             }
             var acc = args[1]
             for scalar in s.unicodeScalars {
-                let partial = try Eval.apply(args[0], .char(scalar))
-                acc = try Eval.apply(partial, acc)
+                acc = try Eval.applyMany(args[0], [.char(scalar), acc])
             }
             return acc
         }

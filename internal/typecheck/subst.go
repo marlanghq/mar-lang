@@ -109,17 +109,38 @@ func (s *Subst) Apply(t Type) Type {
 // are left exactly as they were. Unify and occursIn only ever look at the
 // head before recursing, so this is all they need.
 func (s *Subst) resolve(t Type) Type {
-	for {
-		v, ok := t.(TVar)
-		if !ok {
-			return t
-		}
-		bound, ok := s.bindings[v.ID]
-		if !ok {
-			return t
-		}
-		t = bound
+	v, ok := t.(TVar)
+	if !ok {
+		return t
 	}
+	head, ok := s.bindings[v.ID]
+	if !ok {
+		return t
+	}
+	hops := 0
+	for {
+		hv, ok := head.(TVar)
+		if !ok {
+			break
+		}
+		next, ok := s.bindings[hv.ID]
+		if !ok {
+			break
+		}
+		head = next
+		hops++
+	}
+	// Path compression: each variable passed on the way is rebound
+	// straight to the head it resolves to, so a chain is walked once
+	// rather than on every resolve. The head is what each of them
+	// already resolved to, so no variable's meaning changes.
+	id := v.ID
+	for i := 0; i < hops; i++ {
+		next := s.bindings[id].(TVar)
+		s.bindings[id] = head
+		id = next.ID
+	}
+	return head
 }
 
 // apply is Apply plus "did anything change", which is what lets a parent
