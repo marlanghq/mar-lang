@@ -4904,6 +4904,38 @@
     return native(2, ([a, b]) => f(a, b));
   }
 
+  // signInKey is this browser's key for sign-in codes, sent when a code is
+  // asked for and with every guess at it. A code answers only to the key
+  // it was asked for with (CheckCode in internal/auth), so someone who
+  // knows an address cannot spend its codes with wrong guesses. The key is
+  // kept in localStorage, so a code asked for in one tab can be entered
+  // after a reload or in another tab. Where storage is refused, it lasts as
+  // long as the page. Mirrors MarHTTP.signInKey in the iOS runtime. Kept out
+  // of makeBuiltinEnv, which runs once per program evaluated: the key is the
+  // page's, not one evaluation's.
+  let signInKeyValue = null;
+  function signInKey() {
+    if (signInKeyValue) return signInKeyValue;
+    try {
+      const kept = localStorage.getItem('mar-sign-in-key');
+      if (kept && /^[A-Za-z0-9_-]{43}$/.test(kept)) return (signInKeyValue = kept);
+    } catch (_) {}
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    signInKeyValue = btoa(String.fromCharCode(...bytes))
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    try { localStorage.setItem('mar-sign-in-key', signInKeyValue); } catch (_) {}
+    return signInKeyValue;
+  }
+
+  // signInHeaders are the headers of a request to a sign-in door. Even
+  // with no body (sign-out), it says it is JSON: the server refuses a POST
+  // that does not (refuseUnsafeWrite in internal/jsserve). And it carries
+  // the browser's sign-in key.
+  function signInHeaders() {
+    return { 'Content-Type': 'application/json', 'X-Mar-Sign-In-Key': signInKey() };
+  }
+
   function makeBuiltinEnv() {
     const env = envNew(null);
     const def = (n, v) => envDefine(env, n, v);
@@ -8291,7 +8323,7 @@
     }
 
     // ----- Auth client Effects -----
-    //
+
     // The four framework HTTP endpoints under /_auth/*. Each returns
     // an Effect that fires the request, parses the response, and
     // dispatches Ok/Err into the user's Msg via toMsg. Mirrors the
@@ -8303,9 +8335,7 @@
           method: 'POST',
           credentials: 'same-origin',
           body: body == null ? null : JSON.stringify(body),
-          // Even with no body (sign-out): the server refuses a POST that
-          // does not say it is JSON (refuseUnsafeWrite in internal/jsserve).
-          headers: { 'Content-Type': 'application/json' },
+          headers: signInHeaders(),
         })
           .then(r => r.text().then(t => ({ ok: r.ok, body: t, status: r.status })))
           .then(r => {
@@ -8395,9 +8425,7 @@
           method: 'POST',
           credentials: 'same-origin',
           body: body == null ? null : JSON.stringify(body),
-          // Even with no body (sign-out): the server refuses a POST that
-          // does not say it is JSON (refuseUnsafeWrite in internal/jsserve).
-          headers: { 'Content-Type': 'application/json' },
+          headers: signInHeaders(),
         })
           .then(r => r.text().then(t => ({ ok: r.ok, body: t, status: r.status })))
           .then(r => {

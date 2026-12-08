@@ -59,11 +59,13 @@ var codeTable = auth.CodeTable{
 	Attempts: "attempts",
 	Expires:  "expiresAt",
 	Created:  "createdAt",
+	Client:   "clientHash",
 	Unit:     time.Millisecond,
 }
 
 // StoreCode keeps code, which has just been mailed to the admin at
-// email, valid for CodeTTL. The caller generates the code (auth.Code),
+// email, valid for CodeTTL, for the client whose key is client ("" for a
+// client that sent none; see auth.CheckCode). The caller generates the code (auth.Code),
 // takes a place in the address's budget (auth.ChargeCode with
 // auth.AdminDoor) and sends the mail first: a code is stored only once
 // it went out, so none can be guessed that nobody received.
@@ -72,14 +74,14 @@ var codeTable = auth.CodeTable{
 //
 // `now` is injected so tests can pin time. Production passes
 // time.Now().
-func StoreCode(db *sql.DB, secret, email, code string, now time.Time) error {
+func StoreCode(db *sql.DB, secret, email, code, client string, now time.Time) error {
 	if db == nil {
 		return errors.New("admin.StoreCode: nil db")
 	}
 	if secret == "" {
 		return errors.New("admin.StoreCode: empty session secret")
 	}
-	if err := auth.StoreCode(db, codeTable, secret, email, code, now, CodeTTL); err != nil {
+	if err := auth.StoreCode(db, codeTable, secret, email, code, client, now, CodeTTL); err != nil {
 		return fmt.Errorf("admin.StoreCode: %w", err)
 	}
 	return nil
@@ -101,20 +103,20 @@ const (
 	VerifyTooManyAttempts
 )
 
-// VerifyCode spends one guess on the admin's newest live code and
-// compares (auth.CheckCode): the guess is counted before the
-// comparison, so concurrent guesses get no more than
+// VerifyCode spends one guess on the admin's newest live code asked for
+// with the guessing client's key, and compares (auth.CheckCode): the guess
+// is counted before the comparison, so concurrent guesses get no more than
 // auth.MaxCodeAttempts tries at any one code.
 //
 // Returns VerifyOK on a successful match (caller mints session).
-func VerifyCode(db *sql.DB, secret, email, candidate string, now time.Time) (VerifyCodeResult, error) {
+func VerifyCode(db *sql.DB, secret, email, candidate, client string, now time.Time) (VerifyCodeResult, error) {
 	if db == nil {
 		return VerifyInvalid, errors.New("admin.VerifyCode: nil db")
 	}
 	if secret == "" {
 		return VerifyInvalid, errors.New("admin.VerifyCode: empty session secret")
 	}
-	check, err := auth.CheckCode(db, codeTable, secret, email, candidate, now)
+	check, err := auth.CheckCode(db, codeTable, secret, email, candidate, client, now)
 	if err != nil {
 		return VerifyInvalid, fmt.Errorf("admin.VerifyCode: %w", err)
 	}

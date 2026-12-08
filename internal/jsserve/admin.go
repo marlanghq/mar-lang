@@ -273,7 +273,7 @@ func handleAdminRequestCode(w http.ResponseWriter, r *http.Request) {
 	// The mail is out: the address keeps the charge even if storing the
 	// code fails below.
 	sent = true
-	if err := admin.StoreCode(db, secret, email, code, time.Now()); err != nil {
+	if err := admin.StoreCode(db, secret, email, code, signInKey(r), time.Now()); err != nil {
 		fmt.Fprintf(os.Stderr, "[mar admin] storing the code failed: %v\n", err)
 		writeAuthError(w, http.StatusInternalServerError, "issue_code")
 		return
@@ -316,7 +316,7 @@ func handleAdminVerifyCode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now()
-	res, err := admin.VerifyCode(db, secret, email, codeStr, now)
+	res, err := admin.VerifyCode(db, secret, email, codeStr, signInKey(r), now)
 	if err != nil {
 		writeAuthError(w, http.StatusInternalServerError, "verify")
 		return

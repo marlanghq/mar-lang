@@ -58,6 +58,7 @@ enum MarSharedRegistry {
 // token. The real one (MarKeychain.swift) needs Security and a signed app.
 enum MarKeychain {
     static let sessionTokenKey = "mar.session"
+    static let signInKeyKey = "mar.signInKey"
     private static let lock = NSLock()
     nonisolated(unsafe) private static var items: [String: String] = [:]
     static func save(_ v: String, forKey k: String) { lock.withLock { items[k] = v } }

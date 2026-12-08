@@ -1,7 +1,8 @@
-// Persistent secret storage for the iOS runtime, with a single slot:
-// the user's session token, set on /_auth/verify-code and attached as
+// Persistent secret storage for the iOS runtime, with two slots: the
+// user's session token, set on /_auth/verify-code and attached as
 // `Authorization: Bearer …` to every request whose origin is the app
-// server's (MarHTTP.attachBearer), and to no other.
+// server's (MarHTTP.attachBearer), and to no other; and the app's key for
+// sign-in codes (MarHTTP.signInKey).
 //
 // Why Keychain (and not UserDefaults / file in Documents)?
 //   - Keychain is the canonical place for credentials on Apple
@@ -21,9 +22,10 @@
 //     (Credential Manager) when those runtimes land.
 //
 // API surface is intentionally tiny: save / load / delete. The
-// scoping is by service+account string; we use a single fixed account
-// ("session") under the app's bundle id, which means a single token
-// per app install. Multi-account would extend the account argument.
+// scoping is by service+account string; each slot is one fixed account
+// ("session", "signInKey") under the app's bundle id, which means a
+// single token per app install. Multi-account would extend the account
+// argument.
 
 import Foundation
 import Security
@@ -34,6 +36,9 @@ enum MarKeychain {
     /// the actual lookup is service+account scoped via Keychain
     /// queries below.
     static let sessionTokenKey = "session"
+
+    /// Key under which the app's sign-in key lives (MarHTTP.signInKey).
+    static let signInKeyKey = "signInKey"
 
     /// Persist `value` against `key`. Replaces the existing entry if
     /// present. Failure is logged (DEBUG) and otherwise silent:

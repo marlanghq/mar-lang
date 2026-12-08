@@ -53,7 +53,8 @@ func EnsureSchema(db *sql.DB) error {
 			email        TEXT NOT NULL,
 			expiresAt    INTEGER NOT NULL,
 			attempts     INTEGER NOT NULL DEFAULT 0,
-			createdAt    INTEGER NOT NULL
+			createdAt    INTEGER NOT NULL,
+			clientHash   TEXT
 		)`,
 		`CREATE INDEX IF NOT EXISTS _mar_admin_codes_email
 			ON _mar_admin_codes(email)`,
@@ -70,6 +71,9 @@ func EnsureSchema(db *sql.DB) error {
 		if _, err := db.Exec(s); err != nil {
 			return fmt.Errorf("admin schema: %w", err)
 		}
+	}
+	if err := auth.MigrateCodeClients(db, codeTable); err != nil {
+		return fmt.Errorf("admin schema: %w", err)
 	}
 	// The per-address code budget, shared with the app's own sign-in.
 	if err := auth.MigrateCodeSends(db); err != nil {

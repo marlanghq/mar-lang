@@ -165,7 +165,7 @@ const codesSecret = "secret"
 
 func check(t *testing.T, db *sql.DB, email, guess string, at time.Time) CodeCheck {
 	t.Helper()
-	c, err := CheckCode(db, UserCodes, codesSecret, email, guess, at)
+	c, err := CheckCode(db, UserCodes, codesSecret, email, guess, "", at)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func check(t *testing.T, db *sql.DB, email, guess string, at time.Time) CodeChec
 func TestCheckCodeTakesEachGuessBeforeComparing(t *testing.T) {
 	db := openSharedDB(t)
 	now := time.Unix(1_000_000, 0)
-	if err := StoreCode(db, UserCodes, codesSecret, "a@x.test", "123456", now, 10*time.Minute); err != nil {
+	if err := StoreCode(db, UserCodes, codesSecret, "a@x.test", "123456", "", now, 10*time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
@@ -185,7 +185,7 @@ func TestCheckCodeTakesEachGuessBeforeComparing(t *testing.T) {
 	got := map[CodeCheck]int{}
 	for i := range 50 {
 		wg.Go(func() {
-			c, err := CheckCode(db, UserCodes, codesSecret, "a@x.test", fmt.Sprintf("9%05d", i), now)
+			c, err := CheckCode(db, UserCodes, codesSecret, "a@x.test", fmt.Sprintf("9%05d", i), "", now)
 			if err != nil {
 				t.Error(err)
 				return
@@ -215,7 +215,7 @@ func TestCheckCodeTakesEachGuessBeforeComparing(t *testing.T) {
 func TestCheckCodeRightGuessSignsInOnce(t *testing.T) {
 	db := openSharedDB(t)
 	now := time.Unix(1_000_000, 0)
-	if err := StoreCode(db, UserCodes, codesSecret, "a@x.test", "123456", now, 10*time.Minute); err != nil {
+	if err := StoreCode(db, UserCodes, codesSecret, "a@x.test", "123456", "", now, 10*time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
@@ -223,7 +223,7 @@ func TestCheckCodeRightGuessSignsInOnce(t *testing.T) {
 	right := 0
 	for range 10 {
 		wg.Go(func() {
-			c, err := CheckCode(db, UserCodes, codesSecret, "a@x.test", "123456", now)
+			c, err := CheckCode(db, UserCodes, codesSecret, "a@x.test", "123456", "", now)
 			if err != nil {
 				t.Error(err)
 				return
@@ -251,7 +251,7 @@ func TestCheckCodeOrder(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	ttl := 10 * time.Minute
 	for _, code := range []string{"111111", "222222"} {
-		if err := StoreCode(db, UserCodes, codesSecret, "a@x.test", code, now, ttl); err != nil {
+		if err := StoreCode(db, UserCodes, codesSecret, "a@x.test", code, "", now, ttl); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -264,7 +264,7 @@ func TestCheckCodeOrder(t *testing.T) {
 	if c := check(t, db, "a@x.test", "111111", now); c != CodeRight {
 		t.Errorf("the older code once the newer is spent: %v, want CodeRight", c)
 	}
-	if err := StoreCode(db, UserCodes, codesSecret, "b@x.test", "333333", now, ttl); err != nil {
+	if err := StoreCode(db, UserCodes, codesSecret, "b@x.test", "333333", "", now, ttl); err != nil {
 		t.Fatal(err)
 	}
 	if c := check(t, db, "b@x.test", "333333", now.Add(ttl+time.Second)); c != CodeWrong {
@@ -282,11 +282,11 @@ func TestStoreCodeDropsTheAddressesOldCodes(t *testing.T) {
 	then := time.Unix(1_000_000, 0)
 	ttl := 10 * time.Minute
 	for _, email := range []string{"a@x.test", "b@x.test"} {
-		if err := StoreCode(db, UserCodes, codesSecret, email, "111111", then, ttl); err != nil {
+		if err := StoreCode(db, UserCodes, codesSecret, email, "111111", "", then, ttl); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := StoreCode(db, UserCodes, codesSecret, "a@x.test", "222222", then.Add(25*time.Hour), ttl); err != nil {
+	if err := StoreCode(db, UserCodes, codesSecret, "a@x.test", "222222", "", then.Add(25*time.Hour), ttl); err != nil {
 		t.Fatal(err)
 	}
 	rows := func(email string) int {
@@ -322,5 +322,78 @@ func TestSweepDropsOldCodeSends(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("%d code sends left, want 1", n)
+	}
+}
+
+// A code answers only to the key it was asked for with. Anyone else's
+// guesses, with another key or none, do not reach it, so they cannot spend
+// it: its owner still has every guess. A code asked for without a key is
+// reached only by guesses without one.
+func TestAGuessReachesOnlyTheCodesItsClientAskedFor(t *testing.T) {
+	db := openSharedDB(t)
+	now := time.Unix(1_000_000, 0)
+	if err := StoreCode(db, UserCodes, codesSecret, "a@x.test", "123456", "owner-key", now, 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 * MaxCodeAttempts {
+		for _, client := range []string{"", "other-key"} {
+			c, err := CheckCode(db, UserCodes, codesSecret, "a@x.test", fmt.Sprintf("9%05d", i), client, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c != CodeWrong {
+				t.Fatalf("a guess with key %q: %v, want CodeWrong", client, c)
+			}
+		}
+	}
+	var attempts int
+	if err := db.QueryRow(`SELECT attempts FROM _mar_auth_codes`).Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 0 {
+		t.Errorf("other clients' guesses took %d of the code's guesses", attempts)
+	}
+	for range MaxCodeAttempts - 1 {
+		if c, _ := CheckCode(db, UserCodes, codesSecret, "a@x.test", "000000", "owner-key", now); c != CodeWrong {
+			t.Fatalf("the owner's wrong guess: %v", c)
+		}
+	}
+	if c, _ := CheckCode(db, UserCodes, codesSecret, "a@x.test", "123456", "owner-key", now); c != CodeRight {
+		t.Errorf("the owner's right guess, on the last try: %v, want CodeRight", c)
+	}
+
+	if err := StoreCode(db, UserCodes, codesSecret, "b@x.test", "654321", "", now, 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := CheckCode(db, UserCodes, codesSecret, "b@x.test", "654321", "some-key", now); c != CodeWrong {
+		t.Errorf("a keyed guess at a code asked for without a key: %v, want CodeWrong", c)
+	}
+	if c, _ := CheckCode(db, UserCodes, codesSecret, "b@x.test", "654321", "", now); c != CodeRight {
+		t.Errorf("a guess without a key at a code asked for without one: %v, want CodeRight", c)
+	}
+}
+
+// A code table made without the client column gets it; the codes already
+// there are codes asked for without a key.
+func TestMigrateGivesACodeTableItsClientColumn(t *testing.T) {
+	db := openTestDB(t)
+	mustExec(t, db, `CREATE TABLE _mar_auth_codes (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            email       TEXT    NOT NULL,
+            code_hash   TEXT    NOT NULL,
+            attempts    INTEGER NOT NULL DEFAULT 0,
+            expires_at  INTEGER NOT NULL,
+            created_at  INTEGER NOT NULL,
+            locked_at   INTEGER
+        )`)
+	now := time.Now()
+	mustExec(t, db,
+		`INSERT INTO _mar_auth_codes(email, code_hash, expires_at, created_at) VALUES (?, ?, ?, ?)`,
+		"a@x.test", Hash(codesSecret, "123456"), now.Add(time.Minute).Unix(), now.Unix())
+	if err := Migrate(db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if c, _ := CheckCode(db, UserCodes, codesSecret, "a@x.test", "123456", "", now); c != CodeRight {
+		t.Errorf("a code stored before the column, guessed without a key: %v, want CodeRight", c)
 	}
 }

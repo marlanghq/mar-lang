@@ -18,7 +18,7 @@ func issueCode(t *testing.T, db *sql.DB, email string, now time.Time) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := StoreCode(db, testSecret, email, code, now); err != nil {
+	if err := StoreCode(db, testSecret, email, code, "", now); err != nil {
 		t.Fatalf("store: %v", err)
 	}
 	return code
@@ -45,7 +45,7 @@ func TestStoreAndVerifyCode_HappyPath(t *testing.T) {
 	db := openTestDB(t)
 	now := time.UnixMilli(1_000_000)
 	code := issueCode(t, db, "admin@x.com", now)
-	res, err := VerifyCode(db, testSecret, "admin@x.com", code, now.Add(1*time.Second))
+	res, err := VerifyCode(db, testSecret, "admin@x.com", code, "", now.Add(1*time.Second))
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
@@ -68,7 +68,7 @@ func TestVerifyCode_WrongCode(t *testing.T) {
 	now := time.UnixMilli(1_000_000)
 	code := issueCode(t, db, "admin@x.com", now)
 
-	res, err := VerifyCode(db, testSecret, "admin@x.com", wrongCode(code), now.Add(1*time.Second))
+	res, err := VerifyCode(db, testSecret, "admin@x.com", wrongCode(code), "", now.Add(1*time.Second))
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
@@ -91,17 +91,17 @@ func TestVerifyCode_TooManyAttempts(t *testing.T) {
 	code := issueCode(t, db, "admin@x.com", now)
 
 	for i := 0; i < auth.MaxCodeAttempts-1; i++ {
-		res, _ := VerifyCode(db, testSecret, "admin@x.com", wrongCode(code), now)
+		res, _ := VerifyCode(db, testSecret, "admin@x.com", wrongCode(code), "", now)
 		if res != VerifyInvalid {
 			t.Fatalf("attempt %d: got %v, want VerifyInvalid", i, res)
 		}
 	}
 	// Final attempt: crosses the threshold.
-	res, _ := VerifyCode(db, testSecret, "admin@x.com", wrongCode(code), now)
+	res, _ := VerifyCode(db, testSecret, "admin@x.com", wrongCode(code), "", now)
 	if res != VerifyTooManyAttempts {
 		t.Errorf("got %v, want VerifyTooManyAttempts", res)
 	}
-	if res, _ := VerifyCode(db, testSecret, "admin@x.com", code, now); res != VerifyInvalid {
+	if res, _ := VerifyCode(db, testSecret, "admin@x.com", code, "", now); res != VerifyInvalid {
 		t.Errorf("the right code after the last guess: got %v, want VerifyInvalid", res)
 	}
 }
@@ -115,7 +115,7 @@ func TestVerifyCode_Expired(t *testing.T) {
 	code := issueCode(t, db, "admin@x.com", now)
 
 	future := now.Add(CodeTTL + time.Second)
-	res, _ := VerifyCode(db, testSecret, "admin@x.com", code, future)
+	res, _ := VerifyCode(db, testSecret, "admin@x.com", code, "", future)
 	if res != VerifyInvalid {
 		t.Errorf("expired code should be invalid; got %v", res)
 	}

@@ -543,7 +543,7 @@ func handleRequestCode(w http.ResponseWriter, r *http.Request) {
 	// The mail is out: the address keeps the charge even if storing the
 	// code fails below.
 	sent = true
-	if err := auth.StoreCode(db, auth.UserCodes, secret, email, code, time.Now(), authCodeTTL); err != nil {
+	if err := auth.StoreCode(db, auth.UserCodes, secret, email, code, signInKey(r), time.Now(), authCodeTTL); err != nil {
 		fmt.Fprintf(os.Stderr, "[mar auth] storing the code failed for %s: %v\n", email, err)
 		writeAuthError(w, http.StatusInternalServerError, "store_failed")
 		return
@@ -589,7 +589,7 @@ func handleVerifyCode(w http.ResponseWriter, r *http.Request) {
 	// One guess at the address's newest live code, taken before it is
 	// compared (auth.CheckCode). A right guess uses the code up, so one code
 	// never mints two sessions.
-	check, err := auth.CheckCode(db, auth.UserCodes, secret, email, codeStr, time.Now())
+	check, err := auth.CheckCode(db, auth.UserCodes, secret, email, codeStr, signInKey(r), time.Now())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[mar auth] code check failed for %s: %v\n", email, err)
 		writeAuthError(w, http.StatusInternalServerError, "code_consume")
@@ -780,6 +780,19 @@ func bearerToken(r *http.Request) string {
 // receives `Result String User` regardless of platform, and the
 // runtime layer hides the credential ferrying.
 const bearerTokenHeader = "X-Mar-Auth-Token"
+
+// SignInKeyHeader carries the key of the client asking for a sign-in code,
+// a random string the client keeps: the browser in localStorage, the iOS app
+// in the Keychain. On request-code the code is kept for that key, and on
+// verify-code a guess reaches only the codes kept for it (auth.CheckCode), at
+// both sign-in doors. A request without it is from a client that keeps no
+// key. Exported for the iOS runtime's test, which checks the phone sends it.
+const SignInKeyHeader = "X-Mar-Sign-In-Key"
+
+// signInKey is the key a sign-in request carries, "" for none.
+func signInKey(r *http.Request) string {
+	return strings.TrimSpace(r.Header.Get(SignInKeyHeader))
+}
 
 // sessionUserID returns the user_id for a valid (unexpired) session
 // token, or false if the token doesn't match a live session. It records

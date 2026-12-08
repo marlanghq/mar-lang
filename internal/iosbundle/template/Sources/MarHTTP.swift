@@ -19,6 +19,10 @@ enum MarHTTP {
     /// app's own server (attachBearer).
     static let bearerTokenHeader = "X-Mar-Auth-Token"
 
+    /// Request header carrying the app's key for sign-in codes. Mirror of
+    /// `SignInKeyHeader` in internal/jsserve/auth.go.
+    static let signInKeyHeader = "X-Mar-Sign-In-Key"
+
     /// The cookie the server sets on sign-in for browsers. Mirror of
     /// `cookieName` in internal/jsserve/auth.go. The phone signs in with the
     /// Bearer only, so the name is here for forgetSessionCookies.
@@ -66,6 +70,55 @@ enum MarHTTP {
         if let tok = MarKeychain.load(forKey: MarKeychain.sessionTokenKey) {
             req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         }
+    }
+
+    /// The app's key for sign-in codes, sent when a code is asked for and
+    /// with every guess at it. A code answers only to the key it was asked
+    /// for with (CheckCode in internal/auth), so someone who knows an
+    /// address cannot spend its codes with wrong guesses. Kept in the
+    /// Keychain, so a code asked for before the app was closed can be
+    /// entered once it is reopened; where the Keychain refuses it, the key
+    /// lasts as long as the process. Mirrors signInKey in runtime.js.
+    @MainActor private static var signInKeyValue: String?
+
+    @MainActor
+    static func signInKey() -> String {
+        if let key = signInKeyValue {
+            return key
+        }
+        if let kept = MarKeychain.load(forKey: MarKeychain.signInKeyKey), isSignInKey(kept) {
+            signInKeyValue = kept
+            return kept
+        }
+        // 32 bytes from the system's generator, which is cryptographically
+        // secure on Apple platforms, in base64url as the browser writes it.
+        let bytes = (0..<32).map { _ in UInt8.random(in: .min ... .max) }
+        let key = Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        MarKeychain.save(key, forKey: MarKeychain.signInKeyKey)
+        signInKeyValue = key
+        return key
+    }
+
+    /// A key as signInKey makes one: 43 characters of base64url.
+    private static func isSignInKey(_ s: String) -> Bool {
+        s.utf8.count == 43 && s.utf8.allSatisfy { c in
+            (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39)
+                || c == 0x2D || c == 0x5F
+        }
+    }
+
+    /// A request to one of the server's sign-in endpoints: appRequest, with
+    /// the session when there is one (attachBearer), and the app's sign-in
+    /// key.
+    @MainActor
+    static func signInRequest(url: URL, body: Data?) -> URLRequest {
+        var req = appRequest(method: "POST", url: url, body: body)
+        attachBearer(&req)
+        req.setValue(signInKey(), forHTTPHeaderField: signInKeyHeader)
+        return req
     }
 
     /// A request to the app's own server. One that can change something
@@ -453,8 +506,7 @@ enum MarHTTP {
                 return
             }
             let payload = body.flatMap { (try? MarJSONCodec.jsonText($0)).map { Data($0.utf8) } }
-            var req = appRequest(method: "POST", url: url, body: payload)
-            attachBearer(&req)
+            let req = signInRequest(url: url, body: payload)
             session.dataTask(with: req) { data, response, error in
                 if let http = response as? HTTPURLResponse,
                    (200..<300).contains(http.statusCode),

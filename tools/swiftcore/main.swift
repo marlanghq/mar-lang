@@ -369,6 +369,24 @@ if args.count >= 4, args[1] == "--app-request" {
     exit(0)
 }
 
+// The sign-in key: `--sign-in-requests <url>` builds two sign-in requests, as
+// Auth.requestCode and Auth.verifyCode build theirs, and prints the header
+// the key goes in, then the key each request carries, one per line.
+if args.count >= 3, args[1] == "--sign-in-requests" {
+    guard let url = URL(string: args[2]) else {
+        FileHandle.standardError.write("error: --sign-in-requests: not a URL: \(args[2])\n".data(using: .utf8)!)
+        exit(2)
+    }
+    MainActor.assumeIsolated {
+        print(MarHTTP.signInKeyHeader)
+        for _ in 0..<2 {
+            let req = MarHTTP.signInRequest(url: url, body: Data("{}".utf8))
+            print(req.value(forHTTPHeaderField: MarHTTP.signInKeyHeader) ?? "")
+        }
+    }
+    exit(0)
+}
+
 // Seventh mode: the wire round trip (parityfixture.WireCases). One process for
 // the whole table, because it is a few hundred probes:
 //

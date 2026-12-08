@@ -19,6 +19,15 @@ import (
 // restart, a full table dropping its least recently used key), and a client
 // with many networks is many clients to a limit counted per network.
 
+// A code answers only to the client that asked for it. A client keeps a key
+// of its own, a random string, and sends it when it asks for a code and with
+// every guess; the code keeps the key's hash, and a guess counts only against
+// the codes asked for with the same key. Otherwise anyone who knows an
+// address could spend each code it is sent with wrong guesses, and keep its
+// owner from signing in for as long as they kept at it. A client that sends
+// no key asks for codes that no keyed guess reaches, and guesses only at
+// those: an app built before clients had keys signs in as it did.
+
 // Door is one of the two sign-in doors. An address that signs in at both has
 // a separate budget at each.
 type Door string
@@ -163,6 +172,9 @@ func (c *CodeCharge) Refund() error {
 // into SQL: each must be a constant of the program, never input.
 type CodeTable struct {
 	Table, ID, Email, Hash, Attempts, Expires, Created string
+	// Client holds the hash of the key of the client that asked for the
+	// code, or NULL when it sent none.
+	Client string
 	// Unit is the unit of Expires and Created: time.Second or
 	// time.Millisecond.
 	Unit time.Duration
@@ -177,7 +189,67 @@ var UserCodes = CodeTable{
 	Attempts: "attempts",
 	Expires:  "expires_at",
 	Created:  "created_at",
+	Client:   "client_hash",
 	Unit:     time.Second,
+}
+
+// MigrateCodeClients gives a door's code table made without it the column
+// that holds the asking client's key (CodeTable.Client). The codes already
+// there keep NULL: they were asked for without a key, and are guessed at as
+// such until they expire.
+func MigrateCodeClients(db *sql.DB, t CodeTable) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("auth.MigrateCodeClients: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := addMissingColumns(tx, t.Table, t.Client); err != nil {
+		return fmt.Errorf("auth.MigrateCodeClients: %w", err)
+	}
+	return tx.Commit()
+}
+
+// addMissingColumns adds to table, as nullable TEXT, the columns of cols it
+// lacks, and reports whether it added any. The names are spliced into SQL:
+// each must be a constant of the program, never input.
+func addMissingColumns(tx *sql.Tx, table string, cols ...string) (bool, error) {
+	rows, err := tx.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return false, err
+	}
+	has := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return false, err
+		}
+		has[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	added := false
+	for _, col := range cols {
+		if has[col] {
+			continue
+		}
+		if _, err := tx.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` TEXT`); err != nil {
+			return false, err
+		}
+		added = true
+	}
+	return added, nil
+}
+
+// clientHash is what a code keeps of the asking client's key: its hash, or
+// NULL for no key.
+func clientHash(secret, client string) any {
+	if client == "" {
+		return nil
+	}
+	return Hash(secret, client)
 }
 
 // stamp is at in the table's unit of time.
@@ -189,11 +261,12 @@ func (t CodeTable) stamp(at time.Time) int64 {
 }
 
 // StoreCode keeps code, which has just been mailed to email, valid for ttl
-// from now. It is called only once the mail has gone out, so no code exists
+// from now, for the client whose key is client ("" for a client that sent
+// none). It is called only once the mail has gone out, so no code exists
 // that nobody was sent: none can be guessed while its mail is on the way, or
 // after the mail failed. The address's codes that expired more than a day
 // ago are dropped on the way.
-func StoreCode(db *sql.DB, t CodeTable, secret, email, code string, now time.Time, ttl time.Duration) error {
+func StoreCode(db *sql.DB, t CodeTable, secret, email, code, client string, now time.Time, ttl time.Duration) error {
 	if _, err := db.Exec(
 		`DELETE FROM `+t.Table+` WHERE `+t.Email+` = ? AND `+t.Expires+` < ?`,
 		email, t.stamp(now.Add(-24*time.Hour)),
@@ -201,9 +274,9 @@ func StoreCode(db *sql.DB, t CodeTable, secret, email, code string, now time.Tim
 		return fmt.Errorf("auth.StoreCode: %w", err)
 	}
 	if _, err := db.Exec(
-		`INSERT INTO `+t.Table+` (`+t.Email+`, `+t.Hash+`, `+t.Attempts+`, `+t.Expires+`, `+t.Created+`)
-		 VALUES (?, ?, 0, ?, ?)`,
-		email, Hash(secret, code), t.stamp(now.Add(ttl)), t.stamp(now),
+		`INSERT INTO `+t.Table+` (`+t.Email+`, `+t.Hash+`, `+t.Attempts+`, `+t.Expires+`, `+t.Created+`, `+t.Client+`)
+		 VALUES (?, ?, 0, ?, ?, ?)`,
+		email, Hash(secret, code), t.stamp(now.Add(ttl)), t.stamp(now), clientHash(secret, client),
 	); err != nil {
 		return fmt.Errorf("auth.StoreCode: %w", err)
 	}
@@ -224,14 +297,16 @@ const (
 )
 
 // CheckCode takes one guess from the newest live code of email that has a
-// guess left, and only then compares. The guess is taken in the statement
-// that picks the code, so however many guesses arrive at once, no code is
-// compared against more than MaxCodeAttempts of them. Once a code has no
-// guess left, the next one goes to the address's next newest live code:
-// every code the address was sent is worth MaxCodeAttempts guesses, and
-// ChargeCode bounds how many codes that is. A right guess uses the code up;
-// of two right guesses at once, only one signs in.
-func CheckCode(db *sql.DB, t CodeTable, secret, email, guess string, now time.Time) (CodeCheck, error) {
+// guess left and was asked for with the guessing client's key (client, "" for
+// none), and only then compares. The guess is taken in the statement that
+// picks the code, so however many guesses arrive at once, no code is compared
+// against more than MaxCodeAttempts of them. Once a code has no guess left,
+// the next one goes to the next newest such code: every code the address was
+// sent is worth MaxCodeAttempts guesses, and ChargeCode bounds how many codes
+// that is. A guess with another key, or none, does not reach the code at
+// all. A right guess uses the code up; of two right guesses at once, only one
+// signs in.
+func CheckCode(db *sql.DB, t CodeTable, secret, email, guess, client string, now time.Time) (CodeCheck, error) {
 	var (
 		id       int64
 		stored   string
@@ -241,10 +316,10 @@ func CheckCode(db *sql.DB, t CodeTable, secret, email, guess string, now time.Ti
 		UPDATE `+t.Table+` SET `+t.Attempts+` = `+t.Attempts+` + 1
 		WHERE `+t.ID+` = (
 			SELECT `+t.ID+` FROM `+t.Table+`
-			WHERE `+t.Email+` = ? AND `+t.Expires+` >= ? AND `+t.Attempts+` < ?
+			WHERE `+t.Email+` = ? AND `+t.Client+` IS ? AND `+t.Expires+` >= ? AND `+t.Attempts+` < ?
 			ORDER BY `+t.ID+` DESC LIMIT 1)
 		RETURNING `+t.ID+`, `+t.Hash+`, `+t.Attempts,
-		email, t.stamp(now), MaxCodeAttempts,
+		email, clientHash(secret, client), t.stamp(now), MaxCodeAttempts,
 	).Scan(&id, &stored, &attempts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CodeWrong, nil

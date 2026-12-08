@@ -21,7 +21,8 @@ func Migrate(db *sql.DB) error {
             attempts    INTEGER NOT NULL DEFAULT 0,
             expires_at  INTEGER NOT NULL,
             created_at  INTEGER NOT NULL,
-            locked_at   INTEGER
+            locked_at   INTEGER,
+            client_hash TEXT
         )`,
 		`CREATE INDEX IF NOT EXISTS _mar_auth_codes_email_idx
             ON _mar_auth_codes(email)`,
@@ -44,6 +45,9 @@ func Migrate(db *sql.DB) error {
 		if _, err := db.Exec(sqlText); err != nil {
 			return fmt.Errorf("auth.Migrate: %w", err)
 		}
+	}
+	if err := MigrateCodeClients(db, UserCodes); err != nil {
+		return err
 	}
 	return MigrateCodeSends(db)
 }
