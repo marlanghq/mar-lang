@@ -11,9 +11,9 @@ import (
 	"mar/internal/runtime"
 )
 
-// Login CSRF and its siblings (S3 in docs/security-review-2026-12-03.md).
-// A request that can change something has to say it is JSON, and a request
-// the browser marks cross-site is refused: see refuseUnsafeWrite.
+// Login CSRF and its siblings. A request that can change something has to
+// say it is JSON, and a request the browser marks cross-site is refused: see
+// refuseUnsafeWrite.
 
 // The rule itself, header by header.
 func TestAWriteHasToSayItIsJSON(t *testing.T) {
@@ -99,8 +99,8 @@ func formRequest(t *testing.T, url, jsonPrefix, fetchSite string) *http.Request 
 	return req
 }
 
-// The reviewer's login CSRF: a page on another site submits a text/plain form
-// to /_auth/verify-code carrying the attacker's own valid code, and the
+// Login CSRF: a page on another site submits a text/plain form to
+// /_auth/verify-code carrying the attacker's own valid code, so that the
 // answer's session cookie replaces the visitor's. It is refused whether the
 // browser says where the request came from or not, and the attacker's code
 // is left unused.
@@ -191,9 +191,9 @@ func TestACrossSiteFormCannotSignSomeoneOut(t *testing.T) {
 	}
 }
 
-// The reviewer's second case: a page on a sibling subdomain is same-site, so
-// the SameSite=Lax session cookie rides along with its text/plain POST to a
-// service. The POST does not reach the handler.
+// A page on a sibling subdomain is same-site, so the SameSite=Lax session
+// cookie rides along with its text/plain POST to a service. The POST does not
+// reach the handler.
 func TestASiblingOriginCannotPostToAServiceAsAForm(t *testing.T) {
 	withMaxBodyBytes(t, 1<<20)
 	ran := false

@@ -178,13 +178,14 @@ const decodeAttack = `{"raw":"{\"role\":{\"__ctor\":\"Admin\"},\"email\":\"boss@
 // decode is where the fields are decided: a value read from outside holds
 // exactly the fields its type names.
 //
-// The handlers below decode a member's raw JSON and pass the result to
-// Repo.update or Repo.create without naming a type. The decoded record's rest
-// is chosen by nobody, so it is closed, and the `role`, `email` and `ownerId`
-// the client slipped in never reach a row. That holds when the value passes
-// through an unannotated helper on its way, whose type the decode's variable
-// becomes part of. This drives the whole server path: the project loader that
-// stamps the decode's shape, the route, the dispatcher, and SQLite.
+// The handlers below decode a member's raw JSON, read one field, and pass the
+// result to Repo.update or Repo.create without naming a type. The decoded
+// record's rest is chosen by nobody, so it is closed, and the `role`, `email`
+// and `ownerId` the client slipped in never reach a row. That holds when the
+// value passes through an unannotated helper on its way, whose type the
+// decode's variable becomes part of. This drives the whole server path: the
+// project loader that stamps the decode's shape, the route, the dispatcher,
+// and SQLite.
 func TestADecodedKeyTheTypeDoesNotNameNeverReachesTheRow(t *testing.T) {
 	app, err := loadDecodeApp(t, "", `
 toMaybe r =
@@ -197,16 +198,7 @@ toMaybe r =
 
 
 services =
-    [ Service.implement importMe
-        (\r ->
-            case JSON.decode r.raw of
-                Ok edit ->
-                    Repo.update users 1 edit
-
-                Err _ ->
-                    Task.succeed Nothing
-        )
-    , Service.implement renameMe
+    [ Service.implement renameMe
         (\r ->
             case JSON.decode r.raw of
                 Ok edit ->
@@ -236,7 +228,11 @@ services =
         (\r ->
             case toMaybe (JSON.decode r.raw) of
                 Just edit ->
-                    Repo.update users 1 edit
+                    if edit.displayName == "" then
+                        Task.succeed Nothing
+
+                    else
+                        Repo.update users 1 edit
 
                 Nothing ->
                     Task.succeed Nothing
@@ -246,50 +242,56 @@ services =
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-
-	// The decoded value only reaches Repo.update: its type names no field,
-	// so it holds none.
-	code, body := app.send("PUT", "/me/import", decodeAttack)
-	if code != 200 {
-		t.Fatalf("PUT /me/import: %d %s", code, body)
-	}
-	if email, _, role := app.row(); role != "Member" || email != "member@corp.com" {
-		t.Errorf("PUT /me/import: a decoded key no type names reached the row: role = %q, email = %q", role, email)
-		app.reset()
-	}
-
-	// The same, through an unannotated helper in the same module.
-	code, body = app.send("PUT", "/me/through", decodeAttack)
-	if code != 200 {
-		t.Fatalf("PUT /me/through: %d %s", code, body)
-	}
-	if email, _, role := app.row(); role != "Member" || email != "member@corp.com" {
-		t.Errorf("PUT /me/through: a decoded key no type names reached the row: role = %q, email = %q", role, email)
-		app.reset()
-	}
+	const renameAttack = `{"raw":"{\"displayName\":\"Alice\",\"role\":{\"__ctor\":\"Admin\"},\"email\":\"boss@corp.com\"}"}`
 
 	// The handler reads displayName, so that field is the one written.
-	code, body = app.send("PUT", "/me/rename", `{"raw":"{\"displayName\":\"Alice\",\"role\":{\"__ctor\":\"Admin\"},\"email\":\"boss@corp.com\"}"}`)
-	if code != 200 {
-		t.Fatalf("PUT /me/rename: %d %s", code, body)
-	}
-	email, name, role := app.row()
-	if name != "Alice" {
-		t.Errorf("the field the handler names must still be written: displayName = %q", name)
-	}
-	if role != "Member" || email != "member@corp.com" {
-		t.Errorf("PUT /me/rename: a decoded key no type names reached the row: role = %q, email = %q", role, email)
+	for _, path := range []string{"/me/rename", "/me/through"} {
+		code, body := app.send("PUT", path, renameAttack)
+		if code != 200 {
+			t.Fatalf("PUT %s: %d %s", path, code, body)
+		}
+		email, name, role := app.row()
+		if name != "Alice" {
+			t.Errorf("PUT %s: the field the handler names must still be written: displayName = %q", path, name)
+		}
+		if role != "Member" || email != "member@corp.com" {
+			t.Errorf("PUT %s: a decoded key no type names reached the row: role = %q, email = %q", path, role, email)
+			app.reset()
+		}
 	}
 
 	// Repo.create: the note's owner is not a field the handler names, so a
 	// member cannot plant a note under someone else.
-	code, body = app.send("POST", "/notes", `{"raw":"{\"body\":\"hi\",\"ownerId\":2}"}`)
+	code, body := app.send("POST", "/notes", `{"raw":"{\"body\":\"hi\",\"ownerId\":2}"}`)
 	var planted int
 	if err := app.db.QueryRow(`SELECT COUNT(*) FROM notes WHERE ownerId = 2`).Scan(&planted); err != nil {
 		t.Fatal(err)
 	}
 	if planted != 0 {
 		t.Errorf("POST /notes: a member planted a note under owner 2 (answered %d %s)", code, body)
+	}
+}
+
+// A handler that passes the decoded value to Repo.update with nothing reading
+// a field of it would always write the empty record: the member's role and
+// email stay out, and so does every change the handler meant to make. The
+// project does not load, and the message asks for the fields to be named.
+func TestADecodeIntoARecordThatNamesNoFieldIsRefusedAtLoad(t *testing.T) {
+	_, err := loadDecodeApp(t, "", `
+services =
+    [ Service.implement importMe
+        (\r ->
+            case JSON.decode r.raw of
+                Ok edit ->
+                    Repo.update users 1 edit
+
+                Err _ ->
+                    Task.succeed Nothing
+        )
+    ]
+`)
+	if err == nil || !strings.Contains(err.Error(), "reads a record whose type names no field") {
+		t.Fatalf("want the load refused for a decode whose record names no field, got %v", err)
 	}
 }
 

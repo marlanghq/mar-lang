@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,6 +88,10 @@ const (
 	// only when the index is missing or not as the migrator writes it.
 	// See identity.go.
 	StepCreateIdentityIndex
+	// StepDropIndex: an index the sign-in identity index makes redundant,
+	// dropped once that index is in place, at the end of the plan. Column
+	// holds the index's name. See planIdentityIndex.
+	StepDropIndex
 )
 
 // MigrationStep is one item in the diff plan.
@@ -158,6 +163,8 @@ func (s MigrationStep) migrationKind() string {
 		return "change_enum_set_" + s.Column
 	case StepCreateIdentityIndex:
 		return "create_identity_index_" + s.Column
+	case StepDropIndex:
+		return "drop_index_" + s.Column
 	}
 	return "unknown"
 }
@@ -178,13 +185,18 @@ type Migrator struct {
 	// index folds the address the way sign-in does, so a write that gives a
 	// row an address that already signs in to another row fails too.
 	identity authIdentity
+	// identityKnown is false when the program has an `Auth.config` whose
+	// `identify` does not name the column (currentAuthIdentity). Then no
+	// identity index is dropped as stale (staleIdentityIndexes).
+	identityKnown bool
 }
 
 // NewMigrator builds a migrator over the given entities. Order matters
 // only for deterministic output: actual execution is independent
 // per-table.
 func NewMigrator(db *sql.DB, entities []VEntity) *Migrator {
-	return &Migrator{db: db, entities: entities, identity: currentAuthIdentity()}
+	identity, known := currentAuthIdentity()
+	return &Migrator{db: db, entities: entities, identity: identity, identityKnown: known}
 }
 
 // RunBootMigrations is the top-level entry point invoked by `mar dev`
@@ -551,10 +563,20 @@ func (m *Migrator) recordMigrationTx(tx *sql.Tx, step MigrationStep) error {
 // recordedSQL is what the audit row shows: one statement as itself, several
 // joined the way an operator would paste them back.
 func (s MigrationStep) recordedSQL() string {
+	return strings.Join(s.Statements(), "; ")
+}
+
+// Statements lists the SQL the step runs, in order: SQLs when it has them,
+// else SQL, and none for a blocked or note-only step. A step whose statements
+// depend on the table as it is when it applies lists none until it has run.
+func (s MigrationStep) Statements() []string {
 	if len(s.SQLs) > 0 {
-		return strings.Join(s.SQLs, "; ")
+		return s.SQLs
 	}
-	return s.SQL
+	if s.SQL == "" {
+		return nil
+	}
+	return []string{s.SQL}
 }
 
 // ---------- Diff ----------
@@ -568,14 +590,29 @@ func (m *Migrator) planLocked() ([]MigrationStep, error) {
 	// tables (in DB but no entity) afterward.
 	declared := map[string]bool{}
 
+	// The indexes the sign-in identity index makes redundant are dropped
+	// after every step of every entity. Run stops at the first block and
+	// reports nothing it applied before it, so a drop planned ahead of a
+	// block would change the database behind a boot that only says it
+	// stopped. Placed last, a drop applies only in a run that reaches the
+	// end, and that run reports it. The identity index it depends on comes
+	// earlier, in its entity's steps.
+	var drops []MigrationStep
 	for _, ent := range m.entities {
 		declared[ent.Table] = true
 		steps, err := m.planEntity(ent)
 		if err != nil {
 			return nil, err
 		}
-		plan = append(plan, steps...)
+		for _, step := range steps {
+			if step.Kind == StepDropIndex {
+				drops = append(drops, step)
+			} else {
+				plan = append(plan, step)
+			}
+		}
 	}
+	plan = append(plan, drops...)
 
 	// Orphan-table warnings: tables in the live DB that no entity
 	// declares. We deliberately ignore framework tables (_mar_*) since
@@ -618,7 +655,7 @@ func (m *Migrator) planEntity(ent VEntity) ([]MigrationStep, error) {
 		// Indexes follow the CREATE TABLE so the column references
 		// resolve. SQLite would error otherwise.
 		steps = append(steps, planUniqueIndexes(ent)...)
-		identitySteps, err := m.planIdentityIndex(ent, false, false)
+		identitySteps, err := m.planIdentityIndex(ent, false, false, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -673,6 +710,29 @@ func (m *Migrator) planEntity(ent VEntity) ([]MigrationStep, error) {
 		steps = append(steps, enumSteps...)
 	}
 
+	// The sign-in identity index, planned here and appended last, after any
+	// recreate above (which drops it with the table). A column this run adds
+	// holds no address yet. The note on a leftover column below leaves out
+	// the indexes these steps drop, so it does not tell the operator to drop
+	// them again.
+	var stale []string
+	if !recreating {
+		if stale, err = m.staleIdentityIndexes(ent); err != nil {
+			return nil, err
+		}
+	}
+	_, identityLive := liveByName[m.identity.column]
+	identitySteps, err := m.planIdentityIndex(ent, recreating, hasRows && !recreating && identityLive, stale)
+	if err != nil {
+		return nil, err
+	}
+	var dropping []string
+	for _, step := range identitySteps {
+		if step.Kind == StepDropIndex {
+			dropping = append(dropping, step.Column)
+		}
+	}
+
 	// Columns the live table has and the declaration does not.
 	//
 	// planEntity walked the DECLARED fields and never looked at what was
@@ -683,7 +743,7 @@ func (m *Migrator) planEntity(ent VEntity) ([]MigrationStep, error) {
 	// no default, and cannot. Every create then failed inside a request
 	// with a constraint error naming a column the source no longer
 	// mentions, on an app that booted clean.
-	orphanSteps, err := m.planOrphanColumns(ent, live)
+	orphanSteps, err := m.planOrphanColumns(ent, live, dropping)
 	if err != nil {
 		return nil, err
 	}
@@ -707,13 +767,6 @@ func (m *Migrator) planEntity(ent VEntity) ([]MigrationStep, error) {
 	// "index drift" step later if it becomes a real problem.
 	steps = append(steps, planUniqueIndexes(ent)...)
 
-	// The sign-in identity index, after any recreate above (which drops
-	// it with the table). A column this run adds holds no address yet.
-	_, identityLive := liveByName[m.identity.column]
-	identitySteps, err := m.planIdentityIndex(ent, recreating, hasRows && !recreating && identityLive)
-	if err != nil {
-		return nil, err
-	}
 	return append(steps, identitySteps...), nil
 }
 
@@ -734,7 +787,12 @@ func (m *Migrator) planEntity(ent VEntity) ([]MigrationStep, error) {
 // It is a block rather than an automatic DROP COLUMN because dropping a
 // column deletes what it holds for every row, forever — the only
 // irreversible thing the migrator could do. The hint copies first.
-func (m *Migrator) planOrphanColumns(ent VEntity, live []tableInfoRow) ([]MigrationStep, error) {
+//
+// dropping lists indexes the same plan drops, at its end (planLocked). A note
+// is printed only when the whole run applied, so its DROP INDEX list leaves
+// them out; a block stops the run before they are dropped, so its script
+// keeps them.
+func (m *Migrator) planOrphanColumns(ent VEntity, live []tableInfoRow, dropping []string) ([]MigrationStep, error) {
 	declared := map[string]bool{}
 	for _, f := range ent.Fields {
 		declared[f.Name] = true
@@ -751,7 +809,9 @@ func (m *Migrator) planOrphanColumns(ent VEntity, live []tableInfoRow) ([]Migrat
 		if row.NotNull == 0 || row.Default != nil {
 			drop := ""
 			for _, idx := range indexes {
-				drop += "DROP INDEX " + quoteIdent(idx) + "; "
+				if !slices.Contains(dropping, idx) {
+					drop += "DROP INDEX " + quoteIdent(idx) + "; "
+				}
 			}
 			steps = append(steps, MigrationStep{
 				Kind:  StepNoteOrphanTable,

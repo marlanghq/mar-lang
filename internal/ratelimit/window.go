@@ -106,9 +106,10 @@ type Reservation struct {
 }
 
 // Cancel gives the event back: the key's budget is what it would have been
-// without the call. Calling it again does nothing, and so does calling it
-// after the key has been forgotten or the event has left the window. Safe on
-// a nil Reservation.
+// without the call. The key keeps the place in the table the call gave it, as
+// the most recently used. Calling it again does nothing, and so does calling
+// it after the key has been forgotten or the event has left the window. Safe
+// on a nil Reservation.
 func (r *Reservation) Cancel() {
 	if r == nil || r.w == nil {
 		return

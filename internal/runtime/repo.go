@@ -139,14 +139,17 @@ func repoCreate(args []Value) (Value, error) {
 			if err != nil {
 				return nil, err
 			}
-			placeholders := strings.Repeat("?, ", len(cols))
-			placeholders = strings.TrimSuffix(placeholders, ", ")
-			// One statement: insert and hand back the row as stored (id
-			// included). It was an INSERT and then a SELECT of that id: two
-			// transactions on the single connection, with a gap between them
-			// in which another request could change the row.
-			sqlText := "INSERT INTO " + quoteIdent(entity.Table) + " (" + strings.Join(cols, ", ") + ") VALUES (" + placeholders + ")" +
-				" RETURNING " + selectColumns(entity)
+			// One statement inserts and hands back the row as stored, id
+			// included, so no other request can change the row between the
+			// two. A record with no column to store (the key alone, or an
+			// entity whose other columns can be left empty) is SQLite's
+			// DEFAULT VALUES: an empty column list is not valid SQL.
+			values := "DEFAULT VALUES"
+			if len(cols) > 0 {
+				placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(cols)), ", ")
+				values = "(" + strings.Join(cols, ", ") + ") VALUES (" + placeholders + ")"
+			}
+			sqlText := "INSERT INTO " + quoteIdent(entity.Table) + " " + values + " RETURNING " + selectColumns(entity)
 			rec, found, err, decodeErr := runWriteReturning(db, entity, sqlText, params)
 			if err != nil {
 				return nil, fmt.Errorf("Repo.create: %w", err)

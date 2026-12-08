@@ -93,7 +93,7 @@ func TestEveryWireValueSurvivesThePhoneAndTheServer(t *testing.T) {
 		}
 		serverBody[c.Name] = body
 		plan.Responses = append(plan.Responses, respPlan{
-			Name: "callResp" + c.Name, Body: body, Shape: wireparity.CallShape(t, pj, "callResp"+c.Name),
+			Name: "callResp" + c.Name, Body: body, Shape: wireparity.CallShape(t, pj, c.ResponseCallDecl()),
 		})
 	}
 	planJSON, _ := json.Marshal(plan)

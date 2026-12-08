@@ -398,8 +398,7 @@ func handleRequestCode(w http.ResponseWriter, r *http.Request) {
 	// so the network limit comes first, and the address's event is given
 	// back on every refusal below. Charged the other way round, a client
 	// over its own limit would still spend the victim's three codes an hour
-	// while no mail went out, and keep that person from signing in
-	// (S6 in docs/security-review-2026-12-03.md).
+	// while no mail went out, and keep that person from signing in.
 	if ok, retry := ipLimiter.Allow(clientNetwork(r)); !ok {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"error": "rate_limited", "retryAfterSeconds": int(retry.Seconds()),

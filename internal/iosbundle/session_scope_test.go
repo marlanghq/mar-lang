@@ -28,16 +28,18 @@ import (
 //
 //   - Http.get / Http.post to another origin (another port, or another host
 //     on the same port) carry no Authorization header. The browser sends its
-//     cookie same-origin only; the phone sent its Bearer to any URL, and the
-//     server accepts a Bearer from anyone.
+//     cookie same-origin only, and the server accepts a Bearer from anyone,
+//     so a Bearer sent to another origin hands that origin the session.
 //   - Service.call keeps to the app's server for every value of a path param
 //     (parityfixture.ServicePathCases, which the browser is held to as well).
-//   - Sign-in stores no cookie, and a cookie in the shared jar is not sent.
-//     The server sets a mar_session cookie on sign-in and accepts it when no
-//     Bearer comes, so a jar holding it signed the person back in after a
-//     sign-out whose POST failed.
+//   - Sign-in stores no cookie, and a cookie in the shared jar is not sent,
+//     by Http.*, Service.call or the Auth requests. The server sets a
+//     mar_session cookie on sign-in and accepts it when no Bearer comes, so
+//     a jar holding it would sign the person back in after a sign-out whose
+//     POST failed.
 //   - Sign-out removes a session cookie left in the shared jar, and so does
-//     launch (MarHTTP.forgetSessionCookies).
+//     launch (MarHTTP.forgetSessionCookies; TestLaunchForgetsSessionCookies
+//     holds AppViewModel to calling it).
 func TestThePhoneGivesItsSessionOnlyToItsServer(t *testing.T) {
 	swiftc, err := exec.LookPath("swiftc")
 	if err != nil {
@@ -190,7 +192,14 @@ getOtherHost =
 		t.Fatal(err)
 	}
 
-	steps := []string{"Main.signIn", "jar", "Main.getOwn", "Main.getOtherPort", "Main.postOtherPort", "Main.getOtherHost"}
+	steps := []string{
+		"Main.signIn", "jar",
+		// A session cookie in the shared jar from here on: a request that
+		// went through URLSession.shared instead of MarHTTP.session would
+		// carry it, to the app's server and to the other servers alike.
+		"old-cookie",
+		"Main.getOwn", "Main.getOtherPort", "Main.postOtherPort", "Main.getOtherHost",
+	}
 	for i := range parityfixture.ServicePathCases {
 		steps = append(steps, "Main."+parityfixture.ServicePathCall(i))
 	}
@@ -364,11 +373,56 @@ func TestThePhoneKnowsItsServersOrigin(t *testing.T) {
 		if err != nil {
 			t.Fatalf("driver: %v\n%s", err, out)
 		}
+		// One answer per URL, each "true" or "false": a URL the driver
+		// skipped, or one it answered twice, is a failure too.
+		answered := map[string]int{}
 		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 			u, got, _ := strings.Cut(line, " ")
-			if want := c.urls[u]; (got == "true") != want {
+			want, asked := c.urls[u]
+			switch {
+			case !asked:
+				t.Errorf("server %s: the phone answered %q, a URL it was not asked about", c.server, line)
+			case got != "true" && got != "false":
+				t.Errorf("server %s, URL %s: the phone says %q, want true or false", c.server, u, got)
+			case (got == "true") != want:
 				t.Errorf("server %s, URL %s: the phone says %s, want %v", c.server, u, got, want)
 			}
+			answered[u]++
 		}
+		for u := range c.urls {
+			if n := answered[u]; n != 1 {
+				t.Errorf("server %s, URL %s: answered %d times, want once", c.server, u, n)
+			}
+		}
+	}
+}
+
+// Launch removes a session cookie left in the shared jar. AsyncImage (UI.image)
+// sends whatever that jar holds, so a cookie a version of the app that kept
+// cookies stored there is still a copy of a session that sign-out cannot
+// reach, until something deletes it. AppViewModel.init is app-only code that
+// the core harness above cannot run, so this reads it: the call has to be in
+// the initializer's own body, outside a comment.
+func TestLaunchForgetsSessionCookies(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("template", "Sources", "AppViewModel.swift"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	start := strings.Index(src, "\n    init() {\n")
+	if start < 0 {
+		t.Fatal("AppViewModel.swift has no `init() {` at the class's indentation")
+	}
+	body := src[start:]
+	// The initializer ends at the first brace back at its own indentation.
+	end := strings.Index(body, "\n    }\n")
+	if end < 0 {
+		t.Fatal("the end of AppViewModel.init was not found")
+	}
+	body = body[:end]
+	if !containsStatement(body, "MarHTTP.forgetSessionCookies()") {
+		t.Error("AppViewModel.init does not call MarHTTP.forgetSessionCookies().\n" +
+			"  symptom: a session cookie an earlier version of the app left in the shared jar " +
+			"stays there, and AsyncImage keeps sending it after sign-out.")
 	}
 }

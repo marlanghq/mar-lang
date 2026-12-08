@@ -36,12 +36,11 @@ func requestCodeFrom(t *testing.T, server *httptest.Server, addr, email string) 
 	return status, string(body)
 }
 
-// The reviewer's repro for S6 (docs/security-review-2026-12-03.md): a client
-// over its own limit kept asking for codes for someone else. Every answer
-// was 429 and no mail went out, yet each request spent one of the victim's
-// three codes an hour, and the victim's own request was then refused for an
-// hour. The client's limit is checked first, and an address is charged only
-// for a code it is sent.
+// A client over its own limit keeps asking for codes for someone else. Every
+// answer is 429 and no mail goes out, so none of those requests may spend one
+// of the victim's three codes an hour: if they did, the victim's own request
+// would be refused for an hour. The client's limit is checked first, and an
+// address is charged only for a code it is sent.
 func TestAClientOverItsLimitCannotSpendSomeoneElsesCodes(t *testing.T) {
 	server, cleanup := authTestServer(t)
 	defer cleanup()

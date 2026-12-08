@@ -15,13 +15,14 @@ import (
 // order the policy is the gate that disappears; and `mar check` and the boot
 // say nothing either way.
 //
-// The order is defined: the session first (401, before any loader), then every
-// role gate (403, no I/O), then every resource gate in the order written. A
-// resource gate runs its own loader once, Nothing answers 404 and a refusing
-// policy 403, and the first refusal is the answer.
+// The order is defined: the session first (401, before the request is
+// decoded or checked), then every role gate (403, no I/O), then every
+// resource gate in the order written. A resource gate runs its own loader
+// once, Nothing answers 404 and a refusing policy 403, and the first refusal
+// is the answer.
 
-// gatedProgram is the reviewer's app, reduced to what the gates read: three
-// docs, two owners, one locked doc, and the same loader on every gate.
+// gatedProgram is an app reduced to what the gates read: three docs, two
+// owners, one locked doc, and the same loader on every gate.
 const gatedProgram = `module Docs exposing (..)
 
 
@@ -189,6 +190,65 @@ func TestStackedResourceGatesEachRefuseOnTheirOwn(t *testing.T) {
 	for _, c := range cases {
 		if got := dispatchAt(t, service(c.service), c.path, c.user); got != c.want {
 			t.Errorf("%s %s as %s: status %d, want %d", c.service, c.path, c.who, got, c.want)
+		}
+	}
+}
+
+// A protected service answers a caller with no session 401 before it decodes
+// or checks the request, so a request it cannot decode gets the same 401 as
+// any other: a `q` that is not JSON, a path that does not match the pattern,
+// an id sent in the URL and again in `q`. A 422 there would describe the
+// endpoint to someone who has not signed in. Signed in, a `q` that does not
+// decode is 422, and a path the pattern does not take is 404, as for any URL
+// no route takes.
+func TestARequestFromNobodyIsAnswered401BeforeItIsDecoded(t *testing.T) {
+	ResetAuth()
+	t.Cleanup(ResetAuth)
+	if err := RegisterAuth(VAuth{Role: projects("role")}); err != nil {
+		t.Fatal(err)
+	}
+	mod := checkAndLoad(t, gatedProgram)
+	v, err := mod.Get("ownerThenPolicyService")
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := mod.Get("member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := ExposedServiceToRoute(v.(VExposedService)).(VRecord).Fields["handler"].(VFn)
+	alice := vJust(VRecord{
+		Fields: map[string]Value{"id": VInt{V: 1}, "role": member},
+		Order:  []string{"id", "role"},
+	})
+	for _, c := range []struct {
+		what, path, query string
+		signedIn          int64
+	}{
+		{"a q that is not JSON", "/owner-then-policy/1", "q=%7Bnot", 422},
+		{"a path the pattern does not match", "/owner-then-policy/1.0", "", 404},
+		{"the id in the URL and again in q", "/owner-then-policy/1", "q=%7B%22id%22%3A2%7D", 422},
+	} {
+		for _, who := range []struct {
+			name string
+			user Value
+			want int64
+		}{{"nobody", vNothing(), 401}, {"alice", alice, c.signedIn}} {
+			req := VRecord{
+				Fields: map[string]Value{"path": VString{V: c.path}, "query": VString{V: c.query}, "__user": who.user},
+				Order:  []string{"path", "query", "__user"},
+			}
+			eff, err := handler.Native([]Value{req})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := eff.(VEffect).Run()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := statusOf(t, out.(VRecord)); got != who.want {
+				t.Errorf("%s, as %s: status %d, want %d", c.what, who.name, got, who.want)
+			}
 		}
 	}
 }

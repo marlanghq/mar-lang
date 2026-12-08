@@ -619,7 +619,7 @@ func CheckModuleWith(
 		return nil, err
 	}
 
-	Elaborate(res.ExprTypes, CtorsFromEnv(valueEnv), sites)
+	elaborate(res.ExprTypes, CtorsFromEnv(valueEnv), sites)
 	elaborateModuleDicts(mod, s, res.ExprTypes, annotationVars, placeholders, res.ValueTypes)
 
 	// Everything the runtimes cannot re-derive is now written into the
@@ -630,7 +630,7 @@ func CheckModuleWith(
 	return res, nil
 }
 
-// Elaborate writes the checker's per-node decisions back onto the tree: an
+// elaborate writes the checker's per-node decisions back onto the tree: an
 // integer literal whose context typed it as Decimal, and the shape a wire
 // boundary (JSON.decode, Service.call, Auth) expects at this occurrence.
 // sites are those occurrences, each with the variables the definitions around
@@ -648,7 +648,7 @@ func CheckModuleWith(
 // `+: expected Int` on `1 + 1.50`. The module checker calls this and the
 // dictionary pass itself; a lone expression, as the REPL checks one, goes
 // through ElaborateExpr, which does both.
-func Elaborate(exprTypes map[ast.Expr]Type, tags CtorLookup, sites []*wireSite) {
+func elaborate(exprTypes map[ast.Expr]Type, tags CtorLookup, sites []*wireSite) {
 	for e, t := range exprTypes {
 		if n, ok := e.(*ast.EInt); ok && isDecimalType(t) {
 			n.AsDecimal = true

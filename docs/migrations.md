@@ -148,7 +148,7 @@ duplication between `auth.EnsureSchema` and the new `Migrator`.
 CREATE TABLE IF NOT EXISTS _mar_schema_migrations (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     table_name      TEXT    NOT NULL,
-    migration_kind  TEXT    NOT NULL,    -- create_table | add_column_<n> | recreate_empty | create_index_<n> | change_enum_set_<n>
+    migration_kind  TEXT    NOT NULL,    -- create_table | add_column_<n> | recreate_empty | create_index_<n> | change_enum_set_<n> | create_identity_index_<n> | drop_index_<n>
     sql_text        TEXT    NOT NULL,
     applied_at      INTEGER NOT NULL     -- unix millis
 );
@@ -418,16 +418,38 @@ The framework adds one index of its own, on the column sign-in reads
 ### The sign-in identity index
 
 The column `Auth.config`'s `identify` names gets
-`<table>_identity_<column>`, a unique index on
-`trim(<column>) COLLATE NOCASE`: the rule sign-in folds an address by
-(see auth.md §5.3). It uses only SQLite built-ins, so the `sqlite3`
-shell and the backup connection can still write the table. Rows that
-already share an address block the boot, listed by id, with the
-`UPDATE` and `DELETE` to choose from. The step is planned only when the
-index is missing or differs from what the migrator writes: one that the
-printed rebuild left on `<table>_old` is dropped and created again on
-the new table, and an empty table that is recreated gets it back in the
-same run.
+`<table>_identity_<column>`, a unique index on the column with the
+ASCII whitespace around it trimmed, under `COLLATE NOCASE`: the rule
+sign-in folds an address by (see auth.md §5.3). It uses only SQLite
+built-ins, so the `sqlite3` shell and the backup connection can still
+write the table. Rows that already share an address block the boot,
+listed by id, with the `UPDATE` and `DELETE` to choose from. The step
+is planned only when the index is missing or differs from what the
+migrator writes: one that the printed rebuild left on `<table>_old`, or
+one an earlier Mar wrote with a narrower trim, is dropped and created
+again in the same step, and an empty table that is recreated gets it
+back in the same run. Rebuilding the narrower index checks the rows
+again, so two rows that differ only by a tab or a line break around
+the address, which that index let in, block the boot like any shared
+address. An index of that name on another table that is not an
+identity index blocks the boot instead: index names are shared by the
+whole database, and that one is the other table's. Only dropping it
+frees the name, since SQLite keeps an index's name when its table or
+column is renamed; the block prints the `DROP INDEX`.
+
+Two kinds of index are dropped, each in a step of its own
+(`drop_index_<name>` in the audit table). The drops come last in the
+plan, after every other step, so a boot that stops on a block has
+dropped none of them:
+
+- an identity index on a column that is not the sign-in column,
+  because `identify` moved, the `Auth` entity changed, or the app no
+  longer uses `Auth`. Nothing is dropped while `identify` does not read
+  a field, which the boot refuses anyway;
+- `<table>_uq_<column>` on the sign-in column, a byte-wise unique index
+  the migrator added to the `Auth` entity before the identity index
+  existed, once the identity index is in place. One the entity declares
+  in `uniques` stays.
 
 ### Foreign-key cascading
 

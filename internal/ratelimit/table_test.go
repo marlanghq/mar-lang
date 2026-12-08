@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"crypto/sha256"
 	"runtime"
 	"strings"
 	"testing"
@@ -69,5 +70,33 @@ func TestALongKeyIsCountedAsItself(t *testing.T) {
 	r.Cancel()
 	if ok, _ := w.Allow(third); !ok {
 		t.Fatal("a cancelled event on a long key was not given back")
+	}
+}
+
+// A short key never shares a budget with a long one. A long key is kept as
+// its SHA-256, which is 32 bytes, short enough to be kept as itself: so the
+// digest is stored behind a NUL byte, which no key a limiter counts under
+// starts with. Without it, a key spelled as another key's digest would be
+// the same entry.
+func TestADigestNeverMeetsAShortKey(t *testing.T) {
+	long := strings.Repeat("x", 300) + "@example.test"
+	sum := sha256.Sum256([]byte(long))
+	short := string(sum[:])
+	if len(short) > maxKeyBytes {
+		t.Fatalf("a digest of %d bytes would be digested again", len(short))
+	}
+	w := NewWindow(1, time.Hour, 100)
+	if ok, _ := w.Allow(long); !ok {
+		t.Fatal("first event for the long key refused")
+	}
+	if ok, _ := w.Allow(short); !ok {
+		t.Fatal("the key spelled as the long key's digest shares its budget")
+	}
+	l := New(Policy{Rate: 1, Burst: 1, MaxKeys: 100})
+	if ok, _ := l.Allow(long); !ok {
+		t.Fatal("first request for the long key refused")
+	}
+	if ok, _ := l.Allow(short); !ok {
+		t.Fatal("the key spelled as the long key's digest shares its bucket")
 	}
 }

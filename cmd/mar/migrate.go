@@ -100,8 +100,8 @@ func runMigratePlan(path string) int {
 			colorCyan(fmt.Sprintf("%d", len(applied))))
 		for _, s := range applied {
 			fmt.Printf("  - %s\n", s.Description)
-			if s.SQL != "" {
-				fmt.Printf("        %s\n", colorMagenta(s.SQL))
+			for _, stmt := range s.Statements() {
+				fmt.Printf("        %s\n", colorMagenta(stmt))
 			}
 		}
 	}

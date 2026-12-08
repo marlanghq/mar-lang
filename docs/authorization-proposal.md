@@ -233,9 +233,11 @@ Reads: "expose `editNote` requiring auth, and additionally check that
 the loaded note passes `canEditNote`."
 
 **Why two functions instead of one?** Splitting load from policy lets
-the framework cache the resource once, and lets the policy be a pure
-function (no I/O, trivial unit tests). It also makes "load failed"
-distinct from "policy denied" in error messages.
+the policy be a pure function (no I/O, trivial unit tests), and makes
+"load failed" (404) distinct from "policy denied" (403). It does not
+share the loaded row: each gate runs its own loader, so two gates with
+the same loader load the row twice, and the handler loads it again
+when it needs it (Known limitation 1).
 
 ### 4. `Auth.requireOwner`, ergonomic shortcut
 
@@ -545,9 +547,10 @@ new primitives also support, just with no additional decorators.
 
 ## Known limitations
 
-1. **No per-request resource caching.** If three services on the
-   same request need the same loaded resource, we run the loader
-   three times. Add caching when profiling shows it matters.
+1. **No per-request resource caching.** When two gates of one
+   service, and its handler, need the same row, each gate runs its
+   loader and the handler loads the row again: three loads. Add
+   caching when profiling shows it matters.
 
 2. **No audit log.** Every reject is silent in v1 (just an HTTP
    status). Production deployments should add structured logging of

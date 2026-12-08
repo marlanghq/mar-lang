@@ -28,9 +28,9 @@ func TestNetworkGroupsAddressesByClient(t *testing.T) {
 	}
 }
 
-// The reviewer's bypass (S2 in docs/security-review-2026-12-03.md): fresh
-// addresses inside one /64 each got a full budget. Keyed by Network they
-// share one.
+// A client that owns a /64 can send each request from a fresh address in it.
+// Keyed by Network, those addresses share one budget instead of getting one
+// each.
 func TestAddressesOfOneSlash64ShareABudget(t *testing.T) {
 	w := NewWindow(20, time.Hour, 100)
 	allowed := 0

@@ -1,6 +1,7 @@
-// Persistent secret storage for the iOS runtime: currently a single
-// slot: the user's session token, set on /_auth/verify-code and
-// attached to every subsequent request as `Authorization: Bearer …`.
+// Persistent secret storage for the iOS runtime, with a single slot:
+// the user's session token, set on /_auth/verify-code and attached as
+// `Authorization: Bearer …` to every request whose origin is the app
+// server's (MarHTTP.attachBearer), and to no other.
 //
 // Why Keychain (and not UserDefaults / file in Documents)?
 //   - Keychain is the canonical place for credentials on Apple

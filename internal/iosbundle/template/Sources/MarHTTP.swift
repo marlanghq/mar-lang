@@ -15,7 +15,8 @@ enum MarHTTP {
     /// successful POST /_auth/verify-code. Mirror of the server-side
     /// `bearerTokenHeader` constant in internal/jsserve/auth.go. The
     /// runtime grabs it, stashes the value in Keychain, and attaches
-    /// it as `Authorization: Bearer …` on subsequent requests.
+    /// it as `Authorization: Bearer …` to the requests that go to the
+    /// app's own server (attachBearer).
     static let bearerTokenHeader = "X-Mar-Auth-Token"
 
     /// The cookie the server sets on sign-in for browsers. Mirror of

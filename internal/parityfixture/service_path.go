@@ -8,12 +8,11 @@ import (
 
 // A `{name:Type}` param of a service contract fills one segment of the path,
 // and the URL a Service.call requests is that path resolved against the app's
-// server. Both clients built the path by joining the segments, so a String
-// param could stop being one segment:
+// server. Joined into the path as it is, a String param can stop being one
+// segment:
 //
-//	owner = ""    /{owner}/{repo} became //evil.invalid, which fetch and
+//	owner = ""    /{owner}/{repo} becomes //evil.invalid, which fetch and
 //	              URLSession resolve to http://evil.invalid/, another server
-//	              (the phone sent its session Bearer along)
 //	owner = ".."  /../evil.invalid, which the browser sends as /evil.invalid
 //	              and the server redirects there: another service
 //

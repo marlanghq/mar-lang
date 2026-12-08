@@ -18,8 +18,7 @@ import (
 // own address, it signs the visitor's browser into the attacker's account,
 // replacing their session cookie (login CSRF). The same body reaches any
 // service from a sibling subdomain, whose requests are same-site and so
-// carry the SameSite=Lax session cookie. (S3 in
-// docs/security-review-2026-12-03.md.)
+// carry the SameSite=Lax session cookie.
 //
 // A form cannot send Content-Type: application/json. Another origin can
 // only send it with fetch, and then the browser first asks the server (a
@@ -39,9 +38,9 @@ import (
 // own only for the schemes it can answer a 401 with (Basic, Digest, NTLM,
 // Negotiate), never Bearer; a form cannot set one; and a page on another
 // origin can only set one through fetch, after the same preflight. The
-// iPhone app sends one on every request once signed in, so an app built
-// with an earlier Mar, whose sign-out and body-less DELETEs carry no
-// Content-Type, keeps working against this server.
+// iPhone app sends one on every request to its server once signed in, so
+// an app built with an earlier Mar, whose sign-out and body-less DELETEs
+// carry no Content-Type, keeps working against this server.
 //
 // The framework's own clients send the header on every such request:
 // Service.call, Http.post to the app's own server and the Auth commands in
@@ -50,8 +49,8 @@ import (
 
 // refuseUnsafeWrite answers a request that can change something when it
 // neither says it is JSON nor carries a bearer token, or when the browser
-// marks it cross-site, and reports whether it did. The error bodies have the shape of every other
-// framework error, {"error": "code"}.
+// marks it cross-site, and reports whether it did. The error bodies have
+// the shape of every other framework error, {"error": "code"}.
 func refuseUnsafeWrite(w http.ResponseWriter, r *http.Request) bool {
 	status, code := WriteRefusal(r)
 	if status == 0 {

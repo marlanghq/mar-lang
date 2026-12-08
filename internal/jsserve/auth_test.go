@@ -547,7 +547,8 @@ func newJar(t *testing.T) http.CookieJar {
 // Native runtimes (iOS, eventually Android/Windows) don't use cookies:
 // they read the session token from the X-Mar-Auth-Token response header
 // on verify-code, stash it in platform secure storage (Keychain etc.),
-// and attach `Authorization: Bearer …` on every subsequent request.
+// and attach `Authorization: Bearer …` to every later request to the
+// app's own server.
 // The tests below pin that contract end-to-end.
 
 // TestVerifyCodeEmitsBearerTokenHeader checks that the server returns

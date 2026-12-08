@@ -379,8 +379,8 @@ type ServerConfig struct {
 
 	// TrustedProxies controls when the X-Forwarded-For and
 	// X-Forwarded-Proto headers are believed, which decides the client
-	// address the rate limits count under and the cookie Secure flag. Spoofable headers from
-	// an untrusted peer must not set them.
+	// address the rate limits count under and the cookie Secure flag.
+	// Spoofable headers from an untrusted peer must not set them.
 	//
 	//   - omitted (nil): trust the headers only when the connecting peer
 	//     (RemoteAddr) is loopback or a private address (RFC1918 /

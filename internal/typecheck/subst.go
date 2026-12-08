@@ -30,7 +30,7 @@ type Subst struct {
 
 	// wireRefs holds every reference to a builtin that reads its type where
 	// it is written (wireBuiltins), by the builtin's user-facing name: the
-	// occurrences Elaborate writes a wire shape onto. Recorded by what the
+	// occurrences elaborate writes a wire shape onto. Recorded by what the
 	// name resolved to, not by how it is spelled.
 	wireRefs map[ast.Expr]string
 

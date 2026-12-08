@@ -20,6 +20,7 @@ import (
 var trickyAddresses = []string{
 	"kim@x.com", "KIM@X.COM", "Kim@x.com", "\u212Aim@x.com", "\u212AIM@X.COM",
 	" kim@x.com", "kim@x.com  ", "\tkim@x.com", "kim@x.com\n", "kim@x.com\r",
+	"\vkim@x.com", "kim@x.com\f", " \t\r\nKIM@x.com\n", "kim@x.com\x1c", "\x1fkim@x.com",
 	"\u00a0kim@x.com", "kim@x.com\u3000", "\u0085kim@x.com", "\u2003kim@x.com",
 	"\uff2b\uff29\uff2d@x.com", "\uff4b\uff49\uff4d@x.com",
 	"ÉLODIE@x.fr", "Élodie@x.fr", "élodie@x.fr", "elodie@x.fr",
@@ -88,14 +89,17 @@ func TestFoldEmailIsTheRuleTheIndexApplies(t *testing.T) {
 	}
 }
 
-func TestFoldEmailFoldsOnlySpacesAndAToZ(t *testing.T) {
+func TestFoldEmailFoldsOnlyASCIIWhitespaceAndAToZ(t *testing.T) {
 	for in, want := range map[string]string{
-		" Dana@Corp.COM  ": "dana@corp.com",
-		"\u212Aim@x.com":   "\u212Aim@x.com",
-		"ÉLODIE@x.fr":      "Élodie@x.fr",
-		"\tkim@x.com":      "\tkim@x.com",
-		"kim@x.com":        "kim@x.com",
-		"  ":               "",
+		" Dana@Corp.COM  ":     "dana@corp.com",
+		"\u212Aim@x.com":       "\u212Aim@x.com",
+		"ÉLODIE@x.fr":          "Élodie@x.fr",
+		"\tkim@x.com":          "kim@x.com",
+		"\r\n\v\fKim@x.com \n": "kim@x.com",
+		"\u00a0kim@x.com":      "\u00a0kim@x.com",
+		"k im@x.com":           "k im@x.com",
+		"kim@x.com":            "kim@x.com",
+		"  ":                   "",
 	} {
 		if got := FoldEmail(in); got != want {
 			t.Errorf("FoldEmail(%+q) = %+q, want %+q", in, got, want)

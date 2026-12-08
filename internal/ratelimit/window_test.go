@@ -68,8 +68,7 @@ func TestWindowSlides(t *testing.T) {
 }
 
 // A cancelled reservation gives its event back: sign-in charges an address
-// for a code only once the code is on its way (S6 in
-// docs/security-review-2026-12-03.md).
+// for a code only once the code is on its way.
 func TestACancelledReservationIsNotCounted(t *testing.T) {
 	w := NewWindow(3, time.Hour, 100)
 	for range 10 {
@@ -104,6 +103,39 @@ func TestCancelGivesBackOneEventOnce(t *testing.T) {
 		t.Fatal("the second Cancel gave back an event that was not its own")
 	}
 	refused.Cancel() // nil: no-op
+}
+
+// Cancel gives back the event its own call recorded, and no other: not one
+// recorded after it, and nothing once its event has left the window.
+func TestCancelGivesBackItsOwnEvent(t *testing.T) {
+	t.Run("an event recorded after it stays", func(t *testing.T) {
+		clock := newFakeClock()
+		w := newWindow(2, time.Hour, 100, clock.now)
+		first, _, _ := w.Reserve("k") // at 0
+		clock.advance(30 * time.Minute)
+		w.Allow("k") // at 30m
+		first.Cancel()
+		w.Allow("k") // at 30m: the window holds 30m and 30m
+		// The oldest event left is the one at 30m, so the key is refused
+		// for a full hour. Had Cancel taken the 30m event, the one at 0
+		// would be left, and the key would be free again in 30 minutes.
+		if ok, retry := w.Allow("k"); ok || retry != time.Hour {
+			t.Fatalf("got (%v, %v), want (false, 1h): Cancel gave back an event that was not its own", ok, retry)
+		}
+	})
+	t.Run("nothing once its event has left the window", func(t *testing.T) {
+		clock := newFakeClock()
+		w := newWindow(1, time.Hour, 100, clock.now)
+		old, _, _ := w.Reserve("k")
+		clock.advance(time.Hour)
+		if ok, _ := w.Allow("k"); !ok {
+			t.Fatal("the event from an hour ago should have left the window")
+		}
+		old.Cancel()
+		if ok, _ := w.Allow("k"); ok {
+			t.Fatal("cancelling an event that left the window gave back the current one")
+		}
+	})
 }
 
 // A key whose last call left the window is dropped on a later call, and

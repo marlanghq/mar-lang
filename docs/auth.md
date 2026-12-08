@@ -94,7 +94,7 @@ To anchor the API design, here is the entire flow with no code, just labelled st
 
 ### 4.1 `Auth.config`
 
-The single declaration that defines authentication for an app, five fields:
+The single declaration that defines authentication for an app: five fields, and two optional ones (`role`, `signInPage`):
 
 ```elm
 authConfig : Auth User
@@ -117,6 +117,8 @@ config :
     , email           : { from : String, subject : String }
     , signup          : String -> userExceptId
     , sessionDuration : Duration
+    , role            : user -> role    -- optional (section 6.3)
+    , signInPage      : Page            -- optional (section 7.2)
     }
     -> Auth user
 
@@ -127,10 +129,11 @@ Field by field:
 
 - **`entity`**: the user table. Row type must contain at least `{ id : a.id, email : String }` (Mar's row polymorphism enforces this).
 - **`identify`**: projects the email out of the user record. Always `user -> String`.
-  Addresses are compared without the case of the letters A to Z and without the spaces around them, on both sides: a row your app saved as `Dana@Corp.com` (an invite, say) is the account someone typing `dana@corp.com` signs in to. Other characters are compared as they are (`É` is not `é`); an address typed at sign-in has to be ASCII anyway. Tabs and line breaks do not count as spaces here: an address typed with one around it gets `Auth.InvalidEmail`.
+  Addresses are compared without the case of the letters A to Z and without the whitespace around them (spaces, tabs, line breaks), on both sides: a row your app saved as `Dana@Corp.com` or as `dana@corp.com` followed by a line break (an invite, say) is the account someone typing `dana@corp.com` signs in to. Other characters are compared as they are (`É` is not `é`, and a no-break space around an address is not whitespace here); an address typed at sign-in has to be ASCII anyway.
   The database holds one row per address under that same rule (see §5.3). Writing an address another row already signs in with, in any case (`Dana@corp.com` next to `dana@corp.com`), fails the same way an identical address does, so no row can take over another row's sign-in.
 - **`email`**: sender address and subject line of the code email. The body is fixed by the framework (see §4.2).
 - **`signup`**: called when `request-code` arrives for an email not in the table. Returns the user record minus `id` (which the entity assigns). The framework persists it via `Repo.create` and proceeds with the code flow. To refuse signups today, raise an error from inside this function (a dedicated `invitationOnly` policy may come back if the pattern is common).
+- **`signInPage`** (optional): the page `Page.protected` sends a visitor without a session to (section 7.2).
 - **`role`** (optional): `user -> role`, where the user's role lives, usually a field holding an `Entity.enum` (`\u -> u.role`). Only `Auth.requireRole` reads it (section 6.3), and the app refuses to start when a service requires a role and this field is missing.
 - **`sessionDuration`**: how long a session stays valid after a successful `verify-code`. Genuine product decision: 15 minutes for a banking app, 30 days for a consumer SaaS, 1 year for "remember me forever" social apps. Affects both the cookie's `Max-Age` and the server-side `auth_sessions.expires_at`. After the duration elapses the session is hard-expired (no refresh; the user signs in again).
 
@@ -217,17 +220,17 @@ The user's `users : Entity User` is what it always was; the framework adds one i
 The index makes the column `identify` names unique the way sign-in compares it:
 
 ```sql
-CREATE UNIQUE INDEX "users_identity_email" ON "users" (trim("email") COLLATE NOCASE)
+CREATE UNIQUE INDEX "users_identity_email" ON "users" (trim("email", ' '||char(9)||char(10)||char(11)||char(12)||char(13)) COLLATE NOCASE)
 ```
 
-`trim` drops the spaces around the address and `NOCASE` ignores the case of A to Z, which is exactly how sign-in folds what the person types. So there is never more than one row for an address, whoever writes it (`Repo`, a migration, the `sqlite3` shell), and sign-in finds that row through the index instead of reading the whole table. The index uses only SQLite built-ins, so the database stays writable from any SQLite connection.
+`trim` drops the whitespace around the address (space, tab, line feed, vertical tab, form feed, carriage return) and `NOCASE` ignores the case of A to Z, which is exactly how sign-in folds what the person types. So there is never more than one row for an address, whoever writes it (`Repo`, a migration, the `sqlite3` shell), and sign-in finds that row through the index instead of reading the whole table. The index uses only SQLite built-ins, so the database stays writable from any SQLite connection.
 
-A database that already holds two rows for one address cannot get the index. The boot stops and lists them:
+A database that already holds two rows for one address cannot get the index. That includes two rows that differ only by a tab or a line break around the address in a database whose index trims spaces alone, as an earlier Mar wrote it: the boot rebuilds that index and checks the rows first. The boot stops and lists them:
 
 ```
 Error: migration blocked for entity users: rows hold the same sign-in address in email
 
-Hint: Sign-in reads email without case and without the spaces around it, so each group
+Hint: Sign-in reads email without case and without the whitespace around it, so each group
 below is one address, and only one row of a group can be the account that signs in:
 
     id 1: "Bob@x.com"
@@ -242,6 +245,8 @@ Then restart.
 ```
 
 Sign-in never picks between rows: if it finds more than one for an address (in a database the index is missing from), it refuses that address.
+
+The index is the only one the framework keeps for sign-in. When `identify` moves to another column, or the app stops using `Auth`, the boot drops the identity index of the column sign-in left, so that column takes any address again. A database made before the identity index existed also has `users_uq_email`, a unique index that compares the bytes of the address; the boot drops it once the identity index is in place, unless the entity declares it in `uniques`. Each drop is a migration step of its own, printed with the others and recorded in `_mar_schema_migrations`, and the drops come after every other step: a boot that stops on a block drops none of them.
 
 When the `signup` callback runs (because the email wasn't in the table), the framework's INSERT happens through normal `Repo.create users { ... }`, same code path as user code, so all `Entity` constraints (NOT NULL, etc.) apply.
 
@@ -328,10 +333,10 @@ services =
 
 **Every gate counts.** Gates stack, and the handler runs only when every one of them passes. `editNote` above answers its owner, and only while the note is not archived; anyone else gets 403.
 
-**The order is defined.** Before any of it, a `POST`, `PUT`, `PATCH` or `DELETE` that does not say it is JSON is refused with 415, and one the browser marks cross-site with 403 (section 8.6). Then:
+**The order is defined.** The request goes to the service whose verb and path take its URL; a URL that no service takes never reaches one (see [`mar.md` section 4.4](./mar.md)). Before any of what follows, a `POST`, `PUT`, `PATCH` or `DELETE` that does not say it is JSON is refused with 415, one the browser marks cross-site with 403 (section 8.6), and a body larger than `server.maxBodyBytes` with 413. Then:
 
-1. No session: 401. No gate and no loader runs.
-2. A request that does not match the declared type: 422.
+1. No session: 401. The body has been read but nothing of the request is decoded or checked, and no gate and no loader runs.
+2. A request that cannot be read (a body or `q` that is not JSON, a path parameter sent again in the body) or that does not match the declared type: 422.
 3. The role gates, all of them, wherever they are written: 403 when one does not match. They come first because they read nothing from the database, so someone without the role cannot learn which ids exist by telling a 404 from a 403.
 4. The `authorize` and `requireOwner` gates, in the order they are written. Each runs its own loader once: `Nothing` is 404, a refusing rule is 403. The first refusal is the answer, and the gates after it do not run.
 5. The handler.
@@ -455,7 +460,7 @@ The framework owns these concerns; the user does not need to think about them.
 - **Per-email request rate:** 3 codes per email per hour (fixed), same mechanism. It is checked after the per-client limit, and an address is charged only for a code that is actually sent to it: a request refused for any reason (the client's own limit, a failed send) costs the address nothing. A code whose mail could not be sent is deleted.
 - **What a stranger can still do to an address.** Anyone may ask for codes for any address, so someone else can use up an address's 3 codes for the hour, and with 5 wrong guesses on each, lock all three; until the hour is over that person cannot get a new code. It takes 3 requests from the attacker's own per-client budget per address, it sends the owner real mail they can see (and sign in with, until the guesses lock the codes), and sessions already open keep working. The limit counts per address on purpose: counted per address and client, every new client network would bring 3 more codes and 15 more guesses against the same account.
 - **Memory.** Each of these limits, and the gateway limit in front of every request (`rateLimit` in `mar.json`), counts per client network too, and remembers at most a fixed number of keys: 10,000 for each sign-in limit, 50,000 for the gateway. A key longer than 64 bytes is kept as its SHA-256, and an address longer than 254 characters, which no mail can reach, is refused as `InvalidEmail` before any limit sees it. So a full limit takes about 2 MB (per address), 3 MB (per client network) or 8 MB (the gateway), however many keys arrive and however long they are. Past the cap, the key used least recently is forgotten and starts over.
-- **What a flood of other addresses does.** Because a full limit forgets its least recently used key, someone who has used up an address's 3 codes and then asks for codes for 10,000 other addresses within the hour gets that address's budget reset. That takes 10,000 sent codes, from at least 500 client networks at 20 an hour each, and buys 15 more guesses at a 6-digit code: the per-address limit slows guessing down, the per-code attempt limit is what stops it.
+- **What a flood of other addresses does.** Because a full limit forgets its least recently used key, someone who has used up an address's 3 codes and then asks for codes for 10,000 other addresses within the hour gets that address's budget reset. Every one of those requests that gets past the per-client limit counts, whether or not a code is sent: the address takes its place in the table before the code is sent, and a request that fails after that (the mail cannot be sent, the signup hook refuses) gives back the address's code but not its place. So the reset takes 10,000 requests that pass the per-client limit, from at least 500 client networks at 20 an hour each (an IPv6 `/48`, which tunnel brokers hand out, holds 65,536 of them), and buys 15 more guesses at a 6-digit code: the per-address limit slows guessing down, the per-code attempt limit is what stops it. The count lives in memory, so a restart resets it too. Counting the address's codes in the database instead (its `auth_codes` rows created in the last hour) would survive both, at the cost of a query on every request, and would not count the codes that are deleted (one used to sign in, one whose mail failed).
 
 ### 8.5 Session hygiene
 - **Token entropy:** 32 random bytes from `crypto/rand`, base64url-encoded.
@@ -464,7 +469,7 @@ The framework owns these concerns; the user does not need to think about them.
 - **Logout invalidation:** `auth_sessions` row is deleted server-side, so a stolen cookie stops working at the moment of logout. Cookie is also overwritten with `Max-Age=0` to clear the browser store.
 
 ### 8.6 What the framework does NOT do (intentionally)
-- **No CSRF token.** The code does not stand in for one: it proves the request knows a code, not that the browser sending it is the owner's. An attacker can request a code for their own address and have the victim's browser submit it, from an auto-submitting `<form method=POST enctype=text/plain>` whose one field is named so that the body reads as JSON. The answer is a top-level navigation, so its `Set-Cookie` replaces the victim's session, and whatever the victim enters next lands in the attacker's account (login CSRF). The same form can sign a visitor out, and from a sibling subdomain, whose requests are same-site and carry the `Lax` cookie, it reaches any service. What the framework does instead: every request that can change something, to `/_auth/*`, to `/_mar/admin/auth/*` and to every `POST`/`PUT`/`PATCH`/`DELETE` service, has to say `Content-Type: application/json` (parameters such as `charset` allowed), with or without a body. A form cannot send that type, and a page on another origin can only send it through `fetch` after a CORS preflight, which the server never approves. A request that carries its session as `Authorization: Bearer <token>` passes without it, for the same reason: a browser never adds a bearer token on its own (only the schemes it answers a `401` with, such as Basic), and another origin can only set one through `fetch`, after the preflight. The iPhone app carries one on every request once signed in, so an iPhone app built with an earlier Mar, whose sign-out and body-less `DELETE`s carry no `Content-Type`, keeps working against this server. (Such an app's body-less request made while signed out, a public `DELETE` say, is refused until the app is rebuilt.) A request the browser marks `Sec-Fetch-Site: cross-site` is refused as well. `GET` and `HEAD` are not checked: they change nothing.
+- **No CSRF token.** The code does not stand in for one: it proves the request knows a code, not that the browser sending it is the owner's. An attacker can request a code for their own address and have the victim's browser submit it, from an auto-submitting `<form method=POST enctype=text/plain>` whose one field is named so that the body reads as JSON. The answer is a top-level navigation, so its `Set-Cookie` replaces the victim's session, and whatever the victim enters next lands in the attacker's account (login CSRF). The same form can sign a visitor out, and from a sibling subdomain, whose requests are same-site and carry the `Lax` cookie, it reaches any service. What the framework does instead: every request that can change something, to `/_auth/*`, to `/_mar/admin/auth/*` and to every `POST`/`PUT`/`PATCH`/`DELETE` service, has to say `Content-Type: application/json` (parameters such as `charset` allowed), with or without a body. A form cannot send that type, and a page on another origin can only send it through `fetch` after a CORS preflight, which the server never approves. A request that carries its session as `Authorization: Bearer <token>` passes without it, for the same reason: a browser never adds a bearer token on its own (only the schemes it answers a `401` with, such as Basic), and another origin can only set one through `fetch`, after the preflight. The iPhone app carries one on every request to its server once signed in, so an iPhone app built with an earlier Mar, whose sign-out and body-less `DELETE`s carry no `Content-Type`, keeps working against this server. (Such an app's body-less request made while signed out, a public `DELETE` say, is refused until the app is rebuilt.) A request the browser marks `Sec-Fetch-Site: cross-site` is refused as well. `GET` and `HEAD` are not checked: they change nothing.
 - **No password reset flow:** there are no passwords.
 - **No email-change confirmation:** out of scope for v1; user-facing apps can implement it on top of the user entity.
 

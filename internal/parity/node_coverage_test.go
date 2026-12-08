@@ -196,7 +196,7 @@ func readAll(t *testing.T, dir, ext string) string {
 // client and not the other is a program that computes two different answers
 // with nothing failing anywhere.
 //
-// The marks are read out of `Elaborate` and out of the `number` dictionary
+// The marks are read out of `elaborate` and out of the `number` dictionary
 // pass (ADR 0045) rather than listed here, so another one cannot be added
 // without this test asking how it crosses.
 func TestEveryElaborationMarkReachesBothClientRuntimes(t *testing.T) {
@@ -278,7 +278,7 @@ func TestEveryElaborationMarkReachesBothClientRuntimes(t *testing.T) {
 }
 
 // elaborationMarks reads the fields the elaboration assigns on AST nodes:
-// Elaborate, and the walk of the `number` dictionary pass, which writes the
+// elaborate, and the walk of the `number` dictionary pass, which writes the
 // fields of the node, binding or declaration in hand (n, b, d). The pass's
 // own bookkeeping lives on its receiver, e, which is not a node.
 func elaborationMarks(t *testing.T) []string {
@@ -288,7 +288,7 @@ func elaborationMarks(t *testing.T) []string {
 		file  string
 		funcs map[string]bool
 	}{
-		{"check.go", map[string]bool{"Elaborate": true}},
+		{"check.go", map[string]bool{"elaborate": true}},
 		{"numdict.go", map[string]bool{"walk": true, "run": true}},
 	} {
 		scanMarks(t, src.file, src.funcs, seen)

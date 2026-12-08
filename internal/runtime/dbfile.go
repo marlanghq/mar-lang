@@ -24,7 +24,15 @@ import (
 // leaves the owner's as they are.
 //
 // A file this process cannot change (it belongs to another user) is reported
-// and left as it is: the database still opens, as it did before.
+// and left as it is, and the database opens with the mode the file has.
+//
+// path is a file path: the database path from mar.json or MAR_DATABASE_PATH
+// reaches here made absolute by project.ResolveDatabasePath, so even a value
+// written as a `file:` URI names a file of that name, in the folder relative
+// database paths start from (the project folder under `mar dev`, the folder
+// a built server was started in). ":memory:" and a `file:` URI, which only a
+// caller that passes one itself can bring, name no file to set a mode on, and
+// are left alone.
 //
 // Windows has no such mode bits, so nothing happens there.
 func ownerOnlyDBFiles(path string) error {

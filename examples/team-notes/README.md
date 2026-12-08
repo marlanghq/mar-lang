@@ -30,7 +30,7 @@ Then in another terminal, drive the API directly:
 curl -X POST localhost:3000/_auth/request-code \
   -H 'Content-Type: application/json' \
   -d '{"email":"alice@team.com"}' -c /tmp/alice.cookie
-# code prints in the dev server terminal — copy it
+# the code prints in the dev server terminal: copy it
 curl -X POST localhost:3000/_auth/verify-code \
   -H 'Content-Type: application/json' \
   -d '{"email":"alice@team.com","code":"<paste>"}' \
@@ -41,17 +41,17 @@ curl -X POST localhost:3000/team-notes \
   -H 'Content-Type: application/json' \
   -d '{"body":"hello"}' -b /tmp/alice.cookie
 
-# 3. Try to delete it as alice — 403, members can't delete.
+# 3. Try to delete it as alice: 403, members cannot delete.
 curl -X DELETE localhost:3000/team-notes/1 \
   -H 'Content-Type: application/json' -b /tmp/alice.cookie
 
-# 4. Promote alice to admin and retry — 200.
+# 4. Promote alice to admin and retry: 200.
 sqlite3 examples/team-notes/team-notes.db \
   "UPDATE users SET role='Admin' WHERE email='alice@team.com';"
 curl -X DELETE localhost:3000/team-notes/1 \
   -H 'Content-Type: application/json' -b /tmp/alice.cookie
 
-# 5. Try to write a bogus role directly via SQL — DB rejects.
+# 5. Try to write a bogus role directly via SQL: the database refuses it.
 sqlite3 examples/team-notes/team-notes.db \
   "INSERT INTO users (email, teamId, role) VALUES ('x@y.com', 1, 'Owner');"
 # Error: CHECK constraint failed: role IN ('Member', 'Admin')
@@ -88,21 +88,33 @@ read a single handler body.
 
 ## How the gates work
 
-When a request hits `DELETE /team-notes/1`, the dispatcher
-runs three gates in order:
+When a request hits `DELETE /team-notes/1`, the dispatcher checks it
+in this order, whatever order the decorators are written in:
 
-1. **`Auth.protect`** — validates the session cookie. No session →
-   `401 not authenticated`. With session, the User is loaded.
-2. **`Auth.authorize loadDeleteTarget sameTeam`** — runs the loader;
-   if the row doesn't exist → `404 not found`. If it does, runs
-   the policy with `(input, user, resource)`. False → `403 forbidden`.
-3. **`Auth.requireRole Admin`** — extracts `user.role` via the
-   `role` getter from `Auth.config`; compares structurally with
-   `Admin`. Mismatch → `403 forbidden`. Because `Admin` is a real
-   constructor, `Auth.requireRole Adimn` is a compile error.
+1. **`Auth.protect`** checks the session cookie. No session:
+   `401 not authenticated`, and nothing else about the request is
+   decoded or checked. With a session, the User is loaded.
+2. The request is read and checked against the contract's type. One
+   that does not fit: `422`.
+3. **`Auth.requireRole Admin`** reads `user.role` through the `role`
+   getter in `Auth.config` and compares it with `Admin`. Mismatch:
+   `403 forbidden`. Role gates run before every resource gate,
+   wherever they are written, because they read nothing from the
+   database: a member cannot learn which note ids exist by telling a
+   404 from a 403. Because `Admin` is a real constructor,
+   `Auth.requireRole Adimn` is a compile error.
+4. **`Auth.authorize loadDeleteTarget sameTeam`** runs the loader. No
+   such row: `404 not found`. Otherwise it runs the policy with
+   `(input, user, resource)`. False: `403 forbidden`.
 
-Only if all three pass does the handler run. The handler itself has
-**zero** auth code — it just edits or deletes the note.
+Only if all of them pass does the handler run. The handler itself has
+**zero** auth code: it just edits or deletes the note.
+
+Before any of this, a `POST`, `PUT`, `PATCH` or `DELETE` that does not
+send `Content-Type: application/json` is refused with `415`, which is
+why the `curl` lines above send that header even on a `DELETE` with no
+body, and a body over the size cap gets `413`. `docs/auth.md` section
+6.3 has the whole order.
 
 ## Frontend gating
 

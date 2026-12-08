@@ -14,7 +14,7 @@ import (
 // riding along in a member's JSON, would make them Admin.
 //
 // The runtimes decode against the shape the checker writes onto each
-// occurrence of JSON.decode (Elaborate), so the rule is decided here, per
+// occurrence of JSON.decode (elaborate), so the rule is decided here, per
 // occurrence, from the type the occurrence has once the module is inferred.
 // A variable can still be left in that type, in one of two ways:
 //
@@ -46,7 +46,7 @@ import (
 // wireBuiltins are the builtins that read their type where they are written,
 // keyed by their user-facing name, with what each one takes from that type.
 // The checker writes the type onto the occurrence as a wire shape
-// (Elaborate), and the three runtimes read it from the one node kind that
+// (elaborate), and the three runtimes read it from the one node kind that
 // carries it, the qualified name. So these builtins are written qualified and
 // in no other way: `decode` after `import JSON exposing (decode)`, the
 // internal `jsonDecode`, or `Other.decode` would reach the same builtin with
@@ -74,7 +74,7 @@ var wireBuiltinOf = func() map[string]string {
 // noteWireRef looks at one reference as inference resolves it: spelled is
 // the name as written, builtin the internal name of the builtin it resolved
 // to ("" for anything else). A builtin in wireBuiltins is recorded for
-// Elaborate when it is written by its qualified name, and refused when it is
+// elaborate when it is written by its qualified name, and refused when it is
 // written any other way.
 func (s *Subst) noteWireRef(e ast.Expr, pos ast.Pos, spelled, builtin string) error {
 	if builtin == "" {

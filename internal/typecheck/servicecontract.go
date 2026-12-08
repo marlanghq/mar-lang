@@ -180,7 +180,7 @@ func hasTypeVar(t Type) bool {
 }
 
 // checkDecodeTargets refuses a `JSON.decode` that the decoder cannot hold to
-// its type, in two ways.
+// its type, in three ways.
 //
 // A decode whose type a definition around it is polymorphic in: `parse :
 // String -> Result String a` with the decode in its body lets every use
@@ -188,6 +188,14 @@ func hasTypeVar(t Type) bool {
 // the decode would have to know fields that only the uses know
 // (decode_rows.go). The message names the definition and the annotation to
 // write.
+//
+// A decode that reads a record whose type names no field: `case JSON.decode
+// raw of Ok edit -> Repo.update users id edit` with nothing reading a field of
+// `edit` on the way. Its rest is closed where the value is read, so the value
+// is always the empty record, whatever the text holds: the update changes
+// nothing, a create inserts nothing, a filter matches every row. Elm's
+// decoders name every field they read, and so does this: the message asks for
+// the annotation that names them.
 //
 // A decode pinned to a type the guard cannot check: there the program DID
 // promise something, and the guard would wave any document through. A decode
@@ -209,6 +217,16 @@ func checkDecodeTargets(sites []*wireSite, tags CtorLookup) error {
 		if vars := quantifiedIn(result, site.owners); len(vars) > 0 {
 			return polymorphicDecode(site.node.Pos, result, site.owners[vars[0]], vars)
 		}
+		if fieldlessRecordIn(result) {
+			return errorf(site.node.Pos, "this `JSON.decode` reads a record whose type names no field (`%s`), "+
+				"so the value it gives never holds any of the keys in the text.\n"+
+				"  The value goes where any record is taken, a `Repo` write or filter for example, and no code "+
+				"on the way reads a field of it, so nothing says which keys to keep. `Repo.update` would change "+
+				"nothing, `Repo.create` would insert nothing, and `Repo.findBy` would match every row.\n"+
+				"  Name the fields to read: decode in a top-level function whose annotation names them, for "+
+				"example `decodeEdit : String -> Result String { displayName : String }`",
+				Pretty(result))
+		}
 		// A variable nobody chose: that part of the value is unpinned, and
 		// a record rest is closed by the shape.
 		if hasTypeVar(result) {
@@ -228,6 +246,36 @@ func checkDecodeTargets(sites []*wireSite, tags CtorLookup) error {
 		}
 	}
 	return nil
+}
+
+// fieldlessRecordIn reports whether t holds a record that names no field and
+// has a rest: the record a decode can only read as empty.
+func fieldlessRecordIn(t Type) bool {
+	switch n := StripForall(t).(type) {
+	case TCon:
+		for _, a := range n.Args {
+			if fieldlessRecordIn(a) {
+				return true
+			}
+		}
+	case TRecord:
+		fields, order, tail := flattenRecord(n)
+		if len(order) == 0 && len(fields) == 0 && tail != nil {
+			return true
+		}
+		for _, f := range fields {
+			if fieldlessRecordIn(f) {
+				return true
+			}
+		}
+	case TTuple:
+		for _, m := range n.Members {
+			if fieldlessRecordIn(m) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // polymorphicDecode is the refusal of a decode whose type the definition

@@ -198,6 +198,27 @@ func ExposedServiceToRoute(es VExposedService) Value {
 			return VEffect{
 				Tag: "serviceHandler",
 				Run: func() (Value, error) {
+					// A protected service answers a caller with no session
+					// 401 before it decodes or checks any of the request,
+					// whose body the server has only received. A 422
+					// names the fields of the declared request type, or the
+					// path pattern, so answering one to a caller who has
+					// not signed in hands out the shape of every protected
+					// endpoint to anyone who can reach it. Whether the
+					// request is well formed is none of an unauthenticated
+					// caller's business.
+					var userVal Value
+					if svc.RequiresUser {
+						user, ok := req.Fields["__user"]
+						if !ok || isNoneCtor(user) {
+							return makeResp(401, "not authenticated"), nil
+						}
+						justUser, ok := user.(VCtor)
+						if !ok || justUser.Tag != "Just" || len(justUser.Args) != 1 {
+							return makeResp(401, "not authenticated"), nil
+						}
+						userVal = justUser.Args[0]
+					}
 					reqPath := stringField(req, "path")
 					query := stringField(req, "query")
 					body := stringField(req, "body")
@@ -212,45 +233,20 @@ func ExposedServiceToRoute(es VExposedService) Value {
 					// produce. Everything downstream was checked assuming it
 					// is a `req`, so it has to be made one here or the
 					// mismatch surfaces as a 500 from inside a builtin.
-					//
-					// It runs AFTER the 401, not before. A 422 names the
-					// fields of the declared request type, so answering one
-					// to a caller who has not signed in hands out the shape
-					// of every protected endpoint to anyone who can reach
-					// it. Whether the body is well formed is none of an
-					// unauthenticated caller's business.
-					checkInput := func() (Value, bool) {
-						if svc.InputShape == nil {
-							return nil, true
-						}
+					if svc.InputShape != nil {
 						// A body with nothing to assemble arrives as VUnit;
 						// against a record that is the `{}` it came from.
 						input = EmptyBodyAsRecord(input, *svc.InputShape)
 						if err := CheckWire(input, *svc.InputShape); err != nil {
-							return makeResp(422, fmt.Sprintf("invalid request: %v", err)), false
+							return makeResp(422, fmt.Sprintf("invalid request: %v", err)), nil
 						}
 						// Accepting a value means producing the value that
 						// was accepted: a JSON 3 for a Decimal field is
 						// legal, and has to reach the handler as a Decimal.
 						input = CoerceWire(input, *svc.InputShape)
-						return nil, true
 					}
 					handler := svc.Handler
 					if svc.RequiresUser {
-						user, ok := req.Fields["__user"]
-						if !ok || isNoneCtor(user) {
-							return makeResp(401, "not authenticated"), nil
-						}
-						justUser, ok := user.(VCtor)
-						if !ok || justUser.Tag != "Just" || len(justUser.Args) != 1 {
-							return makeResp(401, "not authenticated"), nil
-						}
-						userVal := justUser.Args[0]
-
-						if resp, ok := checkInput(); !ok {
-							return resp, nil
-						}
-
 						// Role gates (Auth.requireRole) run first, wherever
 						// they were written: they need no I/O, and a refusal
 						// says nothing about which rows exist, so a caller
@@ -284,9 +280,6 @@ func ExposedServiceToRoute(es VExposedService) Value {
 							return serverErrorResponse(err), nil
 						}
 						return runHandlerEffect(eff)
-					}
-					if resp, ok := checkInput(); !ok {
-						return resp, nil
 					}
 					eff, err := Apply(handler, input)
 					if err != nil {

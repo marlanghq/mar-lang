@@ -11,7 +11,7 @@ import (
 //
 // An integer literal is `number` (ADR 0013), and the runtimes need to know
 // which member it is: VInt 2 and the Decimal 2 are different values. When the
-// context fixes the type, Elaborate marks the literal. When it does not,
+// context fixes the type, elaborate marks the literal. When it does not,
 // because the literal sits in a definition that is itself polymorphic over
 // `number`, the answer is different at every use of that definition:
 //
@@ -415,11 +415,11 @@ func elaborateModuleDicts(mod *ast.Module, s *Subst, exprTypes map[ast.Expr]Type
 }
 
 // ElaborateExpr elaborates one expression checked on its own, as the REPL
-// checks a line: Elaborate's per-node decisions, plus the dictionaries of
+// checks a line: elaborate's per-node decisions, plus the dictionaries of
 // any `let` inside it. s must have had expression tracking on while e was
 // inferred.
 func ElaborateExpr(e ast.Expr, s *Subst, tags CtorLookup) {
 	exprTypes := s.ExtractExprTypes()
-	Elaborate(exprTypes, tags, exprWireSites(e, s, exprTypes))
+	elaborate(exprTypes, tags, exprWireSites(e, s, exprTypes))
 	newDictElab(s, func(x ast.Expr) Type { return exprTypes[x] }).run(nil, []ast.Expr{e})
 }

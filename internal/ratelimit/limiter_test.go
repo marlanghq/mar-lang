@@ -130,7 +130,9 @@ func TestARefillingKeyIsKept(t *testing.T) {
 }
 
 // However many distinct keys arrive, the limiter holds at most MaxKeys of
-// them: the reviewer's live server grew to 314 MB on 1.3 million keys.
+// them. Without a cap, a client that holds a large IPv6 block and sends each
+// request from another /64 of it (a /32 holds 2^32 of them) grows the map by
+// one key per request until the machine runs out of memory.
 func TestTheLimiterHoldsAtMostMaxKeys(t *testing.T) {
 	l := New(Policy{Rate: 1, Burst: 60, MaxKeys: 1000})
 	for i := range 100_000 {

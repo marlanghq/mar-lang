@@ -31,10 +31,25 @@ import (
 
 // WireCase is one value. Type and Expr are Mar source; Name becomes part of
 // every identifier generated for the case, so it is CamelCase.
+//
+// Named, when set, makes the response call go through a helper polymorphic
+// over the record's rest, `{ r | Named }`: the helper's Service.call names
+// only those fields, so its shape is open, and the client keeps the fields the
+// shape does not name as the server sent them.
 type WireCase struct {
-	Name string
-	Type string
-	Expr string
+	Name  string
+	Type  string
+	Expr  string
+	Named string
+}
+
+// ResponseCallDecl is the declaration whose Service.call decodes the case's
+// response: the helper when the case has one.
+func (c WireCase) ResponseCallDecl() string {
+	if c.Named != "" {
+		return "fetchResp" + c.Name
+	}
+	return "callResp" + c.Name
 }
 
 // WireCases is the table. One row per KIND, plus the edges each kind has:
@@ -102,6 +117,11 @@ var WireCases = []WireCase{
 	{Name: "RecordOrder", Type: "{ zeta : Int, alpha : String }", Expr: `{ zeta = 1, alpha = "a" }`},
 	{Name: "RecordNested", Type: "{ inner : { b : Int, a : List String } }", Expr: `{ inner = { b = 1, a = [ "x" ] } }`},
 	{Name: "RecordMaybeNothing", Type: "{ m : Maybe Int }", Expr: "{ m = Nothing }"},
+	// A response read where the record's rest is open: the field the shape
+	// names is checked, and every other field is kept as the server sent it.
+	{Name: "RecordRestKept", Named: "id : Int",
+		Type: "{ id : Int, note : String, price : Decimal, due : Date, tags : List String, color : Color }",
+		Expr: `{ id = 1, note = "hi", price = 1.50, due = Date.fromYMD 2026 2 28, tags = [ "a" ], color = Green }`},
 
 	{Name: "MaybeNothing", Type: "Maybe Int", Expr: "Nothing"},
 	{Name: "MaybeJust", Type: "Maybe Int", Expr: "Just 1"},
@@ -228,6 +248,13 @@ func WireRoundTripSource() string {
 		}
 		decl("resp"+c.Name, "Service () ("+c.Type+")",
 			fmt.Sprintf(`Service.declare GET "/w/resp/%s"`, strings.ToLower(c.Name)))
+		if c.Named != "" {
+			helper, rest := c.ResponseCallDecl(), "{ r | "+c.Named+" }"
+			fmt.Fprintf(&b, "\n\n%s : Service () %s -> Cmd (Result Service.Error %s)\n", helper, rest, rest)
+			fmt.Fprintf(&b, "%s svc =\n    Service.call svc () (\\r -> r)\n", helper)
+			decl("callResp"+c.Name, "Cmd (Result Service.Error ("+c.Type+"))", helper+" resp"+c.Name)
+			continue
+		}
 		decl("callResp"+c.Name, "Cmd (Result Service.Error ("+c.Type+"))",
 			fmt.Sprintf(`Service.call resp%s () (\r -> r)`, c.Name))
 	}

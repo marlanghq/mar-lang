@@ -9,9 +9,10 @@ import (
 )
 
 // A value read from outside holds exactly the fields its type names. These
-// tests pin the two halves of that rule at the checker, where the shape every
-// runtime decodes against is decided: a record rest nobody chooses is closed
-// at the decode, and a decode whose type a definition lets each use choose is
+// tests pin that rule at the checker, where the shape every runtime decodes
+// against is decided: a record rest nobody chooses is closed at the decode; a
+// decode whose record names no field is refused, because closed it is always
+// empty; and a decode whose type a definition lets each use choose is
 // refused, because the decode site cannot know the fields.
 
 const decodeRowsUsers = `
@@ -77,27 +78,16 @@ func recordFieldNames(s *ast.WireShape) []string {
 	return out
 }
 
-// The attack from the security review (S5): a member's raw JSON decoded and
-// handed to Repo.update, which writes every field the record holds. A Repo
+// A member's raw JSON decoded and handed to Repo.update, which writes every
+// field the record holds, would let the member set their own role. A Repo
 // write takes any record, so the decode's type is a record whose rest nobody
 // chooses. The rest is closed: the shape is a record with exactly the fields
 // the handler names, so `role` and `email` are dropped on the way in.
 func TestARecordRestNobodyChoosesIsClosedAtTheDecode(t *testing.T) {
 	cases := []struct {
-		name   string
-		body   string
-		fields []string
+		name string
+		body string
 	}{
-		{"the value only reaches Repo.update", `
-importMe : String -> Task (Maybe User)
-importMe raw =
-    case JSON.decode raw of
-        Ok edit ->
-            Repo.update users 1 edit
-
-        Err _ ->
-            Task.succeed Nothing
-`, nil},
 		{"the handler reads one field first", `
 renameMe : String -> Task (Maybe User)
 renameMe raw =
@@ -111,7 +101,93 @@ renameMe raw =
 
         Err _ ->
             Task.succeed Nothing
-`, []string{"displayName"}},
+`},
+		// An unannotated helper has one type inside its own module, so the
+		// decode's variable becomes part of `toMaybe`'s type here. Only
+		// other modules use `toMaybe` at types of their own, and they never
+		// see this value: nobody chooses the rest of this record either.
+		{"through an unannotated helper defined beside it", `
+toMaybe r =
+    case r of
+        Ok v ->
+            Just v
+
+        Err _ ->
+            Nothing
+
+
+renameMe : String -> Task (Maybe User)
+renameMe raw =
+    case toMaybe (JSON.decode raw) of
+        Just edit ->
+            if edit.displayName == "" then
+                Task.succeed Nothing
+
+            else
+                Repo.update users 1 edit
+
+        Nothing ->
+            Task.succeed Nothing
+`},
+		{"passed to an unannotated apply", `
+apply f x =
+    f x
+
+
+renameMe : String -> Task (Maybe User)
+renameMe raw =
+    case apply JSON.decode raw of
+        Ok edit ->
+            if edit.displayName == "" then
+                Task.succeed Nothing
+
+            else
+                Repo.update users 1 edit
+
+        Err _ ->
+            Task.succeed Nothing
+`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			shapes := decodeShapes(t, "module M exposing (..)\n"+decodeRowsUsers+tc.body)
+			if len(shapes) != 1 {
+				t.Fatalf("want one JSON.decode, got %d", len(shapes))
+			}
+			s := shapes[0]
+			if s == nil || s.Kind != ast.WireRecord {
+				t.Fatalf("the decode must carry a record shape, got %+v", s)
+			}
+			if s.Open {
+				t.Fatal("a record rest nobody chooses must be closed: an open shape keeps role and email")
+			}
+			if got := strings.Join(recordFieldNames(s), ","); got != "displayName" {
+				t.Fatalf("fields = %q, want displayName", got)
+			}
+		})
+	}
+}
+
+// A decode whose record names no field, with nothing on the way reading one,
+// can only give the empty record: its rest is closed where the text is read.
+// Handed to a Repo write or filter, it would change nothing, insert nothing,
+// or match every row, whatever the text holds. The checker refuses it and asks
+// for the annotation that names the fields.
+func TestADecodeIntoARecordThatNamesNoFieldIsRefused(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"the value only reaches Repo.update", `
+importMe : String -> Task (Maybe User)
+importMe raw =
+    case JSON.decode raw of
+        Ok edit ->
+            Repo.update users 1 edit
+
+        Err _ ->
+            Task.succeed Nothing
+`},
 		{"through Repo.create", `
 plant : String -> Task (Maybe User)
 plant raw =
@@ -121,11 +197,17 @@ plant raw =
 
         Err _ ->
             Task.succeed Nothing
-`, nil},
-		// An unannotated helper has one type inside its own module, so the
-		// decode's variable becomes part of `toMaybe`'s type here. Only
-		// other modules use `toMaybe` at types of their own, and they never
-		// see this value: nobody chooses the rest of this record either.
+`},
+		{"as a Repo.findBy filter", `
+search : String -> Task (List User)
+search raw =
+    case JSON.decode raw of
+        Ok filter ->
+            Repo.findBy users filter
+
+        Err _ ->
+            Task.succeed []
+`},
 		{"through an unannotated helper defined beside it", `
 toMaybe r =
     case r of
@@ -144,7 +226,7 @@ importMe raw =
 
         Nothing ->
             Task.succeed Nothing
-`, nil},
+`},
 		{"passed to an unannotated apply", `
 apply f x =
     f x
@@ -158,23 +240,25 @@ importMe raw =
 
         Err _ ->
             Task.succeed Nothing
-`, nil},
+`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			shapes := decodeShapes(t, "module M exposing (..)\n"+decodeRowsUsers+tc.body)
-			if len(shapes) != 1 {
-				t.Fatalf("want one JSON.decode, got %d", len(shapes))
+			mod, err := parser.Parse("module M exposing (..)\n" + decodeRowsUsers + tc.body)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
 			}
-			s := shapes[0]
-			if s == nil || s.Kind != ast.WireRecord {
-				t.Fatalf("the decode must carry a record shape, got %+v", s)
+			_, err = CheckModule(mod)
+			if err == nil {
+				t.Fatal("this type-checked, and its decode always gives the empty record")
 			}
-			if s.Open {
-				t.Fatal("a record rest nobody chooses must be closed: an open shape keeps role and email")
-			}
-			if got := strings.Join(recordFieldNames(s), ","); got != strings.Join(tc.fields, ",") {
-				t.Fatalf("fields = %q, want %q", got, strings.Join(tc.fields, ","))
+			for _, w := range []string{
+				"reads a record whose type names no field",
+				"`decodeEdit : String -> Result String { displayName : String }`",
+			} {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("the message does not say %q:\n%v", w, err)
+				}
 			}
 		})
 	}
