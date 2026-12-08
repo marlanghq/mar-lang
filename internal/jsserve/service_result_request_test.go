@@ -144,7 +144,7 @@ process.stdout.write(JSON.stringify(asked));
 				r.Header.Set(k, v)
 			}
 			w := httptest.NewRecorder()
-			if !dispatchBackend(routes, r.URL.Path, w, r) {
+			if !dispatchBackend(routes, w, r) {
 				t.Fatalf("%s %s matched no route", c.verb, asked.URL)
 			}
 			// The echo handler answers with the request it was handed, through

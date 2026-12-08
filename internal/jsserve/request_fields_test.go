@@ -108,7 +108,7 @@ services =
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		if !dispatchBackend(routes, path, rec, req) {
+		if !dispatchBackend(routes, rec, req) {
 			t.Fatalf("no route answered %s %s", method, path)
 		}
 		return rec.Code, rec.Body.String()

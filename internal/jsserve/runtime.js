@@ -1484,8 +1484,12 @@
     try { decoded = decodeURIComponent(raw); } catch (_) {}
     if (type === 'String') return VString(decoded);
     if (type === 'Int') {
-      if (!/^-?\d+$/.test(decoded)) return null;
-      const n = parseInt(decoded, 10);
+      // An optional sign and ASCII digits, the text Elm's Url.Parser.int
+      // reads, and what the server (strconv.ParseInt) and the phone
+      // (Swift's Int) accept: one URL, one route, on all three.
+      if (!/^[+-]?\d+$/.test(decoded)) return null;
+      // "-0" parses to -0; the other two read it as 0.
+      const n = parseInt(decoded, 10) || 0;
       // 53 bits, the range a Mar Int has (ADR 0021). parseInt happily
       // ROUNDS past it — "9007199254740993" comes back as
       // …992 — so the browser matched the route and bound a number that

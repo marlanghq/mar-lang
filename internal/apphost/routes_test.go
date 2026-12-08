@@ -70,9 +70,9 @@ func TestReservedPathRefusesTheBoot(t *testing.T) {
 }
 
 func TestShadowedRouteIsReportedNotRefused(t *testing.T) {
-	// Live in examples/bigapp. The app around it works, so refusing would
-	// turn a partly-working app into one that does not start — a bigger
-	// hammer than the defect. The note makes the dead route visible.
+	// The app around it works, so refusing would turn a partly-working app
+	// into one that does not start, a bigger hammer than the defect. The
+	// note makes the dead route visible.
 	found := CheckRouteTable([]runtime.VExposedService{
 		svc("GET", "/api/item/{id:String}"),
 		svc("GET", "/api/item/new"),
@@ -108,5 +108,53 @@ func TestOrdinaryTableIsSilent(t *testing.T) {
 	}, []runtime.VPage{page("/"), page("/notes/{id:Int}")})
 	if len(found.Fatal) != 0 || len(found.Notes) != 0 {
 		t.Fatalf("nothing is wrong here: fatal=%v notes=%v", found.Fatal, found.Notes)
+	}
+}
+
+// A param shadows a later route exactly when the router would hand it that
+// route's URLs: when it decodes the literal in that position. The check asks
+// the router's own decoder, so it reports what the dispatcher does, no more
+// and no less.
+func TestShadowingFollowsWhatTheParamDecodes(t *testing.T) {
+	runtime.ResetEnumTypes()
+	t.Cleanup(runtime.ResetEnumTypes)
+	runtime.RegisterEnumType("Role", []string{"Member", "Admin"}, map[string]int{"Member": 0, "Admin": 0})
+
+	dead := []struct{ earlier, later string }{
+		{"/issues/{id:Int}", "/issues/7"},
+		{"/issues/{id:Int}", "/issues/-1"},
+		{"/issues/{id:Int}", "/issues/+1"},
+		{"/users/{role:Role}", "/users/admin"},
+		{"/users/{role:Role}", "/users/{other:Role}"},
+		{"/issues/{s:String}", "/issues/{id:Int}"},
+	}
+	for _, c := range dead {
+		found := CheckRouteTable([]runtime.VExposedService{svc("GET", c.earlier), svc("GET", c.later)}, nil)
+		if len(found.Notes) == 0 || !strings.Contains(found.Notes[0], c.later) {
+			t.Errorf("`%s` takes every URL `%s` would, and the note says: %v", c.earlier, c.later, found.Notes)
+		}
+	}
+
+	// examples/bigapp: the Int route does not take a word, so the literal
+	// routes after it are reached and nothing is reported.
+	live := []struct{ earlier, later string }{
+		{"/issues/{id:Int}", "/issues/my-open"},
+		{"/issues/{id:Int}", "/issues/search"},
+		{"/users/{role:Role}", "/users/new"},
+		{"/issues/{id:Int}", "/issues/{s:String}"},
+	}
+	for _, c := range live {
+		found := CheckRouteTable([]runtime.VExposedService{svc("GET", c.earlier), svc("GET", c.later)}, nil)
+		if len(found.Notes) != 0 {
+			t.Errorf("`%s` is reached after `%s`, and the check says: %v", c.later, c.earlier, found.Notes)
+		}
+	}
+
+	// A page whose literal path an Int service does not decode keeps its
+	// deep link: the request falls through to the app.
+	found := CheckRouteTable([]runtime.VExposedService{svc("GET", "/items/{id:Int}")},
+		[]runtime.VPage{page("/items/new")})
+	if len(found.Notes) != 0 {
+		t.Errorf("`/items/new` is not an Int, so the page gets it: %v", found.Notes)
 	}
 }

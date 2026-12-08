@@ -2,8 +2,11 @@ package runtime
 
 import (
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"unicode/utf8"
 )
 
 // PathSegment is one piece of a parsed URL pattern. Either a literal
@@ -142,32 +145,125 @@ func ParsePathPattern(src string) (VPath, error) {
 	return VPath{Source: src, Segments: segs}, nil
 }
 
-// MatchURL tries to align `urlPath` against the path pattern. On
-// success returns a VRecord with one field per param (typed via the
-// per-param decoder). On failure returns nil: the caller should
-// move on to the next page.
+// MatchURL tries to align `urlPath` against the path pattern. `urlPath` is
+// the path as it travels, still percent-encoded: it is split on `/` first and
+// each segment is decoded after, so a String value holding a `/` (sent as
+// `%2F` by linkTo and Service.call) stays one segment, as both clients read
+// it. On success returns a VRecord with one field per param (typed via the
+// per-param decoder). On failure returns nil, and a typed segment that does
+// not decode (`my-open` against `{id:Int}`) is a failure like a literal that
+// differs: the caller moves on to the next route.
 func (p VPath) MatchURL(urlPath string) Value {
-	parts := splitURLPath(urlPath)
-	if len(parts) != len(p.Segments) {
+	rec, ok := p.match(urlPath, true)
+	if !ok {
 		return nil
 	}
-	fields := map[string]Value{}
-	order := make([]string, 0, len(p.Segments))
-	for i, seg := range p.Segments {
+	return rec
+}
+
+// match is MatchURL's one loop. With keep false it decodes every param the
+// same way and only skips building the record, for a caller that asks
+// whether a route takes a URL and not what it reads from it. It walks the
+// URL in place rather than splitting it, because the dispatcher asks this of
+// every route on every request. Empty segments are skipped, as the pattern
+// parser skips them, so "/notes/" and "/notes" match the same pattern.
+func (p VPath) match(urlPath string, keep bool) (VRecord, bool) {
+	var rec VRecord
+	if keep {
+		rec = VRecord{Fields: map[string]Value{}, Order: make([]string, 0, len(p.Segments))}
+	}
+	n := 0
+	rest := urlPath
+	for {
+		for rest != "" && rest[0] == '/' {
+			rest = rest[1:]
+		}
+		if rest == "" {
+			break
+		}
+		raw := rest
+		if end := strings.IndexByte(rest, '/'); end >= 0 {
+			raw, rest = rest[:end], rest[end:]
+		} else {
+			rest = ""
+		}
+		if n == len(p.Segments) {
+			return VRecord{}, false
+		}
+		seg := p.Segments[n]
+		n++
+		part := unescapeSegment(raw)
 		if !seg.IsParam {
-			if seg.Lit != parts[i] {
-				return nil
+			if seg.Lit != part {
+				return VRecord{}, false
 			}
 			continue
 		}
-		decoded, ok := decodePathSegment(parts[i], seg.Type)
+		decoded, ok := decodePathSegment(part, seg.Type)
 		if !ok {
-			return nil
+			return VRecord{}, false
 		}
-		fields[seg.Name] = decoded
-		order = append(order, seg.Name)
+		if keep {
+			rec.Fields[seg.Name] = decoded
+			rec.Order = append(rec.Order, seg.Name)
+		}
 	}
-	return VRecord{Fields: fields, Order: order}
+	if n != len(p.Segments) {
+		return VRecord{}, false
+	}
+	return rec, true
+}
+
+// unescapeSegment percent-decodes one path segment. A segment that does not
+// decode, or decodes to bytes that are not UTF-8, is kept as it came, which
+// is what the browser (`decodeURIComponent` in a try) and the phone
+// (`removingPercentEncoding ?? raw`) do with it.
+func unescapeSegment(raw string) string {
+	if !strings.Contains(raw, "%") {
+		return raw
+	}
+	s, err := url.PathUnescape(raw)
+	if err != nil || !utf8.ValidString(s) {
+		return raw
+	}
+	return s
+}
+
+// parsedPaths caches ParsePathPattern by source for MatchPath. A service
+// route is matched against every request, and its pattern never changes.
+// Only patterns that parsed are kept: a parse can fail on an enum type that
+// is not registered yet, and the next attempt has to see the registry as it
+// is then. A cached pattern still reads EnumTypes when it decodes, so a
+// reload that drops an enum makes its segments stop matching.
+var parsedPaths sync.Map // string -> VPath
+
+// MatchPath reports whether `urlPath`, still percent-encoded, is a URL the
+// pattern names: same number of segments, every literal equal, every typed
+// param decoded by its type. It is the one test that decides which service a
+// request goes to, and it runs MatchURL's own loop, which the service then
+// reads its params with, so a route that is chosen can always read them. A
+// pattern that does not parse matches nothing.
+func MatchPath(pattern, urlPath string) bool {
+	cached, ok := parsedPaths.Load(pattern)
+	if !ok {
+		p, err := ParsePathPattern(pattern)
+		if err != nil {
+			return false
+		}
+		parsedPaths.Store(pattern, p)
+		cached = p
+	}
+	_, ok = cached.(VPath).match(urlPath, false)
+	return ok
+}
+
+// PathSegmentAccepts reports whether a `{name:Type}` segment of type `ty`
+// matches the URL segment `text` (already decoded). The route table check
+// asks it whether a param swallows a literal, so the answer comes from the
+// decoder the router itself uses.
+func PathSegmentAccepts(ty, text string) bool {
+	_, ok := decodePathSegment(text, ty)
+	return ok
 }
 
 // BuildURL renders a Path back to a URL string using the values from
@@ -197,21 +293,6 @@ func (p VPath) BuildURL(params VRecord) (string, error) {
 	return b.String(), nil
 }
 
-// splitURLPath drops leading/trailing slashes + empty segments. Mirrors
-// the parser's empty-segment handling so "/notes/" and "/notes" match
-// the same pattern.
-func splitURLPath(p string) []string {
-	parts := strings.Split(p, "/")
-	out := make([]string, 0, len(parts))
-	for _, s := range parts {
-		if s == "" {
-			continue
-		}
-		out = append(out, s)
-	}
-	return out
-}
-
 // decodePathSegment runs the type-specific decoder. Failure means the
 // URL doesn't match this pattern: the matcher tries the next one.
 func decodePathSegment(raw, ty string) (Value, bool) {
@@ -221,6 +302,11 @@ func decodePathSegment(raw, ty string) (Value, bool) {
 		// above hand us pre-decoded segments.
 		return VString{V: raw}, true
 	case "Int":
+		// Base 10 reads an optional `+` or `-` and then ASCII digits, and
+		// nothing else: the text Elm's `Url.Parser.int` accepts. The
+		// browser (decodePathSegment in runtime.js) and the phone
+		// (MarPath.decode) accept the same text, so one URL lands on one
+		// route everywhere.
 		n, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil {
 			return nil, false

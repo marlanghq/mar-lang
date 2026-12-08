@@ -215,7 +215,7 @@ func TestASiblingOriginCannotPostToAServiceAsAForm(t *testing.T) {
 		Order: []string{"method", "path", "handler"},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		dispatchBackend([]runtime.Value{route}, r.URL.Path, w, r)
+		dispatchBackend([]runtime.Value{route}, w, r)
 	}))
 	defer srv.Close()
 

@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -201,6 +202,9 @@ func ExposedServiceToRoute(es VExposedService) Value {
 					query := stringField(req, "query")
 					body := stringField(req, "body")
 					input, err := assembleServiceInput(svc, reqPath, query, body)
+					if errors.Is(err, errPathNotMatched) {
+						return makeResp(404, "not found"), nil
+					}
 					if err != nil {
 						return makeResp(422, fmt.Sprintf("invalid request: %v", err)), nil
 					}
@@ -321,8 +325,17 @@ func payloadName(verb string) string {
 	return "request body"
 }
 
+// errPathNotMatched is a request path the service's own pattern does not
+// match. The dispatcher only hands a service a path that MatchPath accepted,
+// with the same MatchURL, so this is a route asked about a URL that is not
+// one of its own, and the answer to that is "not found", as for any URL no
+// route matches. A 422 is for a route that matched and whose query or body
+// does not decode.
+var errPathNotMatched = errors.New("the path does not match the service's pattern")
+
 // assembleServiceInput reconstructs a service handler's typed request
-// value from the wire. Typed `{name:Type}` path params come from the URL
+// value from the wire. reqPath is the path still percent-encoded, as
+// MatchURL reads it. Typed `{name:Type}` path params come from the URL
 // path; the remaining fields come from the query string (`q` JSON param,
 // for GET / DELETE) or the JSON body (POST / PUT / PATCH). An empty result
 // is Unit, so a `Service () resp` handler receives `()`.
@@ -381,7 +394,7 @@ func assembleServiceInput(svc VService, reqPath, query, body string) (Value, err
 		}
 		matched := vpath.MatchURL(reqPath)
 		if matched == nil {
-			return nil, fmt.Errorf("path %q does not match %q", reqPath, svc.Path)
+			return nil, errPathNotMatched
 		}
 		merge(matched)
 		if rec, ok := matched.(VRecord); ok {

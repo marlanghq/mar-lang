@@ -170,19 +170,17 @@ enum MarPath {
         case "String":
             return .string(decoded)
         case "Int":
-            // Reject leading zeros / spaces / non-numeric: same
-            // rules as Go's strconv.ParseInt and JS's regex check.
+            // Int(_:) reads an optional sign and ASCII digits and nothing
+            // else (no spaces, no `_`): the text Elm's Url.Parser.int reads,
+            // and what the server (strconv.ParseInt) and the browser
+            // (`/^[+-]?\d+$/`) accept, so `/notes/05` and `/notes/+5` land on
+            // the same route on all three.
             // 53 bits, the range a Mar Int has (ADR 0021). Swift's Int is
             // 64 bits and parsed the whole of it, so the phone bound a
-            // value the browser cannot hold — it rounds — and the server
+            // value the browser cannot hold (it rounds) and the server
             // returned it intact. One URL anyone can type, three answers.
-            if let n = Int(decoded), String(n) == decoded || (decoded.hasPrefix("-") && String(n) == decoded) {
-                if n > 9007199254740991 || n < -9007199254740991 {
-                    return nil
-                }
-                return .int(n)
-            }
-            return nil
+            guard let n = Int(decoded), MarInt.inRange(n) else { return nil }
+            return .int(n)
         default:
             // Custom enum: case-insensitive match against the
             // registered ctors. URLs are typically lowercased

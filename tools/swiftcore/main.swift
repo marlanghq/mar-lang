@@ -383,6 +383,32 @@ if args.count >= 4, args[1] == "--wire-batch" {
     }
 }
 
+// The page router's matcher (parityfixture.PathMatchCases): for each pattern
+// and URL pair after the flag, print one line with the params MarPath.match
+// reads, as `id=I5;name=S[a b]`, or `no match`.
+if args.count >= 4, args[1] == "--path-match" {
+    MainActor.assumeIsolated {
+        var i = 2
+        while i + 1 < args.count {
+            let pattern = MarPath.parse(args[i])
+            if case .record(let fields, let order)? = MarPath.match(args[i + 1], pattern: pattern) {
+                let parts = order.map { name -> String in
+                    switch fields[name] {
+                    case .int(let n)?: return "\(name)=I\(n)"
+                    case .string(let s)?: return "\(name)=S[\(s)]"
+                    default: return "\(name)=?"
+                    }
+                }
+                print(parts.joined(separator: ";"))
+            } else {
+                print("no match")
+            }
+            i += 2
+        }
+    }
+    exit(0)
+}
+
 // The rule for whom the phone gives its session: for a server URL and each
 // URL after it, print "url true" when MarHTTP.isServerOrigin says the URL is
 // the server's, "url false" otherwise.

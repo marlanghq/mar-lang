@@ -26,17 +26,18 @@ import (
 //   - a service declared on a framework path (`/_mar/...`, `/_auth/...`) is
 //     silently shadowed by the framework's own handler.
 //   - a route whose pattern is fully covered by an earlier one is dead for
-//     every URL, which examples/bigapp has live in two screens.
+//     every URL.
 //   - a page whose path a GET service swallows has no working deep link:
 //     a reload returns JSON instead of the app.
 //
 // The first three REFUSE the boot: there is no reading of them where the
 // program does what it says, and nothing in the examples relies on them.
 //
-// The last two REPORT instead. They are live in shipped examples, and the
-// apps around them work — refusing would turn a partly-working app into one
-// that does not start, which is a bigger hammer than the defect. A note names
-// both routes so the dead one stops being invisible.
+// The last two REPORT instead. A page a service swallows is live in shipped
+// examples, and the apps around them work: refusing would turn a
+// partly-working app into one that does not start, which is a bigger hammer
+// than the defect. A note names both routes so the dead one stops being
+// invisible.
 
 // RouteConflicts is what a boot check found: things that must stop the boot,
 // and things the developer should be told about.
@@ -138,8 +139,11 @@ func shadowNotes(services []runtime.VExposedService, pages []runtime.VPage) []st
 }
 
 // covers reports whether every URL the second pattern matches is also matched
-// by the first. A typed parameter matches anything a literal would, so
-// `/item/{id:String}` covers `/item/new`, and the literal is dead.
+// by the first. A typed parameter swallows a literal exactly when it decodes
+// it, which is asked of the decoder the router uses (PathSegmentAccepts), so
+// this check and the dispatcher cannot disagree: `/item/{id:String}` covers
+// `/item/new`, `/item/{id:Int}` covers `/item/7` and `/item/-1` but not
+// `/item/new`, and `/users/{role:Role}` covers `/users/admin`.
 func covers(earlier, later string) bool {
 	a, errA := runtime.ParsePathPattern(earlier)
 	b, errB := runtime.ParsePathPattern(later)
@@ -152,39 +156,18 @@ func covers(earlier, later string) bool {
 	for i, seg := range a.Segments {
 		other := b.Segments[i]
 		switch {
-		case seg.IsParam && seg.Type == "String":
-			// Matches any single segment.
-		case seg.IsParam && seg.Type == "Int":
-			// Matches a number, so it covers a numeric literal and any
-			// other Int param, and nothing else.
-			if other.IsParam && other.Type == "Int" {
-				continue
-			}
-			if !other.IsParam && isAllDigits(other.Lit) {
-				continue
-			}
-			return false
-		case seg.IsParam:
-			// A custom enum matches its own constructor names.
-			if other.IsParam && other.Type == seg.Type {
-				continue
-			}
-			return false
-		default:
+		case !seg.IsParam:
 			if other.IsParam || other.Lit != seg.Lit {
 				return false
 			}
-		}
-	}
-	return true
-}
-
-func isAllDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
+		case !other.IsParam:
+			if !runtime.PathSegmentAccepts(seg.Type, other.Lit) {
+				return false
+			}
+		case seg.Type == "String", seg.Type == other.Type:
+			// A String takes every segment; any other type takes every
+			// segment a param of its own type takes.
+		default:
 			return false
 		}
 	}

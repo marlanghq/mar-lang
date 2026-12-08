@@ -7,11 +7,16 @@ import (
 	"mar/internal/typecheck"
 )
 
+// A tight arithmetic loop: 20,000 calls of a two-argument function through
+// List.foldl. foldl hands the step the element first and the accumulator
+// second, as Elm's does, so the sum is of 2x - 1 for x in 1..20000, which is
+// 20000 squared. The benchmark checks that value, so a program that computes
+// something else fails instead of timing it.
 const benchSrc = `module B exposing (work)
 
 
 step : Int -> Int -> Int
-step acc x =
+step x acc =
     acc + x * 2 - 1
 
 
@@ -19,6 +24,8 @@ work : Int
 work =
     List.foldl step 0 (List.range 1 20000)
 `
+
+const benchHotLoopWant = 20000 * 20000
 
 func BenchmarkEvalHotLoop(b *testing.B) {
 	mod, err := parser.Parse(benchSrc)
@@ -34,8 +41,12 @@ func BenchmarkEvalHotLoop(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if _, err := loaded.Get("work"); err != nil {
+		v, err := loaded.Get("work")
+		if err != nil {
 			b.Fatal(err)
+		}
+		if n, ok := v.(VInt); !ok || n.V != benchHotLoopWant {
+			b.Fatalf("work = %s, want %d", v.Display(), benchHotLoopWant)
 		}
 	}
 }
@@ -73,8 +84,12 @@ func BenchmarkEvalDrawList(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if _, err := loaded.Get("frame"); err != nil {
+		v, err := loaded.Get("frame")
+		if err != nil {
 			b.Fatal(err)
+		}
+		if n, ok := v.(VInt); !ok || n.V != 20000 {
+			b.Fatalf("frame = %s, want 20000", v.Display())
 		}
 	}
 }

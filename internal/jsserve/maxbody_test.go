@@ -96,7 +96,7 @@ func TestDispatchBackend_Rejects413OverLimit(t *testing.T) {
 
 	routes := []runtime.Value{echoRoute()}
 	handler := func(w http.ResponseWriter, r *http.Request) {
-		dispatchBackend(routes, r.URL.Path, w, r)
+		dispatchBackend(routes, w, r)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(handler))
 	defer srv.Close()
@@ -120,7 +120,7 @@ func TestDispatchBackend_AllowsUnderLimit(t *testing.T) {
 
 	routes := []runtime.Value{echoRoute()}
 	handler := func(w http.ResponseWriter, r *http.Request) {
-		dispatchBackend(routes, r.URL.Path, w, r)
+		dispatchBackend(routes, w, r)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(handler))
 	defer srv.Close()

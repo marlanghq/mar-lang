@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"strings"
 	"sync/atomic"
 
 	"mar/internal/runtime"
@@ -43,123 +42,129 @@ func SetMaxBodyBytes(n int64) {
 	maxBodyBytes.Store(n)
 }
 
-// dispatchBackend mirrors the routing logic in runtime/server.go: matches
-// by method + path (with :name params), invokes the handler, runs the
-// resulting Effect, writes the Response.
+// dispatchBackend matches the request against the mounted service routes,
+// in the order they were listed, runs the first one that matches, and
+// writes its response. Returns true when a route matched, false otherwise:
+// the caller decides what an unmatched request means (404 for a backend-only
+// server, the frontend shell for a fullstack one).
+//
+// A route matches on its verb and its path pattern, typed params included:
+// `/issues/my-open` is not a match for `/issues/{id:Int}`, so the next route
+// gets its turn, the way Elm's Url.Parser tries the next parser when `int`
+// does not read a segment. Matching on the pattern's shape alone would hand
+// such a URL to the Int route, which cannot read an id from it, and the
+// literal route after it could never be reached.
 //
 // Used by ServeLive's service-dispatch handler. The routes slice is read
 // from the LiveProgram on every request, so a hot-reload swap takes
 // effect on the next call.
-// dispatchBackend matches the request against the mounted service routes
-// (by verb + path pattern), runs the matched handler, and writes its
-// response. Returns true when a route matched, false otherwise: the
-// caller decides what an unmatched request means (404 for a backend-only
-// server, the frontend shell for a fullstack one).
-func dispatchBackend(routes []runtime.Value, urlPath string, w http.ResponseWriter, req *http.Request) bool {
-	reqSegs := splitPath(urlPath)
-	for _, rv := range routes {
-		r, ok := rv.(runtime.VRecord)
-		if !ok {
-			continue
-		}
-		method, _ := r.Fields["method"].(runtime.VString)
-		path, _ := r.Fields["path"].(runtime.VString)
-		if method.V != req.Method {
-			continue
-		}
-		if !matchPath(splitPath(path.V), reqSegs) {
-			continue
-		}
-		// A service that changes something takes only a JSON request: one
-		// another site cannot submit (refuseUnsafeWrite).
-		if refuseUnsafeWrite(w, req) {
-			return true
-		}
-		// Cap the body. http.MaxBytesReader returns *http.MaxBytesError
-		// once the limit is hit; we surface that as 413 and bail. Without
-		// this cap, a single client sending Content-Length: 10GB would
-		// exhaust server memory before the handler runs (and the cap
-		// applies even when the client lies about Content-Length: the
-		// reader counts actual bytes).
-		req.Body = http.MaxBytesReader(w, req.Body, maxBodyBytes.Load())
-		body, err := io.ReadAll(req.Body)
-		if err != nil {
-			var mbe *http.MaxBytesError
-			if errors.As(err, &mbe) {
-				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-				return true
-			}
-			http.Error(w, "read request body", http.StatusBadRequest)
-			return true
-		}
-		reqVal := buildRequestValue(req, body)
-		// If the route was produced by Auth.protect, attach the loaded
-		// user (or Nothing) under the well-known `__user` field so the
-		// service wrapper can curry it in. The wrapper short-circuits to
-		// 401 if Nothing.
-		if requiresUser(r) {
-			reqVal = withUser(reqVal, loadUserForRequest(req))
-		}
-		handler := r.Fields["handler"]
-		effVal, err := runtime.Apply(handler, reqVal)
-		if err != nil {
-			writeInternalError(w, err)
-			return true
-		}
-		eff, ok := effVal.(runtime.VEffect)
-		if !ok {
-			http.Error(w, "handler did not return an Effect", http.StatusInternalServerError)
-			return true
-		}
-		result, err := eff.Run()
-		if err != nil {
-			writeInternalError(w, err)
-			return true
-		}
-		resp, ok := result.(runtime.VRecord)
-		if !ok {
-			http.Error(w, "handler effect did not produce a Response record", http.StatusInternalServerError)
-			return true
-		}
-		status, _ := resp.Fields["status"].(runtime.VInt)
-		rbody, _ := resp.Fields["body"].(runtime.VString)
-		// Service responses are JSON. Declaring the type explicitly and
-		// forbidding MIME sniffing stops the browser from treating a body
-		// that happens to start with HTML (e.g. user-controlled text in an
-		// Effect.fail, fetched by navigating straight to a GET service) as
-		// text/html and rendering it: reflected XSS. It also fixes the
-		// content-type for well-behaved JSON clients.
-		// See docs/security-audit-2026-07-15.md #7.
-		h := w.Header()
-		if h.Get("Content-Type") == "" {
-			h.Set("Content-Type", "application/json; charset=utf-8")
-		}
-		h.Set("X-Content-Type-Options", "nosniff")
-		w.WriteHeader(int(status.V))
-		_, _ = io.WriteString(w, rbody.V)
+func dispatchBackend(routes []runtime.Value, w http.ResponseWriter, req *http.Request) bool {
+	r, ok := matchingRoute(routes, req)
+	if !ok {
+		return false
+	}
+	// A service that changes something takes only a JSON request: one
+	// another site cannot submit (refuseUnsafeWrite).
+	if refuseUnsafeWrite(w, req) {
 		return true
 	}
-	return false
+	// Cap the body. http.MaxBytesReader returns *http.MaxBytesError
+	// once the limit is hit; we surface that as 413 and bail. Without
+	// this cap, a single client sending Content-Length: 10GB would
+	// exhaust server memory before the handler runs (and the cap
+	// applies even when the client lies about Content-Length: the
+	// reader counts actual bytes).
+	req.Body = http.MaxBytesReader(w, req.Body, maxBodyBytes.Load())
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return true
+		}
+		http.Error(w, "read request body", http.StatusBadRequest)
+		return true
+	}
+	reqVal := buildRequestValue(req, body)
+	// If the route was produced by Auth.protect, attach the loaded
+	// user (or Nothing) under the well-known `__user` field so the
+	// service wrapper can curry it in. The wrapper short-circuits to
+	// 401 if Nothing.
+	if requiresUser(r) {
+		reqVal = withUser(reqVal, loadUserForRequest(req))
+	}
+	handler := r.Fields["handler"]
+	effVal, err := runtime.Apply(handler, reqVal)
+	if err != nil {
+		writeInternalError(w, err)
+		return true
+	}
+	eff, ok := effVal.(runtime.VEffect)
+	if !ok {
+		http.Error(w, "handler did not return an Effect", http.StatusInternalServerError)
+		return true
+	}
+	result, err := eff.Run()
+	if err != nil {
+		writeInternalError(w, err)
+		return true
+	}
+	resp, ok := result.(runtime.VRecord)
+	if !ok {
+		http.Error(w, "handler effect did not produce a Response record", http.StatusInternalServerError)
+		return true
+	}
+	status, _ := resp.Fields["status"].(runtime.VInt)
+	rbody, _ := resp.Fields["body"].(runtime.VString)
+	// Service responses are JSON. Declaring the type explicitly and
+	// forbidding MIME sniffing stops the browser from treating a body
+	// that happens to start with HTML (e.g. user-controlled text in an
+	// Effect.fail, fetched by navigating straight to a GET service) as
+	// text/html and rendering it: reflected XSS. It also fixes the
+	// content-type for well-behaved JSON clients.
+	// See docs/security-audit-2026-07-15.md #7.
+	h := w.Header()
+	if h.Get("Content-Type") == "" {
+		h.Set("Content-Type", "application/json; charset=utf-8")
+	}
+	h.Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(int(status.V))
+	_, _ = io.WriteString(w, rbody.V)
+	return true
 }
 
 // anyServiceMatches reports whether some mounted route answers this
-// verb + path, without running it or reading the body. Used by the
-// fullstack handler to decide between the service pipeline (rate-limited,
-// compressed) and the frontend shell.
-func anyServiceMatches(routes []runtime.Value, method, urlPath string) bool {
-	reqSegs := splitPath(urlPath)
+// request, without running it or reading the body. Used by the fullstack
+// handler to decide between the service pipeline (rate-limited, compressed)
+// and the frontend shell. It asks the same question dispatchBackend does, so
+// a URL the services do not take (`/issues/new` next to `/issues/{id:Int}`)
+// reaches the app's pages.
+func anyServiceMatches(routes []runtime.Value, req *http.Request) bool {
+	_, ok := matchingRoute(routes, req)
+	return ok
+}
+
+// matchingRoute is the first route, in the order they were listed, whose
+// verb is the request's and whose pattern matches its path. The path is read
+// still percent-encoded (EscapedPath), so a String param holding `%2F` stays
+// one segment: net/http's URL.Path has already turned it into a `/`.
+func matchingRoute(routes []runtime.Value, req *http.Request) (runtime.VRecord, bool) {
+	urlPath := req.URL.EscapedPath()
 	for _, rv := range routes {
 		r, ok := rv.(runtime.VRecord)
 		if !ok {
 			continue
 		}
 		m, _ := r.Fields["method"].(runtime.VString)
+		if m.V != req.Method {
+			continue
+		}
 		p, _ := r.Fields["path"].(runtime.VString)
-		if m.V == method && matchPath(splitPath(p.V), reqSegs) {
-			return true
+		if runtime.MatchPath(p.V, urlPath) {
+			return r, true
 		}
 	}
-	return false
+	return runtime.VRecord{}, false
 }
 
 // writeInternalError logs the underlying error server-side and sends the
@@ -169,35 +174,6 @@ func anyServiceMatches(routes []runtime.Value, method, urlPath string) bool {
 func writeInternalError(w http.ResponseWriter, err error) {
 	fmt.Fprintf(os.Stderr, "[mar] request error: %v\n", err)
 	http.Error(w, "internal server error", http.StatusInternalServerError)
-}
-
-// splitPath / matchPath / buildRequestValue duplicate small bits from
-// runtime/server.go because that package's helpers are unexported.
-
-func splitPath(p string) []string {
-	p = strings.Trim(p, "/")
-	if p == "" {
-		return nil
-	}
-	return strings.Split(p, "/")
-}
-
-// matchPath aligns a route's path pattern against the request segments.
-// A `{name:Type}` segment matches any single segment; the typed value is
-// decoded later, by the service wrapper, via runtime.VPath.MatchURL.
-func matchPath(routeSegs, reqSegs []string) bool {
-	if len(routeSegs) != len(reqSegs) {
-		return false
-	}
-	for i, rs := range routeSegs {
-		if strings.HasPrefix(rs, "{") && strings.HasSuffix(rs, "}") {
-			continue
-		}
-		if rs != reqSegs[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // requiresUser checks the route record's `requiresUser` flag (set by
@@ -249,14 +225,15 @@ func withUser(reqVal runtime.VRecord, user runtime.Value) runtime.VRecord {
 }
 
 // buildRequestValue is the raw request a service wrapper consumes: the
-// URL path (for typed path-param extraction), the raw query string (for
+// URL path still percent-encoded (for typed path-param extraction, read by
+// the same MatchURL that chose the route), the raw query string (for
 // GET / DELETE non-path fields), and the body (for POST / PUT / PATCH).
 // The wrapper in runtime.ExposedServiceToRoute turns these into the
 // handler's typed request value.
 func buildRequestValue(req *http.Request, body []byte) runtime.VRecord {
 	return runtime.VRecord{
 		Fields: map[string]runtime.Value{
-			"path":  runtime.VString{V: req.URL.Path},
+			"path":  runtime.VString{V: req.URL.EscapedPath()},
 			"query": runtime.VString{V: req.URL.RawQuery},
 			"body":  runtime.VString{V: string(body)},
 		},

@@ -250,7 +250,7 @@ process.stdout.write(JSON.stringify(asked));
 		w := httptest.NewRecorder()
 		if strings.HasPrefix(a.URL, "/_") {
 			framework(w, r)
-		} else if !dispatchBackend(routes, r.URL.Path, w, r) {
+		} else if !dispatchBackend(routes, w, r) {
 			t.Errorf("%s: %s %s matched no route", names[i], a.Method, a.URL)
 			continue
 		}

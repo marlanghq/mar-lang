@@ -145,7 +145,7 @@ func (a *decodeApp) send(method, path, body string) (int, string) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	if !dispatchBackend(a.routes, path, rec, req) {
+	if !dispatchBackend(a.routes, rec, req) {
 		a.t.Fatalf("no route answered %s %s", method, path)
 	}
 	return rec.Code, rec.Body.String()

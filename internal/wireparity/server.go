@@ -96,9 +96,10 @@ func (s *Server) Request(t testing.TB, service, method, rawURL string, body *str
 			return runtime.VUnit{}, nil
 		}}, nil
 	}}
-	// The HTTP layer hands the wrapper req.URL.Path and req.URL.RawQuery
-	// (internal/jsserve/unified.go buildRequestValue); parse the client's URL
-	// the same way so a percent-encoding mistake is the server's to find.
+	// The HTTP layer hands the wrapper req.URL.EscapedPath() and
+	// req.URL.RawQuery (internal/jsserve/unified.go buildRequestValue); parse
+	// the client's URL the same way so a percent-encoding mistake is the
+	// server's to find.
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		t.Fatalf("the client built a URL that does not parse: %q: %v", rawURL, err)
@@ -113,7 +114,7 @@ func (s *Server) Request(t testing.TB, service, method, rawURL string, body *str
 	}
 	req := runtime.VRecord{
 		Fields: map[string]runtime.Value{
-			"path":  runtime.VString{V: u.Path},
+			"path":  runtime.VString{V: u.EscapedPath()},
 			"query": runtime.VString{V: u.RawQuery},
 			"body":  runtime.VString{V: b},
 		},

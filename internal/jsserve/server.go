@@ -738,10 +738,10 @@ func newServerHandler(lp *LiveProgram, hub *ReloadHub) (http.Handler, error) {
 		// shell is cheap to serve. We pre-check matchability (cheap, no
 		// body read) to pick the pipeline without rate-limiting the shell.
 		serviceDispatch := rateLimit(withCompression(func(w http.ResponseWriter, r *http.Request) {
-			dispatchBackend(lp.Routes(), r.URL.Path, w, r)
+			dispatchBackend(lp.Routes(), w, r)
 		}))
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			if anyServiceMatches(lp.Routes(), r.Method, r.URL.Path) {
+			if anyServiceMatches(lp.Routes(), r) {
 				serviceDispatch(w, r)
 				return
 			}
@@ -758,7 +758,7 @@ func newServerHandler(lp *LiveProgram, hub *ReloadHub) (http.Handler, error) {
 		// longest-prefix match keeps it from being shadowed by this
 		// catch-all. An unmatched request is a 404.
 		mux.HandleFunc("/", rateLimit(withCompression(func(w http.ResponseWriter, r *http.Request) {
-			if !dispatchBackend(lp.Routes(), r.URL.Path, w, r) {
+			if !dispatchBackend(lp.Routes(), w, r) {
 				http.NotFound(w, r)
 			}
 		})))
