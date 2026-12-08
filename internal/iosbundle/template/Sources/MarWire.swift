@@ -118,17 +118,66 @@ enum MarWire {
     /// not: the point where one re-entered itself used to be Any, checking
     /// nothing from there down. Following the cycle against the DATA ends,
     /// because the data is finite.
-    static func check(_ v: MarValue, _ s: MarWireShape, _ path: String = "") -> String? {
-        check(v, s, path, [:])
+    static func check(_ v: MarValue, _ s: MarWireShape) -> String? {
+        check(v, s, nil, [:])
+    }
+
+    /// Where a value sits in what is checked: one step and the path of the
+    /// value that holds it, nil at the top. It becomes text only in an error
+    /// message, so a value that fits costs one small object per level, where
+    /// a string per level, each as long as the depth so far, made memory
+    /// quadratic in how deep a recursive type nests. wirePath in
+    /// internal/runtime/wire.go is the same thing.
+    final class Path {
+        enum Step {
+            case field(String)
+            case index(Int)
+            case arg(String, Int)
+            case key(Int)
+            case value(Int)
+        }
+
+        let up: Path?
+        let step: Step
+
+        init(_ up: Path?, _ step: Step) {
+            self.up = up
+            self.step = step
+        }
+
+        /// The position as the sender writes it: `items[2].name`. The top
+        /// renders as "".
+        static func text(_ path: Path?) -> String {
+            var steps: [Step] = []
+            var node = path
+            while let n = node {
+                steps.append(n.step)
+                node = n.up
+            }
+            var out = ""
+            for step in steps.reversed() {
+                switch step {
+                case .field(let name): out += out.isEmpty ? name : "." + name
+                case .index(let i): out += "[\(i)]"
+                case .arg(let tag, let i): out += ".\(tag)[\(i)]"
+                case .key(let i): out += "[\(i)].key"
+                case .value(let i): out += "[\(i)].value"
+                }
+            }
+            return out
+        }
     }
 
     // One branch per wire shape, and each one has to name what it wanted in a
     // sentence a user reads. The branch count is the shape vocabulary's size.
     // swiftlint:disable:next cyclomatic_complexity
-    static func check(_ v: MarValue, _ s: MarWireShape, _ path: String, _ seen: [String: MarWireShape]) -> String? {
-        let where_ = path.isEmpty ? "the value" : "`\(path)`"
+    static func check(_ v: MarValue, _ s: MarWireShape, _ path: Path?, _ seen: [String: MarWireShape]) -> String? {
+        func where_() -> String {
+            let text = Path.text(path)
+            return text.isEmpty ? "the value" : "`\(text)`"
+        }
         func bad(_ want: String) -> String {
-            "\(where_) should be \(want), got \(describe(v))"
+            "\(where_()) should be \(want), got \(describe(v))"
         }
 
         switch s.kind {
@@ -200,16 +249,16 @@ enum MarWire {
                 return bad("one of \(quoteEach(s.tags))")
             }
             guard let i = s.tags.firstIndex(of: tag) else {
-                return "\(where_) should be one of \(quoteEach(s.tags)), got `\(tag)`"
+                return "\(where_()) should be one of \(quoteEach(s.tags)), got `\(tag)`"
             }
             // The right tag still has to carry the right things: a
             // constructor's arguments are part of its type.
             let want = i < s.args.count ? s.args[i] : []
             if carried.count != want.count {
-                return "\(where_): `\(tag)` takes \(plural(want.count, "value")), got \(carried.count)"
+                return "\(where_()): `\(tag)` takes \(plural(want.count, "value")), got \(carried.count)"
             }
             for (j, arg) in carried.enumerated() {
-                if let err = check(arg, want[j], "\(path).\(tag)[\(j)]", seen) { return err }
+                if let err = check(arg, want[j], Path(path, .arg(tag, j)), seen) { return err }
             }
             return nil
 
@@ -221,7 +270,7 @@ enum MarWire {
             guard case .set(let items) = v else { return bad("a set") }
             guard let elem = s.elem else { return nil }
             for (i, item) in items.enumerated() {
-                if let err = check(item, elem, "\(path)[\(i)]", seen) { return err }
+                if let err = check(item, elem, Path(path, .index(i)), seen) { return err }
             }
             return nil
 
@@ -229,8 +278,8 @@ enum MarWire {
             guard case .dict(let pairs) = v else { return bad("a dictionary") }
             if s.members.count != 2 { return nil }
             for (i, pair) in pairs.enumerated() {
-                if let err = check(pair.key, s.members[0], "\(path)[\(i)].key", seen) { return err }
-                if let err = check(pair.value, s.members[1], "\(path)[\(i)].value", seen) { return err }
+                if let err = check(pair.key, s.members[0], Path(path, .key(i)), seen) { return err }
+                if let err = check(pair.value, s.members[1], Path(path, .value(i)), seen) { return err }
             }
             return nil
 
@@ -250,10 +299,10 @@ enum MarWire {
                 return bad("a list of \(plural(s.members.count, "value"))")
             }
             if xs.count != s.members.count {
-                return "\(where_) should be a list of \(plural(s.members.count, "value")), got \(xs.count)"
+                return "\(where_()) should be a list of \(plural(s.members.count, "value")), got \(xs.count)"
             }
             for (i, m) in xs.enumerated() {
-                if let err = check(m, s.members[i], "\(path)[\(i)]", seen) { return err }
+                if let err = check(m, s.members[i], Path(path, .index(i)), seen) { return err }
             }
             return nil
 
@@ -261,7 +310,7 @@ enum MarWire {
             guard case .list(let xs) = v else { return bad("a list") }
             guard let elem = s.elem else { return nil }
             for (i, item) in xs.enumerated() {
-                if let err = check(item, elem, "\(path)[\(i)]", seen) { return err }
+                if let err = check(item, elem, Path(path, .index(i)), seen) { return err }
             }
             return nil
 
@@ -273,10 +322,9 @@ enum MarWire {
                     // the single most common wire bug, so it gets its own
                     // message.
                     if f.shape.kind == "Maybe" { continue }
-                    return "\(where_) is missing the field `\(f.name)`"
+                    return "\(where_()) is missing the field `\(f.name)`"
                 }
-                let next = path.isEmpty ? f.name : "\(path).\(f.name)"
-                if let err = check(sub, f.shape, next, seen) { return err }
+                if let err = check(sub, f.shape, Path(path, .field(f.name)), seen) { return err }
             }
             // Extra fields are allowed on purpose: a newer client sending a
             // field this build does not know about should not be a rejection.

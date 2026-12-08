@@ -2141,7 +2141,7 @@
   // site asked for. Throws with the sentence Service.call gives, so the two
   // ports read the same when a server has moved on.
   function checkedMarUser(v, shape) {
-    const err = checkWireAt(v, shape, '');
+    const err = checkWireAt(v, shape);
     if (err) throw wireMismatch('the response', err);
     return coerceWire(v, shape);
   }
@@ -2157,13 +2157,39 @@
   // not: the point where one re-entered itself used to be Any, checking
   // nothing from there down. Following the cycle against the DATA ends,
   // because the data is finite.
-  function checkWireAt(v, s, path) {
-    return checkWireIn(v, s, path, {});
+  function checkWireAt(v, s) {
+    return checkWireIn(v, s, null, {});
+  }
+
+  // Where a value sits in what is checked: one step and the path of the
+  // value that holds it ({up, step, name, i}), null at the top. It becomes
+  // text only in an error message, so a value that fits costs one small
+  // object per level, where a string per level, each as long as the depth so
+  // far, made memory quadratic in how deep a recursive type nests. wirePath
+  // in internal/runtime/wire.go is the same thing.
+  function wirePathText(p) {
+    const steps = [];
+    for (let q = p; q; q = q.up) steps.push(q);
+    let out = '';
+    for (let n = steps.length - 1; n >= 0; n--) {
+      const q = steps[n];
+      switch (q.step) {
+        case 'field': out += (out === '' ? '' : '.') + q.name; break;
+        case 'index': out += '[' + q.i + ']'; break;
+        case 'arg': out += '.' + q.name + '[' + q.i + ']'; break;
+        case 'key': out += '[' + q.i + '].key'; break;
+        case 'value': out += '[' + q.i + '].value'; break;
+      }
+    }
+    return out;
   }
 
   function checkWireIn(v, s, path, seen) {
-    const where = path === '' ? 'the value' : '`' + path + '`';
-    const bad = (want) => where + ' should be ' + want + ', got ' + wireDescribe(v);
+    const where = () => {
+      const text = wirePathText(path);
+      return text === '' ? 'the value' : '`' + text + '`';
+    };
+    const bad = (want) => where() + ' should be ' + want + ', got ' + wireDescribe(v);
 
     switch (s.kind) {
       case 'Any': return null;
@@ -2201,17 +2227,17 @@
         if (v.k !== 'C') return bad('one of ' + quoteEach(tags));
         const i = tags.indexOf(v.tag);
         if (i < 0) {
-          return where + ' should be one of ' + quoteEach(tags) + ', got `' + v.tag + '`';
+          return where() + ' should be one of ' + quoteEach(tags) + ', got `' + v.tag + '`';
         }
         // The right tag still has to carry the right things: a
         // constructor's arguments are part of its type.
         const want = (s.args && s.args[i]) || [];
         if (v.args.length !== want.length) {
-          return where + ': `' + v.tag + '` takes ' + plural(want.length, 'value') +
+          return where() + ': `' + v.tag + '` takes ' + plural(want.length, 'value') +
             ', got ' + v.args.length;
         }
         for (let j = 0; j < v.args.length; j++) {
-          const err = checkWireIn(v.args[j], want[j], path + '.' + v.tag + '[' + j + ']', seen);
+          const err = checkWireIn(v.args[j], want[j], { up: path, step: 'arg', name: v.tag, i: j }, seen);
           if (err) return err;
         }
         return null;
@@ -2231,7 +2257,7 @@
         // `Set.toList: not a Set`.
         if (v.k !== 'Se') return bad('a set');
         for (let i = 0; i < v.items.length; i++) {
-          const err = checkWireIn(v.items[i], s.elem, path + '[' + i + ']', seen);
+          const err = checkWireIn(v.items[i], s.elem, { up: path, step: 'index', i }, seen);
           if (err) return err;
         }
         return null;
@@ -2240,9 +2266,9 @@
         if (v.k !== 'M') return bad('a dictionary');
         const members = s.members || [];
         for (let i = 0; i < v.pairs.length; i++) {
-          const kErr = checkWireIn(v.pairs[i].key, members[0], path + '[' + i + '].key', seen);
+          const kErr = checkWireIn(v.pairs[i].key, members[0], { up: path, step: 'key', i }, seen);
           if (kErr) return kErr;
-          const vErr = checkWireIn(v.pairs[i].value, members[1], path + '[' + i + '].value', seen);
+          const vErr = checkWireIn(v.pairs[i].value, members[1], { up: path, step: 'value', i }, seen);
           if (vErr) return vErr;
         }
         return null;
@@ -2258,11 +2284,11 @@
         const members = s.members || [];
         if (v.k !== 'T' && v.k !== 'L') return bad('a list of ' + plural(members.length, 'value'));
         if (v.xs.length !== members.length) {
-          return where + ' should be a list of ' + plural(members.length, 'value') +
+          return where() + ' should be a list of ' + plural(members.length, 'value') +
             ', got ' + v.xs.length;
         }
         for (let i = 0; i < v.xs.length; i++) {
-          const err = checkWireIn(v.xs[i], members[i], path + '[' + i + ']', seen);
+          const err = checkWireIn(v.xs[i], members[i], { up: path, step: 'index', i }, seen);
           if (err) return err;
         }
         return null;
@@ -2272,7 +2298,7 @@
         if (v.k !== 'L') return bad('a list');
         if (!s.elem) return null;
         for (let i = 0; i < v.xs.length; i++) {
-          const err = checkWireIn(v.xs[i], s.elem, path + '[' + i + ']', seen);
+          const err = checkWireIn(v.xs[i], s.elem, { up: path, step: 'index', i }, seen);
           if (err) return err;
         }
         return null;
@@ -2286,9 +2312,9 @@
             // A missing Maybe is Nothing; a missing anything else is the
             // single most common wire bug, so it gets its own message.
             if (f.shape.kind === 'Maybe') continue;
-            return where + ' is missing the field `' + f.name + '`';
+            return where() + ' is missing the field `' + f.name + '`';
           }
-          const err = checkWireIn(v.fields[f.name], f.shape, path === '' ? f.name : path + '.' + f.name, seen);
+          const err = checkWireIn(v.fields[f.name], f.shape, { up: path, step: 'field', name: f.name }, seen);
           if (err) return err;
         }
         // Extra fields are allowed on purpose: a newer client sending a
@@ -2420,7 +2446,7 @@
       } catch (e) {
         return VCtor('Err', [VString(String((e && e.message) || e))]);
       }
-      const err = checkWireAt(v, shape, '');
+      const err = checkWireAt(v, shape);
       if (err) return VCtor('Err', [VString(err)]);
       return VCtor('Ok', [coerceWire(v, shape)]);
     });
@@ -8164,7 +8190,7 @@
             // snapshot, against a server whose response type has moved. It
             // goes where a body that would not decode already goes.
             if (respShape) {
-              const shapeErr = checkWireAt(parsed, respShape, '');
+              const shapeErr = checkWireAt(parsed, respShape);
               if (shapeErr) {
                 const bad = apply(toMsg, VCtor('Err', [VCtor('ServerError',
                   [VString('the response does not match what this app expects: ' + shapeErr)])]));

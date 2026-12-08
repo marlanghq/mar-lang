@@ -65,19 +65,78 @@ func CheckWire(v Value, s WireShape) error {
 	// point where one re-entered itself used to become WireAny, checking
 	// nothing from there down. Following the cycle against the DATA
 	// terminates, because the data is finite.
-	return checkWireAt(v, s, "")
+	return checkWireIn(v, s, nil, map[string]WireShape{})
 }
 
-func checkWireAt(v Value, s WireShape, path string) error {
-	return checkWireIn(v, s, path, map[string]WireShape{})
+// wirePath is where a value sits in the request: one step, and the path of
+// the value that holds it. It becomes text only in an error message. Checking
+// a value that fits never renders it, so each level of nesting costs one
+// small node, where a string per level, each as long as the depth so far,
+// made memory quadratic in how deep a recursive request type nests.
+type wirePath struct {
+	parent *wirePath
+	step   wireStep
+	name   string // the field, or the constructor's tag
+	index  int
 }
 
-func checkWireIn(v Value, s WireShape, path string, seen map[string]WireShape) error {
-	where := func() string {
-		if path == "" {
-			return "the request"
+type wireStep uint8
+
+const (
+	stepField wireStep = iota // `parent.name`, or `name` at the top
+	stepIndex                 // `parent[index]`
+	stepArg                   // `parent.name[index]`: a constructor's argument
+	stepKey                   // `parent[index].key`
+	stepValue                 // `parent[index].value`
+)
+
+func (p *wirePath) field(name string) *wirePath {
+	return &wirePath{parent: p, step: stepField, name: name}
+}
+
+func (p *wirePath) at(step wireStep, index int) *wirePath {
+	return &wirePath{parent: p, step: step, index: index}
+}
+
+func (p *wirePath) arg(tag string, index int) *wirePath {
+	return &wirePath{parent: p, step: stepArg, name: tag, index: index}
+}
+
+// String renders the path the way the sender writes the value's position:
+// `items[2].name`. The top of the request renders as "".
+func (p *wirePath) String() string {
+	var steps []*wirePath
+	for q := p; q != nil; q = q.parent {
+		steps = append(steps, q)
+	}
+	var b strings.Builder
+	for i := len(steps) - 1; i >= 0; i-- {
+		q := steps[i]
+		switch q.step {
+		case stepField:
+			if b.Len() > 0 {
+				b.WriteByte('.')
+			}
+			b.WriteString(q.name)
+		case stepIndex:
+			fmt.Fprintf(&b, "[%d]", q.index)
+		case stepArg:
+			fmt.Fprintf(&b, ".%s[%d]", q.name, q.index)
+		case stepKey:
+			fmt.Fprintf(&b, "[%d].key", q.index)
+		case stepValue:
+			fmt.Fprintf(&b, "[%d].value", q.index)
 		}
-		return "`" + path + "`"
+	}
+	return b.String()
+}
+
+func checkWireIn(v Value, s WireShape, path *wirePath, seen map[string]WireShape) error {
+	where := func() string {
+		if text := path.String(); text != "" {
+			return "`" + text + "`"
+		}
+		return "the request"
 	}
 	bad := func(want string) error {
 		return fmt.Errorf("%s should be %s, got %s", where(), want, wireDescribe(v))
@@ -200,7 +259,7 @@ func checkWireIn(v Value, s WireShape, path string, seen map[string]WireShape) e
 					where(), tag, plural(len(want), "value"), len(c.Args))
 			}
 			for j, arg := range c.Args {
-				if err := checkWireIn(arg, want[j], fmt.Sprintf("%s.%s[%d]", path, tag, j), seen); err != nil {
+				if err := checkWireIn(arg, want[j], path.arg(tag, j), seen); err != nil {
 					return err
 				}
 			}
@@ -230,7 +289,7 @@ func checkWireIn(v Value, s WireShape, path string, seen map[string]WireShape) e
 			return bad("a set")
 		}
 		for i, item := range set.Items {
-			if err := checkWireIn(item, *s.Elem, fmt.Sprintf("%s[%d]", path, i), seen); err != nil {
+			if err := checkWireIn(item, *s.Elem, path.at(stepIndex, i), seen); err != nil {
 				return err
 			}
 		}
@@ -242,10 +301,10 @@ func checkWireIn(v Value, s WireShape, path string, seen map[string]WireShape) e
 			return bad("a dictionary")
 		}
 		for i, pair := range d.Pairs {
-			if err := checkWireIn(pair.Key, s.Members[0], fmt.Sprintf("%s[%d].key", path, i), seen); err != nil {
+			if err := checkWireIn(pair.Key, s.Members[0], path.at(stepKey, i), seen); err != nil {
 				return err
 			}
-			if err := checkWireIn(pair.Value, s.Members[1], fmt.Sprintf("%s[%d].value", path, i), seen); err != nil {
+			if err := checkWireIn(pair.Value, s.Members[1], path.at(stepValue, i), seen); err != nil {
 				return err
 			}
 		}
@@ -282,7 +341,7 @@ func checkWireIn(v Value, s WireShape, path string, seen map[string]WireShape) e
 				where(), plural(len(s.Members), "value"), len(members))
 		}
 		for i, m := range members {
-			if err := checkWireIn(m, s.Members[i], fmt.Sprintf("%s[%d]", path, i), seen); err != nil {
+			if err := checkWireIn(m, s.Members[i], path.at(stepIndex, i), seen); err != nil {
 				return err
 			}
 		}
@@ -296,7 +355,7 @@ func checkWireIn(v Value, s WireShape, path string, seen map[string]WireShape) e
 			return nil
 		}
 		for i, item := range l.Elements {
-			if err := checkWireIn(item, *s.Elem, fmt.Sprintf("%s[%d]", path, i), seen); err != nil {
+			if err := checkWireIn(item, *s.Elem, path.at(stepIndex, i), seen); err != nil {
 				return err
 			}
 		}
@@ -318,7 +377,7 @@ func checkWireIn(v Value, s WireShape, path string, seen map[string]WireShape) e
 				}
 				return fmt.Errorf("%s is missing the field `%s`", where(), f.Name)
 			}
-			if err := checkWireIn(sub, f.Shape, joinWirePath(path, f.Name), seen); err != nil {
+			if err := checkWireIn(sub, f.Shape, path.field(f.Name), seen); err != nil {
 				return err
 			}
 		}
@@ -360,13 +419,6 @@ func plural(n int, noun string) string {
 		return "1 " + noun
 	}
 	return fmt.Sprintf("%d %ss", n, noun)
-}
-
-func joinWirePath(path, field string) string {
-	if path == "" {
-		return field
-	}
-	return path + "." + field
 }
 
 // isWireAbsent covers the two ways "no value" arrives before the decoder has
