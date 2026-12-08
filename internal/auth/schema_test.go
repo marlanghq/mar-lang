@@ -99,3 +99,45 @@ func count(t *testing.T, db *sql.DB, sqlText string) int {
 	}
 	return n
 }
+
+// A sessions table made before sessions were bound to their table and
+// address gets both columns, and loses the sessions it held: none of them
+// names what it was minted for, so none can be honored. A bound session
+// survives the next boot.
+func TestMigrateBindsAnUnboundSessionsTable(t *testing.T) {
+	db := openTestDB(t)
+	mustExec(t, db, `CREATE TABLE _mar_auth_sessions (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            token_hash    TEXT    NOT NULL UNIQUE,
+            user_id       INTEGER NOT NULL,
+            expires_at    INTEGER NOT NULL,
+            created_at    INTEGER NOT NULL,
+            last_used_at  INTEGER NOT NULL
+        )`)
+	now := time.Now().Unix()
+	mustExec(t, db,
+		`INSERT INTO _mar_auth_sessions(token_hash, user_id, expires_at, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)`,
+		"old", 1, now+3600, now, now)
+
+	if err := Migrate(db); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	for _, col := range []string{"auth_table", "identity"} {
+		if n := count(t, db, `SELECT COUNT(*) FROM pragma_table_info('_mar_auth_sessions') WHERE name = '`+col+`'`); n != 1 {
+			t.Errorf("column %s: %d, want 1", col, n)
+		}
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM _mar_auth_sessions`); n != 0 {
+		t.Errorf("%d unbound sessions kept, want 0", n)
+	}
+
+	mustExec(t, db,
+		`INSERT INTO _mar_auth_sessions(token_hash, user_id, expires_at, created_at, last_used_at, auth_table, identity) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		"new", 1, now+3600, now, now, "users", "alice@example.com")
+	if err := Migrate(db); err != nil {
+		t.Fatalf("Migrate, second run: %v", err)
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM _mar_auth_sessions`); n != 1 {
+		t.Errorf("%d sessions after the next boot, want the bound one", n)
+	}
+}

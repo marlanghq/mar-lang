@@ -220,12 +220,16 @@ CREATE TABLE _mar_auth_sessions (
     expires_at  INTEGER NOT NULL,
     created_at  INTEGER NOT NULL,
     last_used_at INTEGER NOT NULL,
-    user_agent  TEXT,                      -- best-effort, for the user's session list
-    ip_address  TEXT                       -- best-effort
+    auth_table  TEXT,                      -- the Auth entity's table at sign-in
+    identity    TEXT                       -- the address signed in with, folded
 );
 CREATE INDEX _mar_auth_sessions_token_idx ON _mar_auth_sessions(token_hash);
 CREATE INDEX _mar_auth_sessions_user_idx ON _mar_auth_sessions(user_id);
 ```
+
+A session names its user by `user_id`, and an id does not belong to one person for good: a renamed table is created empty and counts from 1, and a deleted row's id can go to the next row. So a session also records the table it was minted for and the address the user signed in with, folded the way sign-in compares addresses (section 5.3). It is honored only while that table is still the Auth entity's and the row with its `user_id` still holds that address; otherwise it is deleted, and the client is signed out. A change of case or of surrounding spaces is the same address. Any other change to a user's address, by the app or by an administrator, signs that user out everywhere, and the next sign-in uses the new address.
+
+A database whose sessions table predates `auth_table` and `identity` gets both columns at the next start, and its sessions are deleted then: none of them records what it was minted for, so every signed-in user signs in once more.
 
 The token sent to the client is `<base64(random 32 bytes)>`. The DB stores its HMAC. A leaked DB does not expose live sessions. (HMAC instead of plain SHA256 so an attacker who steals the DB still needs the session secret to forge a token that matches a stored hash.)
 
@@ -487,6 +491,7 @@ Why guessing is bounded this way, and what was rejected: [ADR 0047](adrs/0047-gu
 - **Cookie attributes:** `HttpOnly; SameSite=Lax; Path=/`. `Secure` is added automatically when the request was over HTTPS (or `server.publicUrl` starts with `https://`). `Lax` is fixed (not configurable): a cross-site POST does not carry the cookie, while a legitimate top-level navigation (clicking a link in an email pointing back to the app) does. It does not stop a cross-site form from *setting* a cookie, or a sibling subdomain from sending one; section 8.6 covers those. Apps that need `Strict` would have to opt into a more conservative posture explicitly; that knob isn't shipped in v1.
 - **Rotation:** on every login (verify-code), the token is fresh, even if the same user logs in twice in parallel, neither knows the other's token. There is no "token refresh"; sessions live for `session.duration` and then expire absolutely. `last_used_at` is purely informational (for an eventual "your active sessions" UI).
 - **Logout invalidation:** `auth_sessions` row is deleted server-side, so a stolen cookie stops working at the moment of logout. Cookie is also overwritten with `Max-Age=0` to clear the browser store.
+- **Sessions follow the person, not the id:** a session stops working when its user's row is deleted, when its id goes to another row, when the user's address changes, or when the Auth entity moves to another table (section 5.2).
 
 ### 8.6 What the framework does NOT do (intentionally)
 - **No CSRF token.** The code does not stand in for one: it proves the request knows a code, not that the browser sending it is the owner's. An attacker can request a code for their own address and have the victim's browser submit it, from an auto-submitting `<form method=POST enctype=text/plain>` whose one field is named so that the body reads as JSON. The answer is a top-level navigation, so its `Set-Cookie` replaces the victim's session, and whatever the victim enters next lands in the attacker's account (login CSRF). The same form can sign a visitor out, and from a sibling subdomain, whose requests are same-site and carry the `Lax` cookie, it reaches any service. What the framework does instead: every request that can change something, to `/_auth/*`, to `/_mar/admin/auth/*` and to every `POST`/`PUT`/`PATCH`/`DELETE` service, has to say `Content-Type: application/json` (parameters such as `charset` allowed), with or without a body. A form cannot send that type, and a page on another origin can only send it through `fetch` after a CORS preflight, which the server never approves. A request that carries its session as `Authorization: Bearer <token>` passes without it, for the same reason: a browser never adds a bearer token on its own (only the schemes it answers a `401` with, such as Basic), and another origin can only set one through `fetch`, after the preflight. The iPhone app carries one on every request to its server once signed in, so an iPhone app built with an earlier Mar, whose sign-out and body-less `DELETE`s carry no `Content-Type`, keeps working against this server. (Such an app's body-less request made while signed out, a public `DELETE` say, is refused until the app is rebuilt.) A request the browser marks `Sec-Fetch-Site: cross-site` is refused as well. `GET` and `HEAD` are not checked: they change nothing.

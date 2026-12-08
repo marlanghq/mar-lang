@@ -573,6 +573,35 @@ func LookupUserID(cfg VAuth, email string) (int64, error) {
 	return 0, fmt.Errorf("%w in `%s.%s`", errSharedIdentity, cfg.Entity.Table, emailCol)
 }
 
+// UserHoldsIdentity reports whether the row with this id in the Auth table
+// holds the sign-in address identity, compared by FoldEmail as LookupUserID
+// compares it. identity is a folded address. A session is minted for a row and
+// the address it held, and is honored only while this holds: a row that was
+// deleted, or whose id belongs to someone else, or whose address was changed,
+// does not answer for the session.
+func UserHoldsIdentity(cfg VAuth, id int64, identity string) (bool, error) {
+	db, err := ensureMigrated(cfg.Entity)
+	if err != nil {
+		return false, err
+	}
+	emailCol, err := identifyColumn(cfg)
+	if err != nil {
+		return false, err
+	}
+	var one int
+	err = db.QueryRow(
+		holdsIdentitySQL(cfg.Entity.Table, idColumnName(cfg.Entity), emailCol),
+		id, identity,
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // LoadUserJSON returns the user record for `id` in the wire format, as
 // /_auth/whoami and /_auth/verify-code send it to the client, who write these
 // bytes as they are.

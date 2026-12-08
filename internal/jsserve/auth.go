@@ -621,9 +621,12 @@ func handleVerifyCode(w http.ResponseWriter, r *http.Request) {
 		sessTTL = time.Duration(cfg.SessionDuration) * time.Second
 	}
 	exp := time.Now().Add(sessTTL).Unix()
+	// The session names the table and the address it was minted for, as
+	// well as the row: sessionUserID honors it only while that row still
+	// holds that address in that table.
 	if _, err := db.Exec(
-		`INSERT INTO _mar_auth_sessions (token_hash, user_id, expires_at, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)`,
-		auth.Hash(secret, tok), userID, exp, now, now,
+		`INSERT INTO _mar_auth_sessions (token_hash, user_id, expires_at, created_at, last_used_at, auth_table, identity) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		auth.Hash(secret, tok), userID, exp, now, now, cfg.Entity.Table, runtime.FoldEmail(email),
 	); err != nil {
 		writeAuthError(w, http.StatusInternalServerError, "session_failed")
 		return
@@ -713,7 +716,7 @@ func handleWhoami(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, nil)
 		return
 	}
-	userID, ok := requestSessionUserID(r, db, secret, tok)
+	userID, ok := requestSessionUserID(r, db, secret, tok, *cfg)
 	if !ok {
 		writeJSON(w, http.StatusOK, nil)
 		return
@@ -794,20 +797,43 @@ func signInKey(r *http.Request) string {
 	return strings.TrimSpace(r.Header.Get(SignInKeyHeader))
 }
 
-// sessionUserID returns the user_id for a valid (unexpired) session
-// token, or false if the token doesn't match a live session. It records
-// the second the session was used in last_used_at, and skips the write
-// when that second is already recorded.
-func sessionUserID(db *sql.DB, secret, rawToken string) (int64, bool) {
+// sessionUserID returns the user_id for a live session token, or false if
+// the token doesn't match one. It records the second the session was used in
+// last_used_at, and skips the write when that second is already recorded.
+//
+// A session holds the row it was minted for by id, and ids are not a user's
+// for good: a table renamed by the migrator counts from 1, and a deleted
+// row's id can be given to the next row. So a session is also bound to the
+// Auth table and to the address the user signed in with, and is live only
+// while that table is the Auth table and the row with that id still holds
+// that address (runtime.UserHoldsIdentity). A session that fails either is
+// deleted: no later state of the database makes it right. A user whose
+// address is changed signs in with the new one.
+func sessionUserID(db *sql.DB, secret, rawToken string, cfg runtime.VAuth) (int64, bool) {
 	now := time.Now().Unix()
 	tokenHash := auth.Hash(secret, rawToken)
 	var userID, lastUsed int64
+	var table, identity sql.NullString
 	row := db.QueryRow(
-		`SELECT user_id, last_used_at FROM _mar_auth_sessions WHERE token_hash = ? AND expires_at >= ?`,
+		`SELECT user_id, last_used_at, auth_table, identity FROM _mar_auth_sessions WHERE token_hash = ? AND expires_at >= ?`,
 		tokenHash, now,
 	)
-	if err := row.Scan(&userID, &lastUsed); err != nil {
+	if err := row.Scan(&userID, &lastUsed, &table, &identity); err != nil {
 		return 0, false
+	}
+	drop := func() (int64, bool) {
+		_, _ = db.Exec(`DELETE FROM _mar_auth_sessions WHERE token_hash = ?`, tokenHash)
+		return 0, false
+	}
+	if !table.Valid || !identity.Valid || table.String != cfg.Entity.Table {
+		return drop()
+	}
+	holds, err := runtime.UserHoldsIdentity(cfg, userID, identity.String)
+	if err != nil {
+		return 0, false
+	}
+	if !holds {
+		return drop()
 	}
 	if lastUsed != now {
 		_, _ = db.Exec(`UPDATE _mar_auth_sessions SET last_used_at = ? WHERE token_hash = ?`,
@@ -819,14 +845,13 @@ func sessionUserID(db *sql.DB, secret, rawToken string) (int64, bool) {
 // sessionMemo remembers, for the life of ONE request, which user its session
 // token resolved to.
 //
-// A request to a protected service asked this question twice: once to hand the
-// handler its user, and once more after the handler returned, so the request
-// log could name who made it. Each ask is a SELECT and an UPDATE on the app's
-// single connection. The answer is a fact about the request, so it is looked
-// up once and carried on the request's context.
+// A request to a protected service asks this question twice: once to hand the
+// handler its user, and once more after the handler returns, so the request
+// log can name who made it. Each ask reads the session and the user's row on
+// the app's single connection. The answer is a fact about the request, so it
+// is looked up once and carried on the request's context.
 //
-// Only a successful lookup is remembered; a miss is asked again. Sign-out is
-// the one request whose two answers used to differ, and it is unchanged:
+// Only a successful lookup is remembered; a miss is looked up each time. On sign-out,
 // handleLogout deletes the session without looking it up first, so the memo
 // is still empty when the request log asks, and that entry names nobody.
 type sessionMemo struct {
@@ -844,13 +869,13 @@ func withSessionMemo(r *http.Request) *http.Request {
 
 // requestSessionUserID is sessionUserID, asked at most once per request for a
 // token that resolves. A request with no memo (a handler reached without the
-// instrumenting middleware, as tests do) asks every time, as before.
-func requestSessionUserID(r *http.Request, db *sql.DB, secret, rawToken string) (int64, bool) {
+// instrumenting middleware, as tests do) asks every time.
+func requestSessionUserID(r *http.Request, db *sql.DB, secret, rawToken string, cfg runtime.VAuth) (int64, bool) {
 	memo, _ := r.Context().Value(sessionMemoKey{}).(*sessionMemo)
 	if memo != nil && memo.ok && memo.token == rawToken {
 		return memo.userID, true
 	}
-	uid, ok := sessionUserID(db, secret, rawToken)
+	uid, ok := sessionUserID(db, secret, rawToken, cfg)
 	if memo != nil && ok {
 		*memo = sessionMemo{token: rawToken, userID: uid, ok: true}
 	}

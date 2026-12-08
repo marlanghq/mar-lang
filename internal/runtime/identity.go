@@ -125,6 +125,12 @@ func lookupIdentitySQL(table, idColumn, identityColumn string) string {
 		" WHERE " + identityKeySQL(identityColumn) + " = ? LIMIT 2"
 }
 
+// holdsIdentitySQL asks whether the row with an id holds a folded address.
+func holdsIdentitySQL(table, idColumn, identityColumn string) string {
+	return "SELECT 1 FROM " + quoteIdent(table) +
+		" WHERE " + quoteIdent(idColumn) + " = ? AND " + identityKeySQL(identityColumn) + " = ?"
+}
+
 // errSharedIdentity is LookupUserID's answer when more than one row holds the
 // address. Sign-in refuses: no row is more entitled to it than another.
 var errSharedIdentity = errors.New("more than one row holds this sign-in address")

@@ -34,7 +34,9 @@ func Migrate(db *sql.DB) error {
             user_id       INTEGER NOT NULL,
             expires_at    INTEGER NOT NULL,
             created_at    INTEGER NOT NULL,
-            last_used_at  INTEGER NOT NULL
+            last_used_at  INTEGER NOT NULL,
+            auth_table    TEXT,
+            identity      TEXT
         )`,
 		`CREATE INDEX IF NOT EXISTS _mar_auth_sessions_token_idx
             ON _mar_auth_sessions(token_hash)`,
@@ -46,10 +48,39 @@ func Migrate(db *sql.DB) error {
 			return fmt.Errorf("auth.Migrate: %w", err)
 		}
 	}
+	if err := migrateSessionBinding(db); err != nil {
+		return err
+	}
 	if err := MigrateCodeClients(db, UserCodes); err != nil {
 		return err
 	}
 	return MigrateCodeSends(db)
+}
+
+// migrateSessionBinding gives a sessions table created without them the
+// auth_table and identity columns: the Auth table a session was minted for,
+// and the folded address of the user it was minted for. A session is honored
+// only while that table is the Auth table and the row with its user_id still
+// holds that address (sessionUserID in jsserve). A session without them can
+// never be honored, so the sessions the table already holds are deleted in the
+// same transaction: each of those users signs in once more.
+func migrateSessionBinding(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("auth.Migrate: %w", err)
+	}
+	defer tx.Rollback()
+	added, err := addMissingColumns(tx, "_mar_auth_sessions", "auth_table", "identity")
+	if err != nil {
+		return fmt.Errorf("auth.Migrate: %w", err)
+	}
+	if !added {
+		return nil
+	}
+	if _, err := tx.Exec(`DELETE FROM _mar_auth_sessions`); err != nil {
+		return fmt.Errorf("auth.Migrate: %w", err)
+	}
+	return tx.Commit()
 }
 
 // SweepExpired deletes auth codes that expired more than a day ago,

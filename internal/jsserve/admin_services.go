@@ -210,16 +210,16 @@ func bestEffortUserEmail(r *http.Request) string {
 	if secret == "" {
 		return ""
 	}
+	cfg := runtime.CurrentAuth()
+	if cfg == nil {
+		return ""
+	}
 	db, err := dbHandle()
 	if err != nil {
 		return ""
 	}
-	uid, ok := requestSessionUserID(r, db, secret, tok)
+	uid, ok := requestSessionUserID(r, db, secret, tok, *cfg)
 	if !ok {
-		return ""
-	}
-	cfg := runtime.CurrentAuth()
-	if cfg == nil {
 		return ""
 	}
 	v, err := userForRequestLog(*cfg, uid)
