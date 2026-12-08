@@ -444,6 +444,7 @@ func CheckModuleWith(
 
 	// --- Pass 3: infer each value decl ---
 	s := NewSubst()
+	s.linted = lintedEntityDefines(mod)
 	// Enable per-expression type recording so the shape lint
 	// (boundary-shape checks downstream of typecheck) can look up
 	// the inferred type of non-literal record values like

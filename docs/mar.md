@@ -536,7 +536,7 @@ tasks =
 
 The annotation can be left out. An entity's row type is the record its columns describe, each column giving the type it holds: `notes = Entity.define { name = "notes", columns = { id = Entity.serial, body = Entity.text Entity.notNull }, uniques = [] }` is an `Entity { id : Int, body : String }`, however the call is written (piped with `|>` or `<|`, inside a `let`, or given a spec or `columns` value declared elsewhere in the module). Reading a field that is not a column, `n.title` on a note, is then a type error, as it is under the annotation. An annotation that leaves the row open, `Entity a` or `Entity { r | id : Int, body : String }`, claims more than the columns give and is refused.
 
-Because the row comes from the columns, the module that defines an entity has to know them: an `Entity.define` whose `columns` stay unknown there (a function's parameter that nothing in the module passes a record, say) is refused, unless the entity's type declares its row as a record.
+Because the row comes from the columns, the module that defines an entity has to know them: an `Entity.define` whose `columns` stay unknown there (a function's parameter that nothing in the module passes a record, say) is refused, whatever row the entity's type declares.
 
 A column can be written once and named in several entities: `body = textColumn`, with `textColumn = Entity.text Entity.notNull` in this module or one it imports, is checked exactly like the builder written in place. A column built any other way, such as by a function call (`body = column True`), is refused by `mar check`, since nothing about it could be checked against the rows, the writes and the key lookups.
 

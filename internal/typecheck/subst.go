@@ -38,6 +38,11 @@ type Subst struct {
 	// instantiated, so its row can be tied to its columns (entity_row.go).
 	entityRows []*entityRowSite
 
+	// linted holds the references to `Entity.define` the shape lint reads
+	// an entity from (lintedEntityDefines); a closed row at any other is
+	// compared with its columns here.
+	linted map[ast.Expr]bool
+
 	// resolved memoises Apply per variable while ExtractExprTypes runs,
 	// and is nil at every other time. It is only sound there: nothing is
 	// bound between the first lookup and the last, so a variable's fully
