@@ -55,6 +55,9 @@ func Build(entry, distDir, target string) error {
 	if _, err := project.LoadManifestStructure(manifestDir); err != nil {
 		return err
 	}
+	if err := checkOutputDir(distDir); err != nil {
+		return err
+	}
 
 	projectDir, bc, err := loadAndRunForBuild(entry)
 	if err != nil {

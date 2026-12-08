@@ -172,6 +172,9 @@ func BuildIOS(entry, distDir, marVersion string) (IOSBuildResult, error) {
 		MarVersion:       marVersion,
 		EmbeddedProgram:  programJSON,
 	}
+	if err := checkOutputDir(distDir); err != nil {
+		return IOSBuildResult{}, err
+	}
 	out, err := iosbundle.Generate(spec, distDir)
 	if err != nil {
 		return IOSBuildResult{}, err
