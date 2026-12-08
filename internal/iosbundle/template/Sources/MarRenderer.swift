@@ -29,16 +29,21 @@ struct MarRenderer: View {
     /// `spacer` fill.
     @Environment(\.marHeightGiven) private var heightGiven
 
+    /// Whether the container this view sits in stretches a `width fill`
+    /// child across its width: what a button with `width fill` spans.
+    @Environment(\.marWidthGiven) private var widthGiven
+
     var body: some View {
-        // Universal layout pass: every view honors the `width fill`
-        // / `height fill` sizing attrs (the iOS mirror of the web's
-        // applyLayoutAttrs + .mar-w-fill / .mar-h-fill classes).
-        // Wrapped around the per-tag content so the attr composes
-        // with any tag, exactly like the web's shared createDOM tail.
+        // Universal layout pass: every view honors the `width` /
+        // `height` sizing attrs, fill, chars and lines (the iOS mirror
+        // of the web's applyLayoutAttrs + .mar-w-fill / .mar-h-fill
+        // classes). Wrapped around the per-tag content so the attr
+        // composes with any tag, exactly like the web's shared
+        // createDOM tail.
         #if DEBUG
-        content.modifier(MarFillSizing(view: view)).modifier(LayoutProbeBox(view: view))
+        content.modifier(MarViewSizing(view: view)).modifier(LayoutProbeBox(view: view))
         #else
-        content.modifier(MarFillSizing(view: view))
+        content.modifier(MarViewSizing(view: view))
         #endif
     }
 
@@ -73,9 +78,26 @@ struct MarRenderer: View {
             MarCanvasView(view: view, dispatch: dispatch)
 
         case "button":
-            Button(view.text) {
+            // A sized button is its box, chrome included, as the web's
+            // <button> takes the width and height itself: the label
+            // stretches over the axes the button has a box on, so the
+            // bordered chrome drawn around it fills the box, with the label
+            // in the middle, where the web's text-align puts it. A `fill`
+            // gives it a box only where the container gives that axis
+            // (marWidthGiven, marHeightGiven): in a section's row, a sheet
+            // or `centered` the web's <button> keeps its label's width.
+            let box = view.sizing.box(widthGiven: widthGiven, heightGiven: heightGiven)
+            Button {
                 if let msg = view.msg {
                     dispatch(msg)
+                }
+            } label: {
+                if box.width || box.height {
+                    Text(view.text)
+                        .frame(maxWidth: box.width ? .infinity : nil,
+                               maxHeight: box.height ? .infinity : nil)
+                } else {
+                    Text(view.text)
                 }
             }
             .buttonStyle(.bordered)
@@ -122,6 +144,7 @@ struct MarRenderer: View {
                     NavigationLink(value: NavEntry.link(href)) {
                         if let child {
                             MarRenderer(view: child, dispatch: dispatch)
+                                .environment(\.marWidthGiven, true)
                         }
                     }
                     .disabled(isDisabled(view))
@@ -129,6 +152,7 @@ struct MarRenderer: View {
                     Link(destination: url) {
                         if let child {
                             MarRenderer(view: child, dispatch: dispatch)
+                                .environment(\.marWidthGiven, true)
                         }
                     }
                     .disabled(isDisabled(view))
@@ -249,6 +273,7 @@ struct MarRenderer: View {
                 }
             }
             .environment(\.marHeightGiven, true)
+            .environment(\.marWidthGiven, true)
             .fixedSize(horizontal: false,
                        vertical: !ownHeightGiven && view.children.contains(where: fillsHeight))
 
@@ -278,6 +303,7 @@ struct MarRenderer: View {
                     }
                 }
                 .environment(\.marHeightGiven, ownHeightGiven)
+                .environment(\.marWidthGiven, true)
                 .frame(maxWidth: .infinity,
                        alignment: Alignment(horizontal: al, vertical: .center))
             } else {
@@ -288,6 +314,7 @@ struct MarRenderer: View {
                     }
                 }
                 .environment(\.marHeightGiven, ownHeightGiven)
+                .environment(\.marWidthGiven, true)
             }
 
         case "textField":
@@ -314,6 +341,9 @@ struct MarRenderer: View {
             // gives one, so in a column whose height comes from its
             // content it is as tall as its child. Its child is given
             // that same height: a `height fill` child takes all of it.
+            //
+            // The web's centering column leaves a <button> at its label's
+            // width, `width fill` or not (marWidthGiven).
             Group {
                 if let child = view.children.first {
                     MarRenderer(view: child, dispatch: dispatch)
@@ -321,6 +351,7 @@ struct MarRenderer: View {
                     EmptyView()
                 }
             }
+            .environment(\.marWidthGiven, false)
             .frame(maxWidth: .infinity, maxHeight: heightGiven ? .infinity : nil, alignment: .center)
 
         case "sheet":
@@ -381,9 +412,13 @@ struct MarRenderer: View {
     }
 
     /// Whether this stack has a height of its own to give its children:
-    /// it fills its height, and its container gives it one (ADR 0044).
+    /// it counts its lines, or it fills its height and its container gives
+    /// it one (ADR 0044).
     private var ownHeightGiven: Bool {
-        heightGiven && marFillsHeight(view)
+        if case .lines? = view.sizing.height {
+            return true
+        }
+        return heightGiven && marFillsHeight(view)
     }
 
     /// Whether a child stretches to the height its container gives it:
@@ -440,6 +475,26 @@ extension EnvironmentValues {
     }
 }
 
+/// Whether the container a view sits in stretches a `width fill` child
+/// across its width, as the web's rows and columns do: the page, a `vstack`,
+/// an `hstack`, a `navigationLink`, and the loose rows of a `form` or a
+/// `list` (their .mar-w-fill rules, or a column that stretches every
+/// child). The web lays out a section's rows and a sheet's children as
+/// blocks, and `centered` in a column that centers its child; a <button>
+/// there keeps its label's width, `width fill` or not, so they give none.
+/// The button reads it, since its chrome is what shows its width. The page
+/// gives one, which is why the default is true.
+private struct MarWidthGivenKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var marWidthGiven: Bool {
+        get { self[MarWidthGivenKey.self] }
+        set { self[MarWidthGivenKey.self] = newValue }
+    }
+}
+
 /// Whether a view carries `height fill`.
 func marFillsHeight(_ view: MarView) -> Bool {
     marFills(view, "height")
@@ -447,37 +502,78 @@ func marFillsHeight(_ view: MarView) -> Bool {
 
 /// Whether a view carries `fill` on the named axis ("width" / "height").
 private func marFills(_ view: MarView, _ name: String) -> Bool {
-    for a in view.attrs where a.name == name {
-        if case .record(let fields, _) = a.value,
-           case .string(let unit) = fields["__unit"] ?? .unit,
-           unit == "fill" {
-            return true
-        }
-    }
-    return false
+    let sizing = view.sizing
+    return name == "width" ? sizing.width == .fill : sizing.height == .fill
 }
 
-// MarFillSizing applies the universal `width fill` / `height fill`
-// sizing attrs (Size records with __unit == "fill") to any rendered
-// view, SwiftUI's .frame(maxWidth/maxHeight: .infinity), the iOS
-// mirror of the web's contextual .mar-w-fill / .mar-h-fill classes.
-// Alignment is leading/top so a filling text reads like a row cell
-// (web parity: a stretched child's text stays left-aligned, not
-// centered in its claimed space). chars / lines stay the inputs' own
-// concern (MarUITextField / MarUITextArea read them directly); fill
-// is the only Size unit that means something on arbitrary views.
+// MarViewSizing applies the universal `width` / `height` attrs
+// (MarView.sizing) to any rendered view: the iOS mirror of the web's
+// applyLayoutAttrs and its contextual .mar-w-fill / .mar-h-fill classes.
 //
-// `height fill` takes a height only where the container gives one
+// `fill` is SwiftUI's .frame(maxWidth/maxHeight: .infinity). Alignment is
+// leading/top so a filling text reads like a row cell (web parity: a
+// stretched child's text stays left-aligned, not centered in its claimed
+// space). `height fill` takes a height only where the container gives one
 // (marHeightGiven, ADR 0044). The frame is greedy wherever it is, so
 // elsewhere it would take the whole screen; there the view keeps its own
 // height, as in a CSS column whose height comes from its content.
-private struct MarFillSizing: ViewModifier {
+//
+// `width (chars N)` and `height (lines N)` give the view a box N "0"s of
+// its font wide and N of its lines tall, the web's `Nch` and `Nlh`, with
+// what it shows at the top left of the box: a cell of `text [ width
+// (chars 2) ]` is two digits wide whether it shows one character or none,
+// so the cells after it line up. The text in such a box wraps between words
+// at the box's width, and a word wider than the box stays whole and runs
+// past its right edge, as CSS lets it overflow. The inputs and the image
+// size themselves (MarView.sizesItself): a field's `chars` is
+// MarUITextField's own cap, a text area's `lines` its rows.
+private struct MarViewSizing: ViewModifier {
     let view: MarView
     @Environment(\.marHeightGiven) private var heightGiven
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        switch (marFills(view, "width"), heightGiven && marFills(view, "height")) {
+        let sizing = view.sizing
+        if let box = counted(sizing) {
+            // A `text` whose widest word is wider than the box is laid out
+            // as wide as that word, inside the box, so the word overruns
+            // the box's right edge instead of breaking between letters.
+            fill(content
+                    .frame(width: box.overrun, alignment: .topLeading)
+                    .frame(width: box.width, height: box.height, alignment: .topLeading),
+                 sizing)
+        } else {
+            fill(content, sizing)
+        }
+    }
+
+    /// The box `chars` and `lines` ask for, in points (nil on an axis they
+    /// do not size), and the width a `text` that overruns it is laid out
+    /// at. nil when the view counts neither, so a `fill` alone measures no
+    /// font.
+    private func counted(_ sizing: MarView.Sizing) -> (width: CGFloat?, height: CGFloat?, overrun: CGFloat?)? {
+        var chars: Int?
+        var lines: Int?
+        if case .chars(let n)? = sizing.width { chars = n }
+        if case .lines(let n)? = sizing.height { lines = n }
+        guard chars != nil || lines != nil else { return nil }
+        let font = marBodyFont(dynamicTypeSize)
+        let metrics = marFontMetrics(font)
+        let width = chars.map { CGFloat($0) * metrics.ch }
+        var overrun: CGFloat?
+        if let width, view.tag == "text" {
+            let widest = marUnbreakableRuns(view.text)
+                .map { ($0 as NSString).size(withAttributes: [.font: font]).width.rounded(.up) }
+                .max() ?? 0
+            if widest > width { overrun = widest }
+        }
+        return (width, lines.map { CGFloat($0) * metrics.lh }, overrun)
+    }
+
+    @ViewBuilder
+    private func fill<V: View>(_ content: V, _ sizing: MarView.Sizing) -> some View {
+        switch (sizing.width == .fill, heightGiven && sizing.height == .fill) {
         case (false, false):
             content
         case (true, false):
@@ -488,6 +584,22 @@ private struct MarFillSizing: ViewModifier {
             content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
+}
+
+/// CSS's `ch` and `lh` on the phone: the width of a "0" and the height of a
+/// line in `font`, the body font at the reader's text size. Every view that
+/// takes `width` / `height` draws its own text in the body font (title,
+/// subtitle and errorText, which have fonts of their own, take no attrs), as
+/// the web's views inherit the page's.
+private func marFontMetrics(_ font: UIFont) -> (ch: CGFloat, lh: CGFloat) {
+    let ch = ("0" as NSString).size(withAttributes: [.font: font]).width
+    return (ch, font.lineHeight)
+}
+
+/// The body font at the reader's text size.
+private func marBodyFont(_ size: DynamicTypeSize) -> UIFont {
+    let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(size))
+    return UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits)
 }
 
 // MARK: - Input kinds
@@ -624,6 +736,7 @@ private struct MarNavigationStack: View {
             }
         }
         .environment(\.marHeightGiven, true)
+        .environment(\.marWidthGiven, true)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .navigationTitle(titleString)
         .toolbar {
@@ -715,7 +828,9 @@ private struct MarUISection: View {
         }
         let onDeleteAttr = readOnDeleteAttr()
         // A row is as tall as what it shows, so nothing in it is given a
-        // height to fill (ADR 0044).
+        // height to fill (ADR 0044). Nor does it stretch a `width fill`
+        // button: the web lays a section's rows out as blocks, where a
+        // <button> keeps its label's width, `width fill` or not.
         Section(
             header: header.map { Text($0) },
             footer: footer.map { Text($0) }
@@ -723,6 +838,7 @@ private struct MarUISection: View {
             ForEach(identifiedRows) { row in
                 MarRenderer(view: row.child, dispatch: dispatch)
                     .environment(\.marHeightGiven, false)
+                    .environment(\.marWidthGiven, false)
             }
             // A closure rather than a method reference: `performMove` is
             // main-actor (it evaluates Mar) and .onMove takes a plain
@@ -831,7 +947,11 @@ private struct MarUIToggle: View {
     let dispatch: (MarValue) -> Void
 
     var body: some View {
+        // `disabled` greys the switch out and keeps it from flipping, so the
+        // binding below never dispatches: the web's disabled checkbox
+        // swallows the click and its change event the same way.
         Toggle(view.text, isOn: binding)
+            .disabled(isDisabled(view))
     }
 
     private var currentValue: Bool {
@@ -873,11 +993,14 @@ private struct MarUISheet: View {
             .frame(width: 0, height: 0)
             .sheet(isPresented: binding) {
                 // The sheet has the height the system gives it, whatever
-                // the trigger sits in (ADR 0044).
+                // the trigger sits in (ADR 0044). The web lays out its
+                // children as blocks, where a <button> keeps its label's
+                // width (marWidthGiven).
                 ForEach(0..<view.children.count, id: \.self) { i in
                     MarRenderer(view: view.children[i], dispatch: dispatch)
                 }
                 .environment(\.marHeightGiven, true)
+                .environment(\.marWidthGiven, false)
             }
     }
 
@@ -911,16 +1034,26 @@ private struct MarUISheet: View {
 ///
 /// "Is presented" is implicit in whether this view is mounted at all
 /// (the Mar program returns UI.confirm when active, UI.empty when not).
-/// The binding's getter returns true while we're mounted; its setter
-/// fires onCancel when SwiftUI flips it false (user tapped outside,
-/// swiped down, or hit a Cancel button that SwiftUI added on its own
-/// , though we provide our own explicit Cancel button via .cancel role).
+/// The binding's getter returns true while we're mounted.
+///
+/// Each action on the dialog sends one message, as on the web: the confirm
+/// button onConfirm, and the Cancel button, a tap outside or a swipe down
+/// onCancel. SwiftUI runs a button's action and then writes false to
+/// isPresented, the write it also makes when the dialog goes away with no
+/// button, so both report to `showing` (MarConfirmShowing), which sends the
+/// first answer of this showing and nothing after it.
 private struct MarUIConfirmDialog: View {
     let view: MarView
     let dispatch: (MarValue) -> Void
     @State private var isPresented: Bool = true
+    @State private var showing = MarConfirmShowing()
 
     var body: some View {
+        // The showing every closure below answers to, read here, while the
+        // dialog is in the view: read when a closure runs, after the program
+        // took the dialog away, the @State would hand back a fresh one.
+        let showing = showing
+        let dispatch = dispatch
         Color.clear
             .frame(width: 0, height: 0)
             .confirmationDialog(
@@ -928,27 +1061,33 @@ private struct MarUIConfirmDialog: View {
                 isPresented: Binding(
                     get: { isPresented },
                     set: { newValue in
-                        // SwiftUI flips this to false on dismissal
-                        // (Cancel button, outside tap, swipe down).
-                        // Fire onCancel: the parent's Model will
-                        // remove this view from the tree on the next
-                        // render, and the local @State will be
-                        // discarded along with it.
+                        // SwiftUI writes false whenever the dialog goes
+                        // away. A button tapped runs its action first, or
+                        // in the same turn: the dismissal answers a turn
+                        // later, so that button's answer is the one sent,
+                        // and onCancel goes out only when no button
+                        // answered (a tap outside, a swipe down).
                         if !newValue {
                             isPresented = false
-                            dispatchAttr("onCancel")
+                            let onCancel = attrValue(view, "onCancel")
+                            Task { @MainActor in
+                                marConfirmAnswer(showing, onCancel, dispatch)
+                            }
                         }
                     }
                 ),
                 titleVisibility: .visible
             ) {
                 Button(confirmLabel, role: destructive ? .destructive : nil) {
-                    dispatchAttr("onConfirm")
+                    marConfirmAnswer(showing, attrValue(view, "onConfirm"), dispatch)
                 }
                 Button("Cancel", role: .cancel) {
-                    dispatchAttr("onCancel")
+                    marConfirmAnswer(showing, attrValue(view, "onCancel"), dispatch)
                 }
             }
+            // The program took the dialog away: whatever SwiftUI reports
+            // while taking it down is not an answer.
+            .onDisappear { showing.withdraw() }
     }
 
     private var titleText: String {
@@ -969,14 +1108,15 @@ private struct MarUIConfirmDialog: View {
         }
         return false
     }
-    private func dispatchAttr(_ name: String) {
-        for a in view.attrs where a.name == name {
-            // The handler is whatever Msg the user passed (a constructor
-            // value, typically a no-arg Ctor like `DeleteConfirmed`).
-            // We pass it straight to dispatch.
-            dispatch(a.value)
-            return
-        }
+}
+
+/// Sends `msg`, the Msg the program passed to UI.confirm (typically a no-arg
+/// constructor like `DeleteConfirmed`), when it is the first answer of the
+/// dialog's showing.
+@MainActor
+private func marConfirmAnswer(_ showing: MarConfirmShowing, _ msg: MarValue?, _ dispatch: (MarValue) -> Void) {
+    if let msg, let first = showing.answer(msg) {
+        dispatch(first)
     }
 }
 
@@ -1122,6 +1262,9 @@ private struct MarUIPicker: View {
         .pickerStyle(.menu)
         .labelsHidden()
         .disabled(isDisabled(view))
+        // `width (chars N)` caps the picker's width, as the web's
+        // applySizing caps its select (MarUITextField's rule).
+        .frame(maxWidth: widthInPoints(view))
     }
 }
 
@@ -1159,6 +1302,9 @@ private struct MarUIDatePicker: View {
         .environment(\.timeZone, tz)
         .labelsHidden()
         .disabled(isDisabled(view))
+        // `width (chars N)` caps the field's width, as the web's
+        // applySizing caps its date input (MarUITextField's rule).
+        .frame(maxWidth: widthInPoints(view))
     }
 }
 
@@ -1200,7 +1346,7 @@ private struct MarUIImage: View {
         let declared = imageFrame(view)
         let cover = imagePresent(view, "contentModeCover")
         // `width fill` / `height fill` make the box take the room offered on
-        // that axis (MarFillSizing lays the wrapper out the way it
+        // that axis (MarViewSizing lays the wrapper out the way it
         // does for every view); a height only where the container gives one
         // (ADR 0044), since the room a stack offers while measuring is not
         // that.
@@ -1337,7 +1483,7 @@ func isDisabled(_ view: MarView) -> Bool {
 /// iOS 18: header, rows and text gone, rows at the default height, only the
 /// separators left. Measured on an iPhone 16 Pro (iOS 18.5) with a form of
 /// sections and loose rows: blank on every fresh install before this,
-/// drawn on every one after. Unwrapping the Section from MarFillSizing, or
+/// drawn on every one after. Unwrapping the Section from MarViewSizing, or
 /// giving its rows ids unique across sections, did not bring it back.
 private struct MarSectionedRows: View {
     let children: [MarView]
@@ -1348,9 +1494,12 @@ private struct MarSectionedRows: View {
             if group.isSection {
                 MarRenderer(view: children[group.id], dispatch: dispatch)
             } else {
+                // A loose row is a child of the form's own column on the
+                // web, which stretches a `width fill` child (marWidthGiven).
                 Section {
                     ForEach(group.indices, id: \.self) { i in
                         MarRenderer(view: children[i], dispatch: dispatch)
+                            .environment(\.marWidthGiven, true)
                     }
                 }
             }
@@ -1465,31 +1614,22 @@ func anySectionEditing(_ views: [MarView]) -> Bool {
 // pass it directly into .frame(maxWidth: ...) and get the default
 // fill behavior.
 func widthInPoints(_ view: MarView) -> CGFloat? {
-    for a in view.attrs where a.name == "width" {
-        if case .record(let fields, _) = a.value {
-            if case .string(let unit) = fields["__unit"] ?? .unit,
-               case .int(let amount) = fields["amount"] ?? .unit,
-               unit == "chars" {
-                // 11pt per char (SF body digit width) + 24pt for
-                // TextField's internal padding + cursor room.
-                return CGFloat(amount) * 11.0 + 24.0
-            }
-        }
+    // The first `width` decides, as readLengthAttr does on the web: after
+    // `width fill` a `width (chars N)` caps nothing.
+    guard let (unit, amount) = view.lengthAttr("width"), unit == "chars" else {
+        return nil
     }
-    return nil
+    // 11pt per char (SF body digit width) + 24pt for
+    // TextField's internal padding + cursor room.
+    return CGFloat(amount) * 11.0 + 24.0
 }
 
 // heightInLines reads a `height` attr and returns the lines amount.
 // Used by textArea to drive SwiftUI's TextEditor frame.
 func heightInLines(_ view: MarView) -> Int? {
-    for a in view.attrs where a.name == "height" {
-        if case .record(let fields, _) = a.value {
-            if case .string(let unit) = fields["__unit"] ?? .unit,
-               case .int(let amount) = fields["amount"] ?? .unit,
-               unit == "lines" {
-                return amount
-            }
-        }
+    // The first `height` decides, as on the web (readLengthAttr).
+    guard let (unit, amount) = view.lengthAttr("height"), unit == "lines" else {
+        return nil
     }
-    return nil
+    return amount
 }

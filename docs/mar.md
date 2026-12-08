@@ -167,6 +167,12 @@ travel with the build:
 - `mar build` copies the whole tree into `dist/` so they ship with the
   deployed bundle. Dotfiles (`.DS_Store`, `.env`, …) are skipped.
 - Reference them by absolute path, e.g. `image [ size (px 512) (px 512) ] { src = "/logo.png", alt = "…" }`.
+- Fetch a data file by the same path: `Http.get "/levels.json" GotLevels`
+  reads `public/levels.json` from the app's own server, in the browser and
+  in the iPhone app, which reads a path that starts with `/` on the server
+  it talks to. The request carries the session, as every request to the
+  app's own server does. Start the path with `/`: in the browser a path
+  without it is read from the folder of the page that asks.
 
 An image's `size` is a frame that keeps its place: the page lays it out
 before the file arrives, so nothing moves when the picture shows up. Give
@@ -269,6 +275,8 @@ That matters more than it would in a total language. Mar is pure, but an express
 There is no way to observe the difference through a value: the truth table is the ordinary one. The difference is only ever which programs run.
 
 A small numeric kit sits beside it, all bare and named as in Elm: `max`, `min` and `clamp` (which ride Comparable, so they order Char and String too), `abs` (Int or Decimal), and two remainders — `modBy` follows the divisor's sign, which is what wrapping an index wants, while `remainderBy` follows the dividend's and so stays in step with `//`. Both take the divisor first, so `modBy 8` is the wrapping function. Together with `always` and `linkTo` these are the whole bare-name surface of the language; everything else is qualified.
+
+The recursion budget is a number of nested calls: 512 in the browser and on the iPhone, about 11,900 on the server. Past it the program stops with "too much recursion". A client can run out of stack before the budget, on a function whose calls are large, such as one that wraps its recursive call in a record, a list and a tuple. The browser then stops with its own stack error. The iPhone app runs Mar on its main thread, whose stack is 1 MB, and stops with "too much recursion" when the stack it has left runs low: such a function stops there at about 250 calls, while a plain `1 + count (n - 1)` goes to 512.
 
 ### 3.2 Numbers
 
@@ -836,7 +844,11 @@ The building blocks: `navigationStack` / `navigationTitle`, `form` / `section`, 
 
 A `sheet { open, onDismiss, outlet }` shows its children in a panel over the page while `open` is true, and sends `onDismiss` when the reader closes it: a tap outside, Escape or Back on the web, a swipe down on the iPhone. Only the sheet on top closes. With one sheet open over another, Escape or Back closes the top one and leaves the one under it open, and a `confirm` over a sheet takes Escape first. A sheet on a page you have navigated away from does not answer them, and when a button in an open sheet navigates without closing it, Back returns to the page with the sheet still open. On the web the `outlet` names the history entry the open sheet adds, which is how Back closes it; that entry stays under a navigation from the sheet, so the next Back closes the sheet and Forward still goes where the button went.
 
-Sizes are `width` and `height`. A view with `height fill` takes the height its container gives it, and a container gives one only when its own height is not worked out from its content (ADR 0044). The page body, and a page with no navigation bar, are columns as tall as the screen: a child that fills takes what the other children leave, shared equally with any other child that fills, and what does not fill sits at the top. A `vstack` does the same once it has a height of its own, which is what `height fill` on the `vstack` gives it; a `vstack` whose height comes from its content has nothing left over, so a child that fills keeps its own height, and a `spacer` there takes none. In an `hstack` a child that fills is as tall as the row: the tallest child, or the row's own height when the row fills too. `centered` fills like a view with `width fill` and `height fill` and gives its child all of that height. A row of a `form` or a `list` is as tall as what it shows. Web and iOS follow the same rule.
+A `confirm` sends one message for each answer: `onConfirm` for its confirming button, and `onCancel` for Cancel, a tap outside, Escape on the web or a swipe down on the iPhone. A `confirm` the program takes away sends nothing.
+
+Sizes are `width` and `height`. A view with `height fill` takes the height its container gives it, and a container gives one only when its own height is not worked out from its content (ADR 0044). The page body, and a page with no navigation bar, are columns as tall as the screen: a child that fills takes what the other children leave, shared equally with any other child that fills, and what does not fill sits at the top. A `vstack` does the same once it has a height of its own, which `height fill` or `height (lines N)` on the `vstack` gives it; a `vstack` whose height comes from its content has nothing left over, so a child that fills keeps its own height, and a `spacer` there takes none. In an `hstack` a child that fills is as tall as the row: the tallest child, or the row's own height when it has one (`height fill` where its container gives a height, or `height (lines N)`). `centered` fills like a view with `width fill` and `height fill` and gives its child all of that height. A row of a `form` or a `list` is as tall as what it shows. Web and iOS follow the same rule.
+
+On any view, `width (chars N)` makes it as wide as N zeros of its text, `height (lines N)` as tall as N of its lines, and `width fill` as wide as its container offers. Text in a `chars` box wraps between words, and a word wider than the box stays whole and runs past its right edge. A button is its whole box, border included, with its label centered in it: `width (chars N)` sets that box anywhere, and `width fill` stretches it across a `vstack`, an `hstack`, the page and the loose rows of a `form` or a `list`. In a row of a `section`, in a `sheet` and in `centered` a button keeps its label's width, `width fill` or not. The fields, the pickers and the image size themselves: `width (chars N)` keeps a `textField`, a `picker` or a `datePicker` from growing wider than N characters, `height (lines N)` is how many lines a `textArea` starts with, and an image takes its `size`; `fill` lays them out like any other view. Web and iOS follow the same rule.
 
 ### 5.4 Navigation
 

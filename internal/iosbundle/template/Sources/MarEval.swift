@@ -28,11 +28,18 @@ enum Eval {
     /// The number is MEASURED, not mirrored from the Go runtime, because the
     /// two platforms are not comparable: Go grows a goroutine stack to a
     /// gigabyte and survives 100_000 Mar frames, while this interpreter runs
-    /// on an 8 MB thread stack. Built the way the template ships it
-    /// (-O -wmo), it completes 1000 nested Mar calls and segfaults by 2000.
-    /// 512 sits at half the known-good depth, which leaves room for frames
-    /// fatter than the probe's: a deeply nested expression uses more stack
-    /// per call than `1 + countDown (n - 1)` does.
+    /// on the main thread's stack. On an 8 MB stack (the Mac's, the
+    /// simulator's), built the way the template ships it (-O -wmo), it
+    /// completes 1000 nested Mar calls and segfaults by 2000. 512 sits at
+    /// half the known-good depth, which leaves room for frames fatter than
+    /// the probe's: a deeply nested expression uses more stack per call than
+    /// `1 + countDown (n - 1)` does.
+    ///
+    /// An iPhone app's main thread has 1 MB, which holds fewer than 512 of
+    /// the fatter frames, so the count is not the only limit: a call, and
+    /// every expression, is also refused when the stack the thread has left
+    /// is down to stackReserve (stackRunsOut). The count is the rule every
+    /// client shares; the stack is what this device has.
     ///
     /// The asymmetry is honest rather than unfortunate: a program that
     /// recurses 5000 deep does not work on a phone today either. This turns
@@ -55,14 +62,70 @@ enum Eval {
     /// isolated for real, which is what the annotation was pretending.
     static var callDepth = 0
 
+    /// Stack kept free below the deepest point evaluation may reach. Every
+    /// expression checks (eval) and so does every call, so between two
+    /// checks the stack grows by an evaluator frame (under 1 KB built
+    /// -O -wmo) and by what a builtin uses before it calls back into Mar or
+    /// returns. Measured on the core built -O -wmo, with the builtin run at
+    /// every depth of a recursion that goes down to the floor: the String,
+    /// List, sorting, Dict, Decimal, Date, Time and JSON.encode builtins and
+    /// `==` on a small record need under 2 KB of it, JSON.decode (through
+    /// JSONSerialization) under 6 KB. 64 KB is ten times the most measured,
+    /// for the paths the measurement did not reach and for the error path.
+    ///
+    /// It does not cover native code whose own recursion follows the depth
+    /// of a value (`==` and ordering on a nested value, the JSON of one, and
+    /// releasing one): a value nested deeply enough overflows the stack from
+    /// anywhere.
+    static let stackReserve: UInt = 64 * 1024
+
+    /// The lowest stack address evaluation may reach on `stackThread`: the
+    /// bottom of that thread's stack plus stackReserve. 0 until a call reads
+    /// it, which leaves an expression evaluated before any call unchecked;
+    /// that is never deep enough to matter.
+    private static var stackFloor: UInt = 0
+    private static var stackThread: pthread_t?
+
+    /// Where the current frame is on the stack. Every Apple platform's stack
+    /// grows down, so a lower address is a deeper frame.
+    @inline(__always)
+    private static func stackPosition() -> UInt {
+        var here: UInt8 = 0
+        return withUnsafeMutablePointer(to: &here) { UInt(bitPattern: $0) }
+    }
+
+    /// Whether the stack this thread has left is down to stackReserve. The
+    /// size is the thread's own (pthread_get_stacksize_np), not an assumed
+    /// one: 1 MB for an iPhone app's main thread, 8 MB on the Mac, whatever
+    /// `ulimit -s` gave a command-line process. Read once for each thread
+    /// evaluation runs on, which on the main actor is one.
+    @inline(never)
+    static func stackRunsOut() -> Bool {
+        let thread = pthread_self()
+        if stackThread != thread {
+            let top = UInt(bitPattern: pthread_get_stackaddr_np(thread))
+            let size = UInt(pthread_get_stacksize_np(thread))
+            stackFloor = top > size + stackReserve ? top - size + stackReserve : 0
+            stackThread = thread
+        }
+        return stackPosition() < stackFloor
+    }
+
+    /// The guard's error, for either limit. `callDepth` is how many calls are
+    /// nested when the next one is refused: maxCallDepth for the count, fewer
+    /// when the stack runs out first.
+    static func tooMuchRecursion() -> MarRuntimeError {
+        MarRuntimeError.message(
+            "too much recursion: more than \(callDepth) nested calls. "
+                + "A function is calling itself without reaching a base case")
+    }
+
     /// Enters one call frame. `body` is the closure body evaluation; the depth
     /// is restored however it returns, error included.
     @inline(__always)
     static func inCallFrame<T>(_ body: () throws -> T) throws -> T {
-        if callDepth >= maxCallDepth {
-            throw MarRuntimeError.message(
-                "too much recursion: more than \(maxCallDepth) nested calls. "
-                    + "A function is calling itself without reaching a base case")
+        if callDepth >= maxCallDepth || stackRunsOut() {
+            throw tooMuchRecursion()
         }
         callDepth += 1
         defer { callDepth -= 1 }
@@ -87,6 +150,13 @@ enum Eval {
     // grammar, and collapsing arms to lower it would hide which nodes exist.
     // swiftlint:disable:next cyclomatic_complexity
     static func eval(_ expr: Expr, _ env: Env) throws -> MarValue {
+        // Between two calls a function body can nest as deep as its source
+        // does (an `else if` chain, a `++` chain), so every node checks the
+        // stack, not only every call: the stack between two checks is then
+        // one frame of this function.
+        if stackPosition() < stackFloor {
+            throw tooMuchRecursion()
+        }
         switch expr {
         case .int(let n):       return .int(n)
         case .decimal(let value):

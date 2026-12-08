@@ -240,6 +240,90 @@ if args.count >= 3, args[1] == "--image-box" {
     exit(0)
 }
 
+// The layout size of views built by the real builtins (MarView.sizing, which
+// MarViewSizing and the button's label lay out): for each named value of the
+// program, a View, prints "name width height box", where width is "-",
+// "fill" or "chars N", height "-", "fill" or "lines N", and box the axes the
+// view has a box of its own on, with its container giving it a width and a
+// height and giving it neither, as "wh/w" ("-" for none).
+if args.count >= 4, args[1] == "--view-sizing" {
+    MainActor.assumeIsolated {
+        do {
+            let program = try MarJSONCodec.decodeProgram(try Data(contentsOf: URL(fileURLWithPath: args[2])))
+            let env = MarBuiltins.makeEnv()
+            for module in program.modules { try MarLoader.load(module: module, into: env) }
+            func axes(_ b: (width: Bool, height: Bool)) -> String {
+                let s = (b.width ? "w" : "") + (b.height ? "h" : "")
+                return s.isEmpty ? "-" : s
+            }
+            for name in args[3...] {
+                guard case .view(let view)? = env.lookup(name) else {
+                    print("\(name) not-a-view")
+                    continue
+                }
+                let sizing = view.sizing
+                let width: String
+                switch sizing.width {
+                case .fill?: width = "fill"
+                case .chars(let n)?: width = "chars \(n)"
+                case nil: width = "-"
+                }
+                let height: String
+                switch sizing.height {
+                case .fill?: height = "fill"
+                case .lines(let n)?: height = "lines \(n)"
+                case nil: height = "-"
+                }
+                print("\(name) \(width) \(height) "
+                      + axes(sizing.box(widthGiven: true, heightGiven: true)) + "/"
+                      + axes(sizing.box(widthGiven: false, heightGiven: false)))
+            }
+        } catch {
+            FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+            exit(1)
+        }
+    }
+    exit(0)
+}
+
+// The runs of each argument a line cannot break inside (marUnbreakableRuns),
+// which a text sized in `chars` keeps whole: one line per argument, the runs
+// joined by "|".
+if args.count >= 2, args[1] == "--unbreakable-runs" {
+    for text in args[2...] {
+        print(marUnbreakableRuns(text).joined(separator: "|"))
+    }
+    exit(0)
+}
+
+// A UI.confirm dialog's showings (MarConfirmShowing): each argument is one
+// showing, a comma-separated list of what SwiftUI reports, in order:
+// "confirm" and "cancel" are its buttons' actions, "dismiss" the answer the
+// isPresented write makes a turn later, "withdraw" the program taking the
+// dialog away. Prints the messages sent, comma-separated, or "-".
+if args.count >= 3, args[1] == "--confirm" {
+    MainActor.assumeIsolated {
+        for text in args[2...] {
+            let showing = MarConfirmShowing()
+            var sent: [String] = []
+            for event in text.split(separator: ",") {
+                var msg: MarValue?
+                switch event {
+                case "confirm": msg = showing.answer(.ctor(tag: "Confirmed", args: []))
+                case "cancel", "dismiss": msg = showing.answer(.ctor(tag: "Cancelled", args: []))
+                case "withdraw": showing.withdraw()
+                default:
+                    print("\(text) unknown-event \(event)")
+                    exit(2)
+                }
+                if case .ctor(let tag, _)? = msg { sent.append(tag) }
+            }
+            print("\(text) \(sent.isEmpty ? "-" : sent.joined(separator: ","))")
+        }
+    }
+    exit(0)
+}
+
 // Sixth mode: the REQUEST a Service.call sends, built by the phone's own
 // buildServiceRequest from a value in a program. The server's guard is what
 // has to accept these bytes, so the test hands them to the server.

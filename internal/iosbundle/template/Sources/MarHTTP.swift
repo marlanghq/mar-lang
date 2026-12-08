@@ -135,13 +135,19 @@ enum MarHTTP {
         forgetSessionCookies()
     }
 
-    /// Generic HTTP fire (used by Http.get / Http.post). `url` is treated
-    /// as absolute; the caller is responsible for concatenation. `body` is
-    /// sent as-is (already JSON-encoded by caller); when nil the request
-    /// goes out without a body.
+    /// Generic HTTP fire (used by Http.get / Http.post). `url` is resolved
+    /// relative to the app's server, as the browser resolves it relative
+    /// to the page: an absolute URL stays as written, a root-relative one
+    /// ("/levels.json", a file in public/) goes to the server, and a
+    /// scheme-relative one ("//host/x") to that host. Read bare, a relative
+    /// URL has no scheme and no host, and URLSession refuses it. The session
+    /// goes with the request when it lands on the server's origin, which a
+    /// root-relative URL always does (attachBearer). `body` is sent as-is
+    /// (already JSON-encoded by caller); when nil the request goes out
+    /// without a body.
     @MainActor
     static func fire(method: String, url: String, body: String?, toMsg: MarValue, reply: @escaping MarReply) {
-        guard let u = URL(string: url) else {
+        guard let u = MarDispatcher.shared.resolve(path: url) else {
             dispatchErr(toMsg, message: "invalid URL: \(url)", reply: reply)
             return
         }

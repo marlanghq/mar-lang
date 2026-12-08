@@ -193,6 +193,135 @@ struct MarView {
     }
 }
 
+extension MarView {
+    /// What a view's `width` and `height` attrs ask for, read by the web's
+    /// rule (applyLayoutAttrs and readLengthAttr in runtime.js): the first
+    /// attr of each name decides. `fill` takes the room the container offers
+    /// on that axis; `chars N` makes the view N times as wide as a "0" of
+    /// its font and `lines N` N lines of its font tall, CSS's `ch` and `lh`.
+    /// A negative count is no size, as CSS drops a negative width.
+    struct Sizing: Equatable {
+        enum Width: Equatable { case fill, chars(Int) }
+        enum Height: Equatable { case fill, lines(Int) }
+        var width: Width?
+        var height: Height?
+
+        /// The axes on which the view has a box of its own to fill: one it
+        /// counts (`chars`, `lines`), or one it fills where its container
+        /// gives that axis (`widthGiven`, `heightGiven`; ADR 0044 for the
+        /// height). A view whose chrome is drawn around its content, a
+        /// button, stretches that content over these axes, so the chrome is
+        /// as large as the box, as the web's <button> is.
+        func box(widthGiven: Bool, heightGiven: Bool) -> (width: Bool, height: Bool) {
+            let width: Bool
+            switch self.width {
+            case .chars?: width = true
+            case .fill?: width = widthGiven
+            case nil: width = false
+            }
+            let height: Bool
+            switch self.height {
+            case .lines?: height = true
+            case .fill?: height = heightGiven
+            case nil: height = false
+            }
+            return (width, height)
+        }
+    }
+
+    /// The views that size themselves, which the web's applyLayoutAttrs
+    /// leaves to their own pipelines: a field's or a picker's `chars` is a
+    /// cap on its width and a text area's `lines` its rows (applySizing),
+    /// and an image takes its `size` (ADR 0043). On them only `fill` is a
+    /// layout size.
+    static let sizesItself: Set<String> = ["image", "textField", "textArea", "picker", "datePicker"]
+
+    /// The view's layout size, by the rule above.
+    var sizing: Sizing {
+        var sizing = Sizing()
+        if let (unit, amount) = lengthAttr("width") {
+            switch unit {
+            case "fill": sizing.width = .fill
+            case "chars" where amount >= 0 && !MarView.sizesItself.contains(tag): sizing.width = .chars(amount)
+            default: break
+            }
+        }
+        if let (unit, amount) = lengthAttr("height") {
+            switch unit {
+            case "fill": sizing.height = .fill
+            case "lines" where amount >= 0 && !MarView.sizesItself.contains(tag): sizing.height = .lines(amount)
+            default: break
+            }
+        }
+        return sizing
+    }
+
+    /// The unit and amount of the first attr named `name`, nil when there is
+    /// none or it is not a size: what readLengthAttr reads on the web, for
+    /// the layout here and for the inputs' own sizing.
+    func lengthAttr(_ name: String) -> (String, Int)? {
+        guard let attr = attrs.first(where: { $0.name == name }),
+              case .record(let fields, _) = attr.value,
+              case .string(let unit)? = fields["__unit"],
+              case .int(let amount)? = fields["amount"] else {
+            return nil
+        }
+        return (unit, amount)
+    }
+}
+
+/// The runs of `text` a line cannot break inside, in order: the text between
+/// two line-break opportunities (Unicode's line-breaking rules, which the
+/// browser's and the phone's text layout both follow), each without the
+/// spaces that end it, since those hang past the end of a line. CSS lays a
+/// box's text out at the box's width and lets a run wider than the box
+/// overflow it whole, where SwiftUI's Text would break it between letters;
+/// MarViewSizing measures these to do as CSS does.
+func marUnbreakableRuns(_ text: String) -> [String] {
+    let string = text as NSString
+    let tokenizer = CFStringTokenizerCreate(
+        nil, string as CFString, CFRangeMake(0, string.length), kCFStringTokenizerUnitLineBreak, nil)
+    var runs: [String] = []
+    while CFStringTokenizerAdvanceToNextToken(tokenizer) != [] {
+        let range = CFStringTokenizerGetCurrentTokenRange(tokenizer)
+        var run = string.substring(with: NSRange(location: range.location, length: range.length))
+        while let last = run.last, last.isWhitespace {
+            run.removeLast()
+        }
+        runs.append(run)
+    }
+    return runs
+}
+
+/// One showing of a UI.confirm dialog, and the one message it sends. On the
+/// web each action on the dialog sends exactly one message: the confirm
+/// button onConfirm, and the cancel button, a tap outside and Escape onCancel
+/// (attachConfirmDialogDispatchers and onOverlayEscape in runtime.js).
+/// SwiftUI reports a tap on a dialog button twice: it runs the button's
+/// action, and it writes false to the dialog's isPresented, as it does when
+/// the dialog goes away without a button (a tap outside, a swipe down). The
+/// renderer hands both to `answer`, the dismissal after the button, and the
+/// first answer of the showing is the one that is sent.
+@MainActor
+final class MarConfirmShowing {
+    private var settled = false
+
+    /// The message to send for an answer, or nil when this showing has
+    /// already been answered or the program has taken the dialog away.
+    func answer(_ msg: MarValue) -> MarValue? {
+        guard !settled else { return nil }
+        settled = true
+        return msg
+    }
+
+    /// The program took the dialog out of its view: nothing the dialog
+    /// reports afterwards is sent, as a dialog the web takes off the page
+    /// sends nothing.
+    func withdraw() {
+        settled = true
+    }
+}
+
 // MARK: - Effects
 
 /// An Effect is a thunk that may have side-effects (HTTP, DB, etc.)

@@ -30,6 +30,10 @@ import (
 //     on the same port) carry no Authorization header. The browser sends its
 //     cookie same-origin only, and the server accepts a Bearer from anyone,
 //     so a Bearer sent to another origin hands that origin the session.
+//   - Http.get / Http.post with a root-relative URL ("/levels.json", a file
+//     in public/) go to the app's server, with the session, as the browser
+//     resolves them relative to the page; a scheme-relative one ("//host/x")
+//     goes to that host, and is another origin when the host is.
 //   - Service.call keeps to the app's server for every value of a path param
 //     (parityfixture.ServicePathCases, which the browser is held to as well).
 //   - Sign-in stores no cookie, and a cookie in the shared jar is not sent,
@@ -163,6 +167,21 @@ postOtherPort =
 getOtherHost : Cmd Msg
 getOtherHost =
     Http.get "http://` + aliasHost + `/other-name" said
+
+
+getRootRelative : Cmd Msg
+getRootRelative =
+    Http.get "/levels.json" said
+
+
+postRootRelative : Cmd Msg
+postRootRelative =
+    Http.post "/levels.json" "{}" said
+
+
+getSchemeRelative : Cmd Msg
+getSchemeRelative =
+    Http.get "//` + aliasHost + `/scheme-relative" said
 `
 	mod, err := parser.Parse(src)
 	if err != nil {
@@ -199,6 +218,7 @@ getOtherHost =
 		// carry it, to the app's server and to the other servers alike.
 		"old-cookie",
 		"Main.getOwn", "Main.getOtherPort", "Main.postOtherPort", "Main.getOtherHost",
+		"Main.getRootRelative", "Main.postRootRelative", "Main.getSchemeRelative",
 	}
 	for i := range parityfixture.ServicePathCases {
 		steps = append(steps, "Main."+parityfixture.ServicePathCall(i))
@@ -238,6 +258,9 @@ getOtherHost =
 		"Main.getOtherPort: Ok \"ok\"",
 		"Main.postOtherPort: Ok \"ok\"",
 		"Main.getOtherHost: Ok \"ok\"",
+		"Main.getRootRelative: Ok \"ok\"",
+		"Main.postRootRelative: Ok \"ok\"",
+		"Main.getSchemeRelative: Ok \"ok\"",
 	}
 	for i, c := range parityfixture.ServicePathCases {
 		if c.Refused != "" {
@@ -279,6 +302,27 @@ getOtherHost =
 	}
 	if s, ok := sawPath["/own"]; !ok || s.Auth != "Bearer "+token {
 		t.Errorf("Http.get to the app's own server should carry the session, got %+v", s)
+	}
+	var relative, schemeRelative []seen
+	for _, s := range got {
+		switch s.URI {
+		case "/levels.json":
+			relative = append(relative, s)
+		case "/scheme-relative":
+			schemeRelative = append(schemeRelative, s)
+		}
+	}
+	if len(relative) != 2 || relative[0].Method != "GET" || relative[1].Method != "POST" {
+		t.Errorf("Http.get and Http.post to /levels.json should reach the app's server once each, it saw %+v", relative)
+	}
+	for _, s := range relative {
+		if s.Host != appHost || s.Auth != "Bearer "+token {
+			t.Errorf("%s /levels.json should go to the app's server with the session, got %+v", s.Method, s)
+		}
+	}
+	if len(schemeRelative) != 1 || schemeRelative[0].Host != aliasHost || schemeRelative[0].Auth != "" {
+		t.Errorf("Http.get //%s/scheme-relative should reach %s once, without the session, got %+v",
+			aliasHost, aliasHost, schemeRelative)
 	}
 	for _, from := range []string{otherHost, aliasHost} {
 		found := false
