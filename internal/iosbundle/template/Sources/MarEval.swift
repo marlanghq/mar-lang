@@ -317,15 +317,7 @@ enum Eval {
             return try eval(elseE, env)
 
         case .letExpr(let bindings, let body):
-            var cur = env
-            for b in bindings {
-                let v = try eval(b.body, cur)
-                var bag: [EnvBinding] = []
-                if matchInto(b.pattern, v, &bag), !bag.isEmpty {
-                    cur = Env(parent: cur, adopting: bag)
-                }
-            }
-            return try eval(body, cur)
+            return try eval(body, try letScope(bindings, env))
 
         case .tuple(let xs):
             return .tuple(try xs.map { try eval($0, env) })
@@ -392,6 +384,120 @@ enum Eval {
         }
     }
 
+    /// The scope a `let` body runs in: each binding evaluated in order, in the
+    /// scope the ones before it made.
+    private static func letScope(_ bindings: [LetBinding], _ env: Env) throws -> Env {
+        var cur = env
+        for b in bindings {
+            let v = try eval(b.body, cur)
+            var bag: [EnvBinding] = []
+            if matchInto(b.pattern, v, &bag), !bag.isEmpty {
+                cur = Env(parent: cur, adopting: bag)
+            }
+        }
+        return cur
+    }
+
+    /// What a function body evaluates to: its value, or, for a call the body
+    /// makes to its own function in tail position with every argument that
+    /// function takes, every parameter's value for the next round.
+    enum BodyStep {
+        case value(MarValue)
+        case again([MarValue])
+    }
+
+    /// Evaluates the body of `selfFn`, or a part of it in tail position: the
+    /// body itself, a branch of an `if` or a `case` there, the body of a `let`
+    /// there. A call there that `selfFn` makes to itself, with every argument
+    /// it takes, does not run: it comes back as `.again`, and runBody binds
+    /// the new arguments and evaluates the body again. So a function that
+    /// recurses only in tail position runs in constant stack and never
+    /// reaches maxCallDepth, as in Elm, which turns the same calls into a
+    /// loop. Like Elm, only a call to the function itself: a tail call to
+    /// another function is an ordinary call. Same rule as evalTail in
+    /// internal/runtime/eval.go and callsItself in runtime.js.
+    ///
+    /// Everything else evaluates as `eval` would.
+    static func evalBody(_ expr: Expr, _ env: Env, _ selfFn: MarFn) throws -> BodyStep {
+        if stackPosition() < stackFloor {
+            throw tooMuchRecursion()
+        }
+        switch expr {
+        case .ifExpr(let cond, let thenE, let elseE):
+            if case .bool(true) = try eval(cond, env) {
+                return try evalBody(thenE, env, selfFn)
+            }
+            return try evalBody(elseE, env, selfFn)
+
+        case .letExpr(let bindings, let body):
+            return try evalBody(body, try letScope(bindings, env), selfFn)
+
+        case .caseExpr(let subject, let branches):
+            let subj = try eval(subject, env)
+            for br in branches {
+                var bag: [EnvBinding] = []
+                if matchInto(br.pattern, subj, &bag) {
+                    return try evalBody(br.body, bag.isEmpty ? env : Env(parent: env, adopting: bag), selfFn)
+                }
+            }
+            throw MarRuntimeError.noMatch
+
+        case .app:
+            // Same order as eval's: the function, then the arguments left to
+            // right.
+            var spine: [Expr] = []
+            spine.reserveCapacity(8)
+            var head = expr
+            while case .app(let f, let a) = head {
+                spine.append(a)
+                head = f
+            }
+            let fv = try eval(head, env)
+            var args: [MarValue] = []
+            args.reserveCapacity(spine.count)
+            for e in spine.reversed() { args.append(try eval(e, env)) }
+            if case .fn(let f) = fv, f === selfFn, f.applied.count + args.count == f.arity {
+                return .again(f.applied + args)
+            }
+            return .value(args.count == 1 ? try apply(fv, args[0]) : try applyMany(fv, args))
+
+        default:
+            return .value(try eval(expr, env))
+        }
+    }
+
+    /// How many times in a row a function may call itself in tail position.
+    /// Those calls spend no stack, so maxCallDepth never sees them, and
+    /// without a count a loop that never reaches its base case would freeze
+    /// the app. Elm has no such count. The same number as MaxTailRounds on the
+    /// server and MAX_TAIL_ROUNDS in the browser.
+    static let maxTailRounds = 1_000_000
+
+    /// Runs a closure's body from its first frame, going around again for
+    /// every call it makes to itself in tail position (evalBody).
+    @inline(__always)
+    private static func runBody(_ f: MarFn, _ params: [String], _ body: Expr, _ fnEnv: Env, _ first: Env) throws -> MarValue {
+        var frame = first
+        var rounds = 0
+        while true {
+            switch try evalBody(body, frame, f) {
+            case .value(let v):
+                return v
+            case .again(let args):
+                rounds += 1
+                if rounds > maxTailRounds {
+                    throw MarRuntimeError.message(
+                        "too much recursion: a function called itself in tail position more than "
+                            + "\(maxTailRounds) times in a row, without reaching a base case")
+                }
+                var bound: [EnvBinding] = []
+                bound.reserveCapacity(args.count)
+                for (p, v) in zip(params, args) { bound.append(EnvBinding(name: p, value: v)) }
+                frame = Env(parent: fnEnv, adopting: bound)
+            }
+        }
+    }
+
     /// Looks a name up either by `Module.name` (qualified) or, if that
     /// fails, by the bare name. Mirrors how the JS interpreter falls
     /// back so `import UI exposing (form)` works AND fully
@@ -423,7 +529,7 @@ enum Eval {
             for (p, v) in zip(params, f.applied) { bound.append(EnvBinding(name: p, value: v)) }
             bound.append(EnvBinding(name: params[f.applied.count], value: arg))
             let frame = Env(parent: fnEnv, adopting: bound)
-            return try inCallFrame { try eval(body, frame) }
+            return try inCallFrame { try runBody(f, params, body, fnEnv, frame) }
         }
         return try applyMany(fn, [arg])
     }
@@ -473,7 +579,7 @@ enum Eval {
                         j += 1
                     }
                     let frame = Env(parent: fnEnv, adopting: bound)
-                    fv = try inCallFrame { try eval(body, frame) }
+                    fv = try inCallFrame { try runBody(f, params, body, fnEnv, frame) }
                 }
                 i += need
             } else {

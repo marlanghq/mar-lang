@@ -1759,6 +1759,17 @@
       ' nested calls. A function is calling itself without reaching a base case');
   }
 
+  // How many times in a row a function may call itself in tail position (see
+  // callsItself). Those calls spend no stack, so MAX_CALL_DEPTH never sees
+  // them, and without a count a loop that never reaches its base case would
+  // freeze the tab. Elm has no such count. The same number as MaxTailRounds
+  // on the server and maxTailRounds on the phone.
+  const MAX_TAIL_ROUNDS = 1000000;
+  function tooManyRounds() {
+    return new Error('too much recursion: a function called itself in tail position more than ' +
+      MAX_TAIL_ROUNDS + ' times in a row, without reaching a base case');
+  }
+
   // apply hands a function value ONE more argument: a partial application
   // until the function has every argument it takes, then the call.
   //
@@ -1791,10 +1802,37 @@
     // start partway to the limit.
     callDepth++;
     try {
-      return evalExpr(fn.body, env);
+      let r = evalExpr(fn.body, env, fn);
+      for (let rounds = 1; r.k === 'Tail'; rounds++) {
+        if (rounds > MAX_TAIL_ROUNDS) throw tooManyRounds();
+        r = evalExpr(fn.body, bindParams(fn, r.args), fn);
+      }
+      return r;
     } finally {
       callDepth--;
     }
+  }
+
+  // A function body is evaluated with the function itself as evalExpr's
+  // `self`. A call the body makes to that same function in tail position (the
+  // body itself, a branch of an `if` or a `case` there, the body of a `let`
+  // there), with every argument it takes, does not run: it comes back as
+  // {k: 'Tail', args}, every parameter's value for the next round, and the
+  // loop where the body was entered binds them and evaluates the body again.
+  // So a function that recurses only in tail position runs in constant stack
+  // and never reaches MAX_CALL_DEPTH, as in Elm, which turns the same calls
+  // into a loop. Like Elm, only a call to the function itself: a tail call to
+  // another function is an ordinary call. Same rule as evalTail in
+  // internal/runtime/eval.go and Eval.evalBody in MarEval.swift.
+  function callsItself(fn, self, n) {
+    return fn.k === 'Fn' && !fn.native && fn.body === self.body && fn.env === self.env &&
+      fn.applied.length + n === fn.arity;
+  }
+
+  function bindParams(fn, args) {
+    let env = fn.env;
+    for (let i = 0; i < fn.params.length; i++) env = envBind(env, fn.params[i], args[i]);
+    return env;
   }
 
   // A fresh array: the arguments a partial application holds are never
@@ -1819,10 +1857,15 @@
   // evaluated (a function that returns a function is called, and then the
   // rest go to what it returned). A partial application has no effect to
   // reorder, so only the call points matter, and they are where they were.
-  function evalApp(e, env) {
+  function evalApp(e, env, self) {
     const args = e._args || appSpine(e);
     let fn = evalExpr(e._head, env);
     const n = args.length;
+    if (self !== undefined && callsItself(fn, self, n)) {
+      const next = fn.applied.slice();
+      for (let j = 0; j < n; j++) next.push(evalExpr(args[j], env));
+      return { k: 'Tail', args: next };
+    }
     let i = 0;
     while (i < n) {
       const arg = evalExpr(args[i++], env);
@@ -1841,8 +1884,13 @@
       for (let p = 0; p < fn.params.length; p++) fenv = envBind(fenv, fn.params[p], applied[p]);
       if (callDepth >= MAX_CALL_DEPTH) throw tooMuchRecursion();
       callDepth++;
+      const callee = fn;
       try {
-        fn = evalExpr(fn.body, fenv);
+        fn = evalExpr(callee.body, fenv, callee);
+        for (let rounds = 1; fn.k === 'Tail'; rounds++) {
+          if (rounds > MAX_TAIL_ROUNDS) throw tooManyRounds();
+          fn = evalExpr(callee.body, bindParams(callee, fn.args), callee);
+        }
       } finally {
         callDepth--;
       }
@@ -1906,7 +1954,12 @@
     if (callDepth >= MAX_CALL_DEPTH) throw tooMuchRecursion();
     callDepth++;
     try {
-      return evalExpr(fn.body, env);
+      let r = evalExpr(fn.body, env, fn);
+      for (let rounds = 1; r.k === 'Tail'; rounds++) {
+        if (rounds > MAX_TAIL_ROUNDS) throw tooManyRounds();
+        r = evalExpr(fn.body, bindParams(fn, r.args), fn);
+      }
+      return r;
     } finally {
       callDepth--;
     }
@@ -2373,7 +2426,9 @@
     });
   }
 
-  function evalExpr(e, env) {
+  // `self` is set only where a function body is entered, and only passed on
+  // into tail positions: see callsItself.
+  function evalExpr(e, env, self) {
     switch (e.kind) {
       case 'EInt':    return VInt(e.value);
       // coef ships as a string (34 digits overflow Number): see the
@@ -2454,14 +2509,15 @@
         throw new Error('negate: unsupported type');
       }
       case 'EApp': {
-        // One argument: the original three lines, frame for frame. Only a
-        // call written with several arguments (`f a b`) goes through evalApp.
-        if (e.fn.kind !== 'EApp') {
+        // One argument: three lines, frame for frame. A call written with
+        // several arguments (`f a b`), or one in a function body's tail
+        // position, goes through evalApp.
+        if (e.fn.kind !== 'EApp' && self === undefined) {
           const fn = evalExpr(e.fn, env);
           const arg = evalExpr(e.arg, env);
           return apply(fn, arg);
         }
-        return evalApp(e, env);
+        return evalApp(e, env, self);
       }
       case 'EBinop': {
         // The operator's implementation, from BINOPS (cached on the node: it
@@ -2503,7 +2559,7 @@
       }
       case 'EIf': {
         const c = evalExpr(e.cond, env);
-        return c.b ? evalExpr(e.then, env) : evalExpr(e.else, env);
+        return c.b ? evalExpr(e.then, env, self) : evalExpr(e.else, env, self);
       }
       case 'ELet': {
         let cur = env;
@@ -2512,7 +2568,7 @@
           const next = matchInto(b.pattern, val, cur);
           if (next !== null) cur = next;
         }
-        return evalExpr(e.body, cur);
+        return evalExpr(e.body, cur, self);
       }
       case 'ETuple':
         return VTuple(e.members.map(m => evalExpr(m, env)));
@@ -2557,7 +2613,7 @@
         const subj = evalExpr(e.subject, env);
         for (const br of e.branches) {
           const frame = matchInto(br.pattern, subj, env);
-          if (frame !== null) return evalExpr(br.body, frame);
+          if (frame !== null) return evalExpr(br.body, frame, self);
         }
         // Include the subject's shape in the error so the
         // browser console points at WHICH case match exploded.

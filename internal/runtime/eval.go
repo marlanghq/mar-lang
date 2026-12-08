@@ -142,7 +142,7 @@ func evalAt(e ast.Expr, env *Env, depth int) (Value, error) {
 		return v, nil
 
 	case *ast.EApp:
-		return evalApp(n, env, depth)
+		return evalApp(n, env, depth, nil)
 
 	case *ast.EBinop:
 		return evalBinop(n, env, depth)
@@ -181,35 +181,18 @@ func evalAt(e ast.Expr, env *Env, depth int) (Value, error) {
 		}, nil
 
 	case *ast.EIf:
-		c, err := evalAt(n.Cond, env, depth)
+		branch, err := ifBranch(n, env, depth)
 		if err != nil {
 			return nil, err
 		}
-		b, ok := c.(VBool)
-		if !ok {
-			return nil, internalErrorf(n.Cond.Position(), "the condition of an `if` evaluated to something that is not a Bool")
-		}
-		if b.V {
-			return evalAt(n.Then, env, depth)
-		}
-		return evalAt(n.Else, env, depth)
+		return evalAt(branch, env, depth)
 
 	case *ast.ELet:
-		cur := env
-		for i := range n.Bindings {
-			b := &n.Bindings[i]
-			val, err := evalAt(b.RuntimeBody(), cur, depth)
-			if err != nil {
-				return nil, err
-			}
-			// The type checker rejects refutable patterns in `let`, so a
-			// failed match means the bound value has the wrong shape: leave
-			// env unchanged rather than crash.
-			if next, ok := matchInto(b.Pattern, val, cur); ok {
-				cur = next
-			}
+		scope, err := letScope(n, env, depth)
+		if err != nil {
+			return nil, err
 		}
-		return evalAt(n.Body, cur, depth)
+		return evalAt(n.Body, scope, depth)
 
 	case *ast.ETuple:
 		members := make([]Value, len(n.Members))
@@ -303,20 +286,147 @@ func evalAt(e ast.Expr, env *Env, depth int) (Value, error) {
 		}, nil
 
 	case *ast.ECase:
-		subject, err := evalAt(n.Subject, env, depth)
+		body, scope, err := caseBranch(n, env, depth)
 		if err != nil {
 			return nil, err
 		}
-		for _, branch := range n.Branches {
-			if branchEnv, ok := matchInto(branch.Pattern, subject, env); ok {
-				return evalAt(branch.Body, branchEnv, depth)
-			}
-		}
-		return nil, errorf(n.Pos, "no case branch matched")
+		return evalAt(body, scope, depth)
 
 	default:
 		return nil, internalErrorf(e.Position(), "the evaluator has no case for %T", e)
 	}
+}
+
+// ifBranch evaluates an `if`'s condition and says which branch runs.
+func ifBranch(n *ast.EIf, env *Env, depth int) (ast.Expr, error) {
+	c, err := evalAt(n.Cond, env, depth)
+	if err != nil {
+		return nil, err
+	}
+	b, ok := c.(VBool)
+	if !ok {
+		return nil, internalErrorf(n.Cond.Position(), "the condition of an `if` evaluated to something that is not a Bool")
+	}
+	if b.V {
+		return n.Then, nil
+	}
+	return n.Else, nil
+}
+
+// letScope evaluates a `let`'s bindings, in order, and returns the scope its
+// body runs in.
+func letScope(n *ast.ELet, env *Env, depth int) (*Env, error) {
+	cur := env
+	for i := range n.Bindings {
+		b := &n.Bindings[i]
+		val, err := evalAt(b.RuntimeBody(), cur, depth)
+		if err != nil {
+			return nil, err
+		}
+		// The type checker rejects refutable patterns in `let`, so a
+		// failed match means the bound value has the wrong shape: leave
+		// env unchanged rather than crash.
+		if next, ok := matchInto(b.Pattern, val, cur); ok {
+			cur = next
+		}
+	}
+	return cur, nil
+}
+
+// caseBranch evaluates a `case`'s subject and returns the body of the first
+// branch whose pattern matches it, with the scope that match made.
+func caseBranch(n *ast.ECase, env *Env, depth int) (ast.Expr, *Env, error) {
+	subject, err := evalAt(n.Subject, env, depth)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, branch := range n.Branches {
+		if branchEnv, ok := matchInto(branch.Pattern, subject, env); ok {
+			return branch.Body, branchEnv, nil
+		}
+	}
+	return nil, nil, errorf(n.Pos, "no case branch matched")
+}
+
+// evalTail evaluates the body of the closure self, or a part of that body in
+// tail position: the body itself, a branch of an `if` or a `case` there, the
+// body of a `let` there. A call there that self makes to itself, with every
+// argument it takes, does not run: it comes back as a tailCall, and
+// callClosure binds the new arguments and evaluates the body again. So a
+// function that recurses only in tail position runs in constant stack, as it
+// does in Elm, which turns the same calls into a loop. Like Elm, only a call
+// to the function itself: a tail call to another function is an ordinary call.
+//
+// Everything else evaluates as evalAt would, with the same depth accounting.
+func evalTail(e ast.Expr, env *Env, depth int, self *VFn) (Value, error) {
+	switch e.(type) {
+	case *ast.EIf, *ast.ELet, *ast.ECase, *ast.EApp:
+	default:
+		return evalAt(e, env, depth)
+	}
+	if depth >= MaxEvalDepth {
+		return nil, errTooMuchRecursion(e.Position())
+	}
+	depth++
+	switch n := e.(type) {
+	case *ast.EIf:
+		branch, err := ifBranch(n, env, depth)
+		if err != nil {
+			return nil, err
+		}
+		return evalTail(branch, env, depth, self)
+	case *ast.ELet:
+		scope, err := letScope(n, env, depth)
+		if err != nil {
+			return nil, err
+		}
+		return evalTail(n.Body, scope, depth, self)
+	case *ast.ECase:
+		body, scope, err := caseBranch(n, env, depth)
+		if err != nil {
+			return nil, err
+		}
+		return evalTail(body, scope, depth, self)
+	default:
+		return evalApp(e.(*ast.EApp), env, depth, self)
+	}
+}
+
+// tailCall is evalTail's answer for a call a closure makes to itself in tail
+// position: every parameter's value for the next round, and where the call is
+// written. It never leaves callClosure, which is the only caller that asks for
+// one.
+type tailCall struct {
+	args []Value
+	at   ast.Pos
+}
+
+// MaxTailRounds is how many times in a row a function may call itself in tail
+// position. Those calls spend no stack, so the depth budget never sees them,
+// and without a count a loop that never reaches its base case would run until
+// the server is restarted, holding a CPU. Elm has no such count; a million
+// rounds is far more than a request or a frame does on purpose, and few
+// enough that a runaway loop stops in a fraction of a second. The browser
+// and the phone stop at the same number.
+const MaxTailRounds = 1_000_000
+
+func errTooManyRounds(at ast.Pos) *EvalError {
+	return errorf(at, "too much recursion: a function called itself in tail position more than %d times "+
+		"in a row, without reaching a base case", MaxTailRounds)
+}
+
+func (tailCall) isValue()        {}
+func (tailCall) Display() string { return "<tail call>" }
+
+// callsItself reports whether fn, handed nargs more arguments, is a call of
+// self with every argument it takes: the same code over the same scope.
+func callsItself(fn Value, self *VFn, nargs int) (VFn, bool) {
+	if self == nil {
+		return VFn{}, false
+	}
+	f, ok := fn.(VFn)
+	return f, ok && f.Native == nil && f.Env == self.Env && f.Body == self.Body &&
+		len(f.Applied)+nargs == f.Arity
 }
 
 // MaxEvalDepth bounds how deeply evaluations may nest before the evaluator
@@ -335,10 +445,19 @@ func evalAt(e ast.Expr, env *Env, depth int) (Value, error) {
 // call sits inside 25 `++` spends about eight times that per call, enough to
 // overflow the stack under any call budget set for the plain shape.
 //
-// The number is derived rather than chosen: the stack a goroutine can really
-// reach, divided by the most one level of nesting costs, with half of it left
-// unspent. When evalAt grows a field, the budget shrinks with it.
+// The number is derived rather than chosen: the stack one evaluation may grow
+// to, divided by the most one level of nesting costs. When evalAt grows a
+// field, the budget shrinks with it. A function calling itself in tail
+// position spends none of it (evalTail).
 var MaxEvalDepth = derivedMaxEvalDepth()
+
+// stackAllowanceBytes is the stack one evaluation may grow to. It is a fixed
+// size, not whatever the process would allow, because it is what one request
+// can make the server hold: requests are evaluated concurrently, each on its
+// own goroutine, and each may grow its stack this far. 64 MiB is about 26,800
+// levels, or about 6,700 calls of a plain `1 + count (n - 1)`, thirteen times
+// what the browser and the phone allow.
+const stackAllowanceBytes = 64 << 20
 
 // worstCaseLevelBytes is the most Go stack one level of nesting costs: an
 // evalAt frame and the frames between it and the next evalAt, on the costliest
@@ -349,18 +468,13 @@ var MaxEvalDepth = derivedMaxEvalDepth()
 // buy depth.
 const worstCaseLevelBytes = 2_500
 
-// stackSafetyFactor is how much of the usable stack is left unspent. Two
-// means the guard fires with at least half of it untouched, which is the room
-// a path nobody has measured yet gets to be wrong in.
+// stackSafetyFactor is how much of the usable stack the allowance may take at
+// most. Two means the guard fires with at least half of it untouched, on a
+// host whose stack limit is too small for the full allowance.
 const stackSafetyFactor = 2
 
-// The depth is meaningless below a floor (an app would break on honest
-// recursion) and pointless above a ceiling (nothing legitimate nests that
-// deep, and the stack is the real limit anyway).
-const (
-	minEvalDepth = 4_000
-	maxEvalDepth = 1_000_000
-)
+// minEvalDepth is the floor: below it an app would break on honest recursion.
+const minEvalDepth = 4_000
 
 // stackCeilingBytes reports the goroutine stack limit Go enforces. debug.SetMaxStack
 // returns the PREVIOUS value, so setting and immediately restoring reads it
@@ -386,18 +500,12 @@ func usableStackBytes() int {
 	return usable
 }
 
-// derivedMaxEvalDepth reads the process's own stack limit instead of assuming
-// one, so a 32-bit host (250 MB) gets a budget that fits it without this file
-// knowing it exists.
+// derivedMaxEvalDepth reads the process's own stack limit as well, so a host
+// whose limit is smaller than twice the allowance gets a budget that fits it
+// without this file knowing it exists.
 func derivedMaxEvalDepth() int {
-	d := usableStackBytes() / worstCaseLevelBytes / stackSafetyFactor
-	if d < minEvalDepth {
-		return minEvalDepth
-	}
-	if d > maxEvalDepth {
-		return maxEvalDepth
-	}
-	return d
+	allowance := min(stackAllowanceBytes, usableStackBytes()/stackSafetyFactor)
+	return max(allowance/worstCaseLevelBytes, minEvalDepth)
 }
 
 // Apply applies a function value to one argument, handling currying.
@@ -489,16 +597,7 @@ func finishApply(f VFn, applied []Value, depth int) (Value, error) {
 		}
 		return f.Native(applied)
 	}
-	// Closure: bind params in env, evaluate body
-	env := f.Env
-	for i, name := range f.Params {
-		env = env.Bind(name, applied[i])
-	}
-	body, ok := f.Body.(ast.Expr)
-	if !ok {
-		return nil, internalErrorf(ast.Pos{}, "a closure carries a body that is not an expression")
-	}
-	return evalAt(body, env, depth+1)
+	return callClosure(f, nil, applied[len(f.Applied):], depth)
 }
 
 // callClosure runs a closure whose last arguments have just arrived: the ones
@@ -522,7 +621,20 @@ func callClosure(f VFn, last Value, rest []Value, depth int) (Value, error) {
 	if !ok {
 		return nil, internalErrorf(ast.Pos{}, "a closure carries a body that is not an expression")
 	}
-	return evalAt(body, env, depth+1)
+	for rounds := 1; ; rounds++ {
+		v, err := evalTail(body, env, depth+1, &f)
+		next, again := v.(tailCall)
+		if err != nil || !again {
+			return v, err
+		}
+		if rounds > MaxTailRounds {
+			return nil, errTooManyRounds(next.at)
+		}
+		env = f.Env
+		for i, name := range f.Params {
+			env = env.Bind(name, next.args[i])
+		}
+	}
 }
 
 // errTooMuchRecursion reports the budget where it ran out: the expression the
@@ -594,7 +706,7 @@ const spineMax = 6
 // arguments after it are evaluated. That last part is not a detail. Mar is
 // pure but not total, so which of two failures a program reports depends on
 // which one is reached first.
-func evalApp(n *ast.EApp, env *Env, depth int) (Value, error) {
+func evalApp(n *ast.EApp, env *Env, depth int, self *VFn) (Value, error) {
 	if _, nested := n.Fn.(*ast.EApp); !nested {
 		fn, err := evalAt(n.Fn, env, depth)
 		if err != nil {
@@ -603,6 +715,9 @@ func evalApp(n *ast.EApp, env *Env, depth int) (Value, error) {
 		arg, err := evalAt(n.Arg, env, depth)
 		if err != nil {
 			return nil, err
+		}
+		if f, again := callsItself(fn, self, 1); again {
+			return tailCall{args: append(append(make([]Value, 0, f.Arity), f.Applied...), arg), at: n.Pos}, nil
 		}
 		return applyAt(fn, arg, depth)
 	}
@@ -624,6 +739,17 @@ func evalApp(n *ast.EApp, env *Env, depth int) (Value, error) {
 	cur, err := evalAt(head, env, depth)
 	if err != nil {
 		return nil, err
+	}
+	if f, again := callsItself(cur, self, len(args)); again {
+		next := append(make([]Value, 0, f.Arity), f.Applied...)
+		for _, a := range args {
+			v, err := evalAt(a, env, depth)
+			if err != nil {
+				return nil, err
+			}
+			next = append(next, v)
+		}
+		return tailCall{args: next, at: n.Pos}, nil
 	}
 	var vals [spineMax]Value
 	for i := 0; i < len(args); {

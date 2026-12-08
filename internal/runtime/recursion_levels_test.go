@@ -13,9 +13,10 @@ import (
 // several: under operators, inside constructors, behind a builtin that runs a
 // callback. "25 concatenations" is a CSV row builder: its call sits under 25
 // `++`, thirty levels a call, and counted by calls it overflowed the stack and
-// took the server down.
+// took the server down. A call to itself in tail position is not here: it
+// does not nest (tail_call_test.go). A tail call to a second function does.
 var nestingShapes = []struct{ name, body string }{
-	{"tail call", "if n == 0 then 0 else deep (n - 1)"},
+	{"tail call to a second function", "if n == 0 then 0 else hop (n - 1)"},
 	{"sum after the call", "if n == 0 then 0 else 1 + deep (n - 1)"},
 	{"case around the call", "case n of\n        0 ->\n            0\n\n        _ ->\n            1 + deep (n - 1)"},
 	{"call inside a list", "if n == 0 then 0 else List.length [ deep (n - 1) ]"},
@@ -38,6 +39,7 @@ var nestingShapes = []struct{ name, body string }{
 
 func nestingSource(body string, n int) string {
 	return "module M exposing (boom)\n\n\nadd3 : Int -> Int -> Int -> Int\nadd3 a b c =\n    a + b + c\n\n\n" +
+		"hop : Int -> Int\nhop m =\n    deep m\n\n\n" +
 		"deep : Int -> Int\ndeep n =\n    " + body + "\n\n\nboom : Int\nboom =\n    deep " + strconv.Itoa(n) + "\n"
 }
 

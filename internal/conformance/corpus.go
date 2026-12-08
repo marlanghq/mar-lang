@@ -1775,8 +1775,71 @@ cafeFirst pair =
             "other"
 
 
+-- A function that calls itself in tail position runs in constant stack, as in
+-- Elm: the body itself, a branch of an if or a case there, the body of a let
+-- there. Every case goes far past the 512 nested calls the browser and the
+-- phone allow, so a runtime that nests these calls stops with its recursion
+-- guard and takes the whole corpus down.
+countTo : Int -> Int -> Int
+countTo acc n =
+    if n == 0 then
+        acc
+
+    else
+        countTo (acc + 1) (n - 1)
+
+
+sumList : Int -> List Int -> Int
+sumList acc xs =
+    case xs of
+        [] ->
+            acc
+
+        x :: rest ->
+            sumList (acc + x) rest
+
+
+stepLet : Int -> Int -> Int
+stepLet acc n =
+    let
+        next =
+            n - 1
+    in
+    if n == 0 then
+        acc
+
+    else
+        stepLet (acc + 2) next
+
+
+addUp : number -> Int -> number
+addUp acc n =
+    if n == 0 then
+        acc
+
+    else
+        addUp (acc + 1) (n - 1)
+
+
+countFromZero : Int -> Int
+countFromZero =
+    countTo 0
+
+
+tailCallCases : String
+tailCallCases =
+    String.join ";"
+        [ "if=" ++ String.fromInt (countTo 0 100000)
+        , "case=" ++ String.fromInt (sumList 0 (List.range 1 100000))
+        , "let=" ++ String.fromInt (stepLet 0 100000)
+        , "numberInt=" ++ String.fromInt (addUp 0 100000)
+        , "numberDecimal=" ++ Decimal.toString (addUp 0.5 100000)
+        , "partial=" ++ String.fromInt (countFromZero 100000)
+        ]
+
+
 results =
-    String.join "\n" [ basicsCases, stringCases, textCases, listCases, maybeCases, resultCases, tupleCases, charCases, dictCases, setCases, jsonCases, mathCases, shortCircuitCases, orderingCases, decodeCases, decimalCases, timeCases, dateCases, randomCases, linkCases, equalityCases, patternCases ]
+    String.join "\n" [ basicsCases, stringCases, textCases, listCases, maybeCases, resultCases, tupleCases, charCases, dictCases, setCases, jsonCases, mathCases, shortCircuitCases, orderingCases, decodeCases, decimalCases, timeCases, dateCases, randomCases, linkCases, equalityCases, patternCases, tailCallCases ]
 `
 
 // Entry is the value each runtime is asked to evaluate.
@@ -1828,6 +1891,10 @@ var Blocks = []string{
 	// constructor in every runtime, so each matcher has to bridge the two
 	// on its own.
 	"Pattern",
+	// TailCall is about the evaluator rather than a function: recursion in
+	// tail position has to run in constant stack on all three, or a loop
+	// written the Elm way works on the server and stops on the phone.
+	"TailCall",
 }
 
 // Scope is the set of modules whose meaning must be identical everywhere: pure
@@ -2395,6 +2462,13 @@ Pattern.fromDict=true
 Pattern.stringLiteral=composed
 Pattern.stringCombining=other
 Pattern.stringInTuple=other
+
+TailCall.if=100000
+TailCall.case=5000050000
+TailCall.let=200000
+TailCall.numberInt=100000
+TailCall.numberDecimal=100000.5
+TailCall.partial=100000
 ` + decodeExpectations + decimalExpectations + timeExpectations + dateExpectations + randomExpectations + linkExpectations
 
 // Expectations parses the hand-written answers. Blank lines only group them for

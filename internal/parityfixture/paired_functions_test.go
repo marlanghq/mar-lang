@@ -186,13 +186,23 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// and diffs the two source files against it, plus `Text.charUpperSharpS`
 	// and `Text.charLowerDotted` in the corpus for the behaviour.
 	//
+	// `callsItself` (server and browser) decides whether a call in a function
+	// body's tail position is that function calling itself with every
+	// argument, which then goes around instead of nesting; the phone asks the
+	// same question in Eval.evalBody. `letScope` (server and phone) evaluates
+	// a `let`'s bindings for the body to run in, in tail position or not. What
+	// compares them is behaviour: the TailCall block of the corpus on all
+	// three, the tail-call tests of each runtime (internal/runtime
+	// tail_call_test.go, internal/jsserve tail_call_browser_test.go,
+	// internal/iosbundle tail_call_test.go), and every `let` in the corpus.
+	//
 	// Counting names alone misses a function gaining a THIRD implementation:
 	// adding decToScale to the browser, where the phone and the server already
 	// had it, left the name count unmoved and the test silent. Measured, not
 	// reasoned -- the sabotage was supposed to fail and did not.
 	const (
-		pairs           = 115
-		implementations = 272
+		pairs           = 117
+		implementations = 276
 	)
 
 	js := namesIn(t, []string{"../jsserve/runtime.js"},

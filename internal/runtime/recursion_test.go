@@ -317,7 +317,6 @@ func TestRecursionGuardHoldsForEveryShape(t *testing.T) {
 		name string
 		body string
 	}{
-		{"tail call", "    if n == 0 then\n        0\n    else\n        deep (n - 1)"},
 		{"sum after the call", "    if n == 0 then\n        0\n    else\n        1 + deep (n - 1)"},
 		{"case around the call", "    case n of\n        0 -> 0\n        _ -> 1 + deep (n - 1)"},
 		{"call inside a list", "    if n == 0 then\n        0\n    else\n        List.length [ deep (n - 1) ]"},
@@ -340,19 +339,27 @@ func TestRecursionGuardHoldsForEveryShape(t *testing.T) {
 }
 
 // The budget is derived, not chosen, so the arithmetic behind it is what needs
-// pinning: the usable stack divided by the worst measured level, with half of
-// it left unspent. If someone raises the depth without raising the
-// measurement, or drops the safety factor, this is the line that argues back.
+// pinning: the allowance divided by the worst measured level, and the
+// allowance at most half the usable stack. If someone raises the depth without
+// raising the measurement, or lets the allowance grow past what one request
+// should hold, this is the line that argues back.
 func TestMaxEvalDepthStaysInsideItsStackBudget(t *testing.T) {
+	if MaxEvalDepth*worstCaseLevelBytes > stackAllowanceBytes {
+		t.Fatalf("MaxEvalDepth=%d at %d B/level spends more than the %d B one evaluation may hold",
+			MaxEvalDepth, worstCaseLevelBytes, stackAllowanceBytes)
+	}
 	if MaxEvalDepth*worstCaseLevelBytes*stackSafetyFactor > usableStackBytes() {
 		t.Fatalf("MaxEvalDepth=%d at %d B/level leaves less than a factor of %d against a %d B stack",
 			MaxEvalDepth, worstCaseLevelBytes, stackSafetyFactor, usableStackBytes())
 	}
+	if stackAllowanceBytes > 64<<20 {
+		t.Fatalf("one evaluation may hold %d B of stack; every concurrent request may hold as much", stackAllowanceBytes)
+	}
 	if MaxEvalDepth < minEvalDepth {
 		t.Fatalf("MaxEvalDepth=%d is below the floor honest recursion needs", MaxEvalDepth)
 	}
-	t.Logf("MaxEvalDepth=%d from a %d B stack at %d B/level with %dx in hand",
-		MaxEvalDepth, usableStackBytes(), worstCaseLevelBytes, stackSafetyFactor)
+	t.Logf("MaxEvalDepth=%d: %d B allowed to one evaluation at %d B/level",
+		MaxEvalDepth, stackAllowanceBytes, worstCaseLevelBytes)
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
