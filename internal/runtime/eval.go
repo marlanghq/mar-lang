@@ -64,6 +64,15 @@ func evalAt(e ast.Expr, env *Env, depth int) (Value, error) {
 		if n.AsDecimal {
 			return VDecimal{Coef: big.NewInt(n.Value), Scale: 0}, nil
 		}
+		// Dict: the literal sits in a definition that is polymorphic over
+		// `number`, and the caller's dictionary says which member it is.
+		if n.Dict != "" {
+			dict, ok := env.Lookup(n.Dict)
+			if !ok {
+				return nil, internalErrorf(n.Pos, "unbound number dictionary: %s", n.Dict)
+			}
+			return applyAt(dict, VInt{V: n.Value}, depth)
+		}
 		return VInt{V: n.Value}, nil
 	case *ast.EDecimal:
 		coef, ok := new(big.Int).SetString(n.Coef, 10)
@@ -80,17 +89,17 @@ func evalAt(e ast.Expr, env *Env, depth int) (Value, error) {
 
 	case *ast.EVar:
 		if v, ok := lookupElaborated(n.Impl, env); ok {
-			return v, nil
+			return passDicts(v, n.Dicts, env, n.Pos, depth)
 		}
 		v, ok := env.Lookup(n.Name)
 		if !ok {
 			return nil, internalErrorf(n.Pos, "unbound name: %s", n.Name)
 		}
-		return v, nil
+		return passDicts(v, n.Dicts, env, n.Pos, depth)
 
 	case *ast.EQualified:
 		if v, ok := lookupElaborated(n.Impl, env); ok {
-			return v, nil
+			return passDicts(v, n.Dicts, env, n.Pos, depth)
 		}
 		if n.Wire != nil && len(n.Module) == 1 && n.Module[0] == "JSON" && n.Name == "decode" {
 			// This occurrence of JSON.decode knows what it is decoding
@@ -105,10 +114,10 @@ func evalAt(e ast.Expr, env *Env, depth int) (Value, error) {
 			return decodeWithShape(*n.Wire), nil
 		}
 		if v, ok := env.lookupQualified(n.Module, n.Name); ok {
-			return v, nil
+			return passDicts(v, n.Dicts, env, n.Pos, depth)
 		}
 		if v, ok := env.Lookup(n.Name); ok {
-			return v, nil
+			return passDicts(v, n.Dicts, env, n.Pos, depth)
 		}
 		return nil, internalErrorf(n.Pos, "unbound qualified name: %s", joinName(n.Module, n.Name))
 
@@ -178,8 +187,9 @@ func evalAt(e ast.Expr, env *Env, depth int) (Value, error) {
 
 	case *ast.ELet:
 		cur := env
-		for _, b := range n.Bindings {
-			val, err := evalAt(b.Body, cur, depth)
+		for i := range n.Bindings {
+			b := &n.Bindings[i]
+			val, err := evalAt(b.RuntimeBody(), cur, depth)
 			if err != nil {
 				return nil, err
 			}
@@ -738,10 +748,53 @@ func joinName(mod ast.ModuleName, name string) string {
 	return strings.Join(mod, ".") + "." + name
 }
 
+// The two `number` dictionaries: what a literal in a definition polymorphic
+// over `number` is turned into, as a function of the integer it was written
+// as (see ast.NumDict).
+var (
+	numDictInt = VFn{Arity: 1, Native: func(args []Value) (Value, error) {
+		return args[0], nil
+	}}
+	numDictDecimal = VFn{Arity: 1, Native: func(args []Value) (Value, error) {
+		i, ok := args[0].(VInt)
+		if !ok {
+			return nil, internalErrorf(ast.Pos{}, "a number dictionary was applied to something that is not an Int (got %T)", args[0])
+		}
+		return VDecimal{Coef: big.NewInt(i.V), Scale: 0}, nil
+	}}
+)
+
+// passDicts applies a reference's value to the dictionaries the checker
+// chose for this occurrence (ast.EVar.Dicts), in order. With none it is the
+// value itself.
+func passDicts(v Value, dicts []ast.NumDict, env *Env, pos ast.Pos, depth int) (Value, error) {
+	for _, d := range dicts {
+		var dict Value = numDictInt
+		switch {
+		case d.Param != "":
+			found, ok := env.Lookup(d.Param)
+			if !ok {
+				return nil, internalErrorf(pos, "unbound number dictionary: %s", d.Param)
+			}
+			dict = found
+		case d.Decimal:
+			dict = numDictDecimal
+		}
+		next, err := applyAt(v, dict, depth)
+		if err != nil {
+			return nil, err
+		}
+		v = next
+	}
+	return v, nil
+}
+
 // lookupElaborated resolves the implementation the typechecker chose for a
-// reference (ast.EVar.Impl / ast.EQualified.Impl). Empty means the checker had
-// nothing to say, which is every reference but a Decimal List.sum. A miss
-// falls through to the ordinary name so an unelaborated tree still runs.
+// reference (ast.EVar.Impl / ast.EQualified.Impl): the polymorphic form of a
+// definition that takes `number` dictionaries, or the native of List.sum and
+// List.product that takes one (ADR 0045). Empty means the checker had nothing
+// to say, which is every other reference. A miss falls through to the
+// ordinary name so an unelaborated tree still runs.
 func lookupElaborated(impl string, env *Env) (Value, bool) {
 	if impl == "" {
 		return nil, false

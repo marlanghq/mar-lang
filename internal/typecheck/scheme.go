@@ -1,5 +1,7 @@
 package typecheck
 
+import "mar/internal/ast"
+
 // Generalize quantifies the free variables of t that are NOT free in env.
 //
 //	generalize(env, t) = forall (FV(t) - FV(env)). t
@@ -46,12 +48,45 @@ func Instantiate(t Type) Type {
 	if !ok {
 		return t
 	}
+	out, _ := instantiateScheme(f)
+	return out
+}
+
+// instantiateScheme is Instantiate, also returning what each quantified
+// variable was replaced with.
+func instantiateScheme(f TForall) (Type, map[int]Type) {
 	kinds := harvestKinds(f.Body, f.Vars)
 	mapping := make(map[int]Type, len(f.Vars))
 	for _, id := range f.Vars {
 		mapping[id] = TVar{ID: int(atomicNextVarID()), Constraint: kinds[id]}
 	}
-	return substituteVars(f.Body, mapping)
+	return substituteVars(f.Body, mapping), mapping
+}
+
+// schemeUse is what one name reference found in the environment, and, when
+// that was a scheme, what its quantified variables became at this reference.
+type schemeUse struct {
+	raw     Type
+	mapping map[int]Type
+}
+
+// instantiateRef is Instantiate for a name reference, recording the use when
+// expression tracking is on (see Subst.refs).
+func (s *Subst) instantiateRef(e ast.Expr, t Type) Type {
+	f, ok := t.(TForall)
+	if !ok {
+		if s.refs != nil {
+			if v, isVar := t.(TVar); isVar {
+				s.refs[e] = schemeUse{raw: v}
+			}
+		}
+		return t
+	}
+	out, mapping := instantiateScheme(f)
+	if s.refs != nil {
+		s.refs[e] = schemeUse{raw: f, mapping: mapping}
+	}
+	return out
 }
 
 // harvestKinds walks t looking for every TVar whose ID is in `ids`
@@ -154,7 +189,7 @@ func substituteVars(t Type, m map[int]Type) Type {
 				inner[k] = repl
 			}
 		}
-		return TForall{Vars: v.Vars, Body: substituteVars(v.Body, inner)}
+		return TForall{Vars: v.Vars, Body: substituteVars(v.Body, inner), Dicts: v.Dicts, Poly: v.Poly}
 	}
 	return t
 }

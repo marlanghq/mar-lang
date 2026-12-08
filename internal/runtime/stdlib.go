@@ -96,8 +96,8 @@ func stdlib() map[string]Value {
 			}
 			return acc, nil
 		}),
-		"listSum":        nativeFn(1, numericFold("listSum", decAdd, addInts, VInt{V: 0})),
-		"listSumDecimal": nativeFn(1, numericFold("listSum", decAdd, addInts, decimalZero())),
+		"listSum":     nativeFn(1, numericFold("listSum", decAdd, addInts, VInt{V: 0})),
+		"listSumWith": nativeFn(2, numericFoldWith(numericFold("listSum", decAdd, addInts, VInt{V: 0}), 0)),
 		"listRange": nativeFn(2, func(args []Value) (Value, error) {
 			from, ok1 := args[0].(VInt)
 			to, ok2 := args[1].(VInt)
@@ -502,8 +502,8 @@ func stdlib() map[string]Value {
 			return VCtor{Tag: "Just", Args: []Value{best}}, nil
 		}),
 		// listProduct : List number -> number, mirrors listSum's shape.
-		"listProduct":        nativeFn(1, numericFold("listProduct", decMul, mulInts, VInt{V: 1})),
-		"listProductDecimal": nativeFn(1, numericFold("listProduct", decMul, mulInts, decimalOne())),
+		"listProduct":     nativeFn(1, numericFold("listProduct", decMul, mulInts, VInt{V: 1})),
+		"listProductWith": nativeFn(2, numericFoldWith(numericFold("listProduct", decMul, mulInts, VInt{V: 1}), 1)),
 		// listSort : List a -> List a, comparable elements via the
 		// shared compareValues. Mirrors Elm: stable sort.
 		"listSort": nativeFn(1, func(args []Value) (Value, error) {
@@ -1239,8 +1239,9 @@ func padString(s string, width int, pad string, left bool) string {
 // call site was never elaborated.
 //
 // The empty list is the case that cannot be decided from the values, because
-// there are none. Its answer arrives as `empty`, chosen by the typechecker
-// when it wrote ast.EQualified.Impl and picked listSum over listSumDecimal.
+// there are none. A reference at Int reads this fold, and its answer is
+// `empty`; any other reads numericFoldWith's, and the checker passes it the
+// member's dictionary (ADR 0045).
 func numericFold(
 	who string,
 	dec func(a, b VDecimal) (VDecimal, error),
@@ -1288,8 +1289,17 @@ func numericFold(
 	}
 }
 
-func decimalZero() VDecimal { return VDecimal{Coef: big.NewInt(0), Scale: 0} }
-func decimalOne() VDecimal  { return VDecimal{Coef: big.NewInt(1), Scale: 0} }
+// numericFoldWith is fold with a `number` dictionary ahead of the list: on an
+// empty list it answers the dictionary applied to unit (0 for a sum, 1 for a
+// product), which is that member's, and on any other it answers as fold does.
+func numericFoldWith(fold func(args []Value) (Value, error), unit int64) func(args []Value) (Value, error) {
+	return func(args []Value) (Value, error) {
+		if l, ok := args[1].(VList); ok && len(l.Elements) == 0 {
+			return apply(args[0], VInt{V: unit})
+		}
+		return fold(args[1:])
+	}
+}
 
 // twoInts unpacks the (divisor, dividend) pair modBy / remainderBy take. The
 // order matches Elm's, divisor first, so `modBy 8` partially applies to the

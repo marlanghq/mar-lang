@@ -128,10 +128,56 @@ type ValueDecl struct {
 	Name   string
 	Params []Pattern
 	Body   Expr
+
+	// Dicts names the hidden parameters this definition takes ahead of
+	// Params, one per `number` variable its value depends on: a definition
+	// such as `double x = x * 2`, used at Int in one place and at Decimal in
+	// another, needs to be told which one each time, because the literal 2
+	// is a different value in each. Set by the typechecker's elaboration; the
+	// parser never sets it.
+	//
+	// A top-level definition with Dicts is bound twice by every runtime:
+	// under Name, at Int, which is the value every caller that wants Int
+	// reads (and the only one Go code that looks a definition up by name
+	// sees); and under PolyName(Name), as the function of the dictionaries,
+	// which a reference that passes anything else calls (EVar.Impl + Dicts).
+	Dicts []string
+}
+
+// PolyName is the name under which a top-level definition with dictionaries
+// is bound as the function of them (ValueDecl.Dicts). `$` cannot occur in a
+// Mar identifier, so it names nothing a program can write.
+func PolyName(name string) string {
+	return name + "$number"
 }
 
 func (d *ValueDecl) declNode()     {}
 func (d *ValueDecl) Position() Pos { return d.Pos }
+
+// RuntimeBody is the expression a runtime evaluates to get this
+// definition's value: the body, as a function of the hidden dictionary
+// parameters first and then of the definition's own, when it has either.
+func (d *ValueDecl) RuntimeBody() Expr {
+	params := RuntimeParams(d.Dicts, d.Params)
+	if len(params) == 0 {
+		return d.Body
+	}
+	return &ELambda{Pos: d.Pos, Params: params, Body: d.Body}
+}
+
+// RuntimeParams is a definition's parameter list as the runtimes see it:
+// one name per hidden dictionary parameter, then the parameters written in
+// the source.
+func RuntimeParams(dicts []string, params []Pattern) []Pattern {
+	if len(dicts) == 0 {
+		return params
+	}
+	out := make([]Pattern, 0, len(dicts)+len(params))
+	for _, name := range dicts {
+		out = append(out, &PVar{Name: name})
+	}
+	return append(out, params...)
+}
 
 // PortDecl is a port declaration: port foo : SomeType (rare; placeholder)
 type PortDecl struct {
@@ -350,6 +396,13 @@ type EInt struct {
 	// field, and since the serializer walks this same AST the decision
 	// reaches every runtime without a second implementation.
 	AsDecimal bool
+
+	// Dict is set instead when the context left the literal's type a
+	// `number` variable that the enclosing definition is polymorphic over:
+	// it names that definition's dictionary parameter (ValueDecl.Dicts,
+	// LetBinding.Dicts), and the runtimes apply it to the integer to get the
+	// member the caller asked for.
+	Dict string
 }
 
 func (e *EInt) exprNode()     {}
@@ -400,12 +453,17 @@ type EVar struct {
 	end  Pos
 
 	// Impl is the sibling of EInt.AsDecimal for a *reference*: when one
-	// name stands for several native implementations, the elaboration
-	// pass writes down which one this occurrence resolved to, and the
-	// runtimes look that up instead of Name. Empty means "resolve Name
-	// as usual", which is every reference but a numeric List.sum /
-	// List.product. See EQualified.Impl.
+	// name stands for several implementations, the elaboration writes down
+	// which one this occurrence resolved to, and the runtimes look that up
+	// instead of Name. Empty means "resolve Name as usual". See
+	// EQualified.Impl.
 	Impl string
+
+	// Dicts are the arguments this occurrence passes to the definition's
+	// hidden `number` parameters (ValueDecl.Dicts, LetBinding.Dicts), in
+	// their order: the instantiation the checker chose here, carried to the
+	// runtime. Empty for a definition that takes none.
+	Dicts []NumDict
 }
 
 func (e *EVar) exprNode()     {}
@@ -418,13 +476,19 @@ type EQualified struct {
 	Name   string
 	end    Pos
 
-	// Impl names the native implementation the typechecker picked for
-	// this occurrence, or "" to resolve Module.Name normally. It exists
-	// because `List.sum : List number -> number` has two zeroes, VInt 0
-	// and Decimal 0, and only the checker knows which one an empty list
-	// wants. The name is deliberately absent from the typecheck env, so
-	// the implementation it points at stays unwritable from Mar source.
+	// Impl names the implementation the typechecker picked for this
+	// occurrence, or "" to resolve Module.Name normally. A definition that
+	// takes `number` dictionaries (ValueDecl.Dicts) is read in its
+	// polymorphic form by every reference that passes anything but Int;
+	// `List.sum : List number -> number` has two zeroes, VInt 0 and
+	// Decimal 0, so the same reference reads the native that takes the
+	// dictionary (listSumWith). Neither name is in the typecheck env, so
+	// what Impl points at stays unwritable from Mar source.
 	Impl string
+
+	// Dicts: see EVar.Dicts. A definition imported from another module
+	// takes its hidden parameters the same way.
+	Dicts []NumDict
 
 	// Wire is the shape a decoded value has to have to be the type this
 	// occurrence promises, or nil when there is nothing to assert.
@@ -551,10 +615,41 @@ type LetBinding struct {
 	Annotation TypeExpr // optional; may be nil
 	Body       Expr
 	IsBind     bool // true for "x <- effect" (effect bind), false for "x = expr"
+
+	// Dicts: see ValueDecl.Dicts. A `let` binding is polymorphic like a
+	// top-level one, so `inc = \x -> x + 1` takes a dictionary parameter
+	// when it is used at a type its own body does not fix. Its uses are all
+	// in the same body, so it takes one only for a variable some use puts
+	// at Decimal or hands a dictionary to; a binding used at Int throughout
+	// takes none. Unlike a top-level definition it is bound once, as the
+	// function of its dictionaries, and each use applies it.
+	Dicts []string
+}
+
+// NumDict is the argument passed for one hidden `number` parameter: either
+// the enclosing definition's own parameter, passed along by name, or one of
+// the two members, when the checker resolved the type at this occurrence.
+// At run time a dictionary is the function that turns an integer literal
+// into that member: the identity for Int, Decimal.fromInt for Decimal.
+type NumDict struct {
+	// Param names an enclosing dictionary parameter; empty for a constant.
+	Param string
+	// Decimal picks the member of a constant: Decimal when true, Int when
+	// false. Ignored when Param is set.
+	Decimal bool
 }
 
 func (e *ELet) exprNode()     {}
 func (e *ELet) Position() Pos { return e.Pos }
+
+// RuntimeBody is the expression a runtime evaluates for this binding: its
+// body, as a function of its hidden dictionary parameters when it has any.
+func (b *LetBinding) RuntimeBody() Expr {
+	if len(b.Dicts) == 0 {
+		return b.Body
+	}
+	return &ELambda{Pos: b.Pos, Params: RuntimeParams(b.Dicts, nil), Body: b.Body}
+}
 
 // ETuple is a tuple used as an expression: (a, b).
 type ETuple struct {

@@ -347,13 +347,13 @@ func loadIntoEnv(mod *ast.Module, modName string, rEnv *runtime.Env, modulesByNa
 		if !ok {
 			continue
 		}
-		body := ast.Expr(v.Body)
-		if len(v.Params) > 0 {
-			body = &ast.ELambda{Pos: v.Pos, Params: v.Params, Body: body}
-		}
-		val, err := runtime.Eval(body, modEnv)
+		val, poly, err := runtime.EvalDecl(v, modEnv)
 		if err != nil {
 			return err
+		}
+		if poly != nil {
+			modEnv.Define(ast.PolyName(v.Name), poly)
+			rEnv.Define(modName+"."+ast.PolyName(v.Name), poly)
 		}
 		// Record provenance on App values so App.fullstack can name the
 		// browser bundle's entry point. Only stamps the first time, so a

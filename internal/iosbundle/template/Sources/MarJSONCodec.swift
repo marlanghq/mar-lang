@@ -760,10 +760,10 @@ enum MarJSONCodec {
         v as? [String] ?? []
     }
 
-    /// `impl` is the native implementation the typechecker chose for this
-    /// reference (ast.EVar.Impl / ast.EQualified.Impl): today only a
-    /// Decimal List.sum / List.product, whose empty-list zero the values
-    /// cannot reveal. The Go runtime reads the flag off the shared AST; the
+    /// `impl` is the implementation the typechecker chose for this
+    /// reference (ast.EVar.Impl / ast.EQualified.Impl): the polymorphic form
+    /// of a definition that takes `number` dictionaries, or the List.sum /
+    /// List.product native that takes one (ADR 0045). The Go runtime reads the flag off the shared AST; the
     /// wire has no shared AST, so this side resolves the reference at decode
     /// and hands the evaluator a plain name. Same decision, one step earlier.
     private static func elaboratedImpl(_ dict: [String: Any]) -> String? {

@@ -62,7 +62,15 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// compares all three. The wire round trip (parityfixture.WireCases)
 	// compares them on the way in.
 	//
-	// `nameStore` (browser and phone) is the newest: the module loader gives
+	// `numericFoldWith` (all three) is the newest: List.sum and List.product
+	// with a `number` dictionary ahead of the list (ADR 0045), whose answer on
+	// an empty list is the dictionary applied to 0 or 1, the caller's member.
+	// What compares the three is behaviour: the program in
+	// internal/conformance/numdict.go runs the empty and non-empty cases on
+	// each runtime (internal/jsserve and internal/iosbundle
+	// number_dict_conformance_test.go).
+	//
+	// `nameStore` (browser and phone) came just before: the module loader gives
 	// the App.shared def a top-level definition built the name of that
 	// definition, the store's key across a reload. parity.NamesSource holds
 	// both to one string (internal/jsserve TestAStoreIsKeptByItsName,
@@ -156,8 +164,8 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// had it, left the name count unmoved and the test silent. Measured, not
 	// reasoned -- the sabotage was supposed to fail and did not.
 	const (
-		pairs           = 111
-		implementations = 263
+		pairs           = 112
+		implementations = 266
 	)
 
 	js := namesIn(t, []string{"../jsserve/runtime.js"},

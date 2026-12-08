@@ -20,6 +20,14 @@ type Subst struct {
 	// like `body = input.body` or `createdAt = now`.
 	exprTypes map[ast.Expr]Type
 
+	// refs and lets are recorded alongside exprTypes, for the elaboration
+	// that carries a `number` instantiation to the runtime (numdict.go):
+	// refs holds, per name reference, the type the environment had for the
+	// name and what each of its quantified variables became here; lets holds
+	// the variables each `let` binding was generalized over.
+	refs map[ast.Expr]schemeUse
+	lets map[*ast.LetBinding][]int
+
 	// resolved memoises Apply per variable while ExtractExprTypes runs,
 	// and is nil at every other time. It is only sound there: nothing is
 	// bound between the first lookup and the last, so a variable's fully
@@ -39,6 +47,8 @@ func NewSubst() *Subst {
 func (s *Subst) EnableExprTracking() {
 	if s.exprTypes == nil {
 		s.exprTypes = map[ast.Expr]Type{}
+		s.refs = map[ast.Expr]schemeUse{}
+		s.lets = map[*ast.LetBinding][]int{}
 	}
 }
 
@@ -195,7 +205,7 @@ func (s *Subst) apply(t Type) (Type, bool) {
 		for _, id := range v.Vars {
 			bound[id] = true
 		}
-		return TForall{Vars: v.Vars, Body: s.applyAvoiding(v.Body, bound)}, true
+		return TForall{Vars: v.Vars, Body: s.applyAvoiding(v.Body, bound), Dicts: v.Dicts, Poly: v.Poly}, true
 	}
 	return t, false
 }

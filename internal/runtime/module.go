@@ -69,16 +69,14 @@ func LoadModule(mod *ast.Module) (*Module, error) {
 		if !ok {
 			continue
 		}
-		body := v.Body
-		if len(v.Params) > 0 {
-			// Wrap in lambda
-			body = &ast.ELambda{Pos: v.Pos, Params: v.Params, Body: body}
-		}
-		val, err := Eval(body, env)
+		val, poly, err := EvalDecl(v, env)
 		if err != nil {
 			return nil, err
 		}
 		env.Define(v.Name, val)
+		if poly != nil {
+			env.Define(ast.PolyName(v.Name), poly)
+		}
 	}
 
 	name := "(unnamed)"
@@ -86,6 +84,24 @@ func LoadModule(mod *ast.Module) (*Module, error) {
 		name = joinModuleName(mod.Name)
 	}
 	return &Module{Name: name, Env: env}, nil
+}
+
+// EvalDecl evaluates one top-level definition. val is what its name is bound
+// to. A definition that takes `number` dictionaries (ast.ValueDecl.Dicts) is
+// bound at Int under its name, and poly is the function of the dictionaries,
+// to be bound under ast.PolyName; for any other definition poly is nil.
+func EvalDecl(v *ast.ValueDecl, env *Env) (val Value, poly Value, err error) {
+	val, err = Eval(v.RuntimeBody(), env)
+	if err != nil || len(v.Dicts) == 0 {
+		return val, nil, err
+	}
+	poly = val
+	for range v.Dicts {
+		if val, err = apply(val, numDictInt); err != nil {
+			return nil, nil, err
+		}
+	}
+	return val, poly, nil
 }
 
 func joinModuleName(parts []string) string {

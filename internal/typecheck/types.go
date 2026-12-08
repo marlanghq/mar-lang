@@ -211,6 +211,15 @@ func (t TTuple) String() string {
 type TForall struct {
 	Vars []int
 	Body Type
+
+	// Dicts lists the quantified `number` variables, in order, for which a
+	// definition with this scheme takes a hidden dictionary parameter (see
+	// ast.ValueDecl.Dicts), and Poly is the qualified name its polymorphic
+	// form is bound under. Set on the schemes a module exports, so that an
+	// importing module passes them, and on the builtins whose answer depends
+	// on the member (List.sum, List.product); empty everywhere else.
+	Dicts []int
+	Poly  string
 }
 
 func (TForall) isType() {}

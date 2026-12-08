@@ -1207,10 +1207,12 @@ func stdlibBindings() map[string]Type {
 				},
 			},
 		},
-		// listSum : List number -> number. Two native implementations sit
-		// behind this one name; the elaboration pass tells each call site
-		// which. See ast.EQualified.Impl.
-		"listSum":     TForall{Vars: []int{num.ID}, Body: TArrow{From: TList(num), To: num}},
+		// listSum : List number -> number. Its answer on an empty list
+		// depends on the member, so it takes a `number` dictionary like a
+		// polymorphic definition does (ADR 0045): a reference at Int reads
+		// listSum, any other passes the dictionary to listSumWith.
+		"listSum": TForall{Vars: []int{num.ID}, Body: TArrow{From: TList(num), To: num},
+			Dicts: []int{num.ID}, Poly: "listSumWith"},
 		"listRange":   TArrow{From: TInt, To: TArrow{From: TInt, To: TList(TInt)}},
 		"listReverse": TForall{Vars: []int{a.ID}, Body: TArrow{From: TList(a), To: TList(a)}},
 		"listHead":    TForall{Vars: []int{a.ID}, Body: TArrow{From: TList(a), To: TMaybe(a)}},
@@ -1322,7 +1324,8 @@ func stdlibBindings() map[string]Type {
 			Body: TArrow{From: TList(ord), To: TMaybe(ord)},
 		},
 		// listProduct : List number -> number (same shape as listSum)
-		"listProduct": TForall{Vars: []int{num.ID}, Body: TArrow{From: TList(num), To: num}},
+		"listProduct": TForall{Vars: []int{num.ID}, Body: TArrow{From: TList(num), To: num},
+			Dicts: []int{num.ID}, Poly: "listProductWith"},
 		// listSort : List comparable -> List comparable
 		"listSort": TForall{
 			Vars: []int{ord.ID},

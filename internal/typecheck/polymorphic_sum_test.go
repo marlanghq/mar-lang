@@ -82,7 +82,8 @@ bad =
 
 // The load-bearing one. An empty list has no element to inspect, so the zero
 // the runtime hands back can only come from the checker having written down
-// which implementation this occurrence resolved to.
+// which member this occurrence resolved to: at Int the plain List.sum, at
+// Decimal the native that takes a dictionary, handed the Decimal one.
 func TestEmptyListElaboratesToDecimalImplementation(t *testing.T) {
 	mod, err := parser.Parse(`module M exposing (..)
 
@@ -107,13 +108,13 @@ count =
 		t.Fatalf("typecheck: %v", err)
 	}
 
-	var impls []string
+	var refs []*ast.EQualified
 	var walk func(e ast.Expr)
 	walk = func(e ast.Expr) {
 		switch n := e.(type) {
 		case *ast.EQualified:
 			if n.Name == "sum" {
-				impls = append(impls, n.Impl)
+				refs = append(refs, n)
 			}
 		case *ast.EApp:
 			walk(n.Fn)
@@ -126,23 +127,25 @@ count =
 		}
 	}
 
-	if len(impls) != 2 {
-		t.Fatalf("expected 2 List.sum references, found %d", len(impls))
+	if len(refs) != 2 {
+		t.Fatalf("expected 2 List.sum references, found %d", len(refs))
 	}
 	// Source order: the Decimal one, then the Int one.
-	if impls[0] != "listSumDecimal" {
-		t.Errorf("Decimal call site: Impl = %q, want listSumDecimal", impls[0])
+	dec := refs[0]
+	if dec.Impl != "listSumWith" || len(dec.Dicts) != 1 || !dec.Dicts[0].Decimal {
+		t.Errorf("Decimal call site: Impl = %q, Dicts = %+v; want listSumWith with the Decimal dictionary", dec.Impl, dec.Dicts)
 	}
-	if impls[1] != "" {
-		t.Errorf("Int call site: Impl = %q, want empty (the default is Int)", impls[1])
+	if refs[1].Impl != "" || refs[1].Dicts != nil {
+		t.Errorf("Int call site: Impl = %q, Dicts = %+v; want neither (the plain List.sum)", refs[1].Impl, refs[1].Dicts)
 	}
 }
 
-// The Decimal implementations are registered in the runtimes but deliberately
-// absent from the typecheck env, which is what keeps the language at one name.
+// The natives behind List.sum and List.product are registered in the
+// runtimes but deliberately absent from the typecheck env, which is what
+// keeps the language at one name.
 func TestDecimalImplementationsAreNotWritable(t *testing.T) {
 	env := BaseEnv()
-	for _, name := range []string{"listSumDecimal", "listProductDecimal", "Decimal.sum"} {
+	for _, name := range []string{"listSumWith", "listProductWith", "Decimal.sum"} {
 		if _, ok := env.Lookup(name); ok {
 			t.Errorf("%s is reachable from Mar source; it must stay internal", name)
 		}

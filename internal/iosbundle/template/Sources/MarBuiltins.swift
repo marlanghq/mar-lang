@@ -675,14 +675,14 @@ enum MarBuiltins {
         env.define("List.map", .fn(listMap))
 
         // listSum / listProduct : List number -> number. A non-empty list
-        // settles its own type from the first element; the empty list takes
-        // the zero the typechecker chose by naming the implementation.
+        // settles its own type from the first element. The empty list has
+        // nothing to inspect: a reference at Int reads this fold, whose
+        // answer is `empty`, and any other reads numericFoldWith's, which the
+        // checker hands the member's dictionary (ADR 0045).
         let listSum = numericFold(DecMath.decAdd, { $0 + $1 }, .int(0))
         env.define("listSum",  .fn(listSum))
         env.define("List.sum", .fn(listSum))
-        env.define("listSumDecimal",
-                   .fn(numericFold(DecMath.decAdd, { $0 + $1 },
-                                   .decimal(MarDec.zero))))
+        env.define("listSumWith", .fn(numericFoldWith(DecMath.decAdd, { $0 + $1 }, 0)))
 
         let listFilter = MarFn.native(2) { args in
             guard case .list(let xs) = args[1] else {
@@ -1021,9 +1021,7 @@ enum MarBuiltins {
         let listProduct = numericFold(DecMath.decMul, { $0 * $1 }, .int(1))
         env.define("listProduct",  .fn(listProduct))
         env.define("List.product", .fn(listProduct))
-        env.define("listProductDecimal",
-                   .fn(numericFold(DecMath.decMul, { $0 * $1 },
-                                   .decimal(MarDec(negative: false, digits: [1], scale: 0)))))
+        env.define("listProductWith", .fn(numericFoldWith(DecMath.decMul, { $0 * $1 }, 1)))
 
         // MARK: List.sort / sortBy / sortWith
         // Swift's Array.sort(by:) is stable since Swift 5.0.
@@ -3549,26 +3547,56 @@ enum MarBuiltins {
             guard case .list(let xs) = args[0] else {
                 throw MarRuntimeError.typeMismatch(expected: "List", got: Eval.typeOf(args[0]))
             }
-            guard let first = xs.first else { return empty }
-            if case .decimal(let d0) = first {
-                var acc = d0
-                for x in xs.dropFirst() {
-                    guard case .decimal(let d) = x else {
-                        throw MarRuntimeError.typeMismatch(expected: "Decimal", got: Eval.typeOf(x))
-                    }
-                    acc = try dec(acc, d)
-                }
-                return .decimal(acc)
-            }
-            var acc = asInt(first)
-            for x in xs.dropFirst() {
-                guard case .int(let n) = x else {
-                    throw MarRuntimeError.typeMismatch(expected: "Int", got: Eval.typeOf(x))
-                }
-                acc = ints(acc, n)
-            }
-            return .int(acc)
+            guard !xs.isEmpty else { return empty }
+            return try foldNumbers(xs, dec, ints)
         }
+    }
+
+    /// numericFold with a `number` dictionary ahead of the list: on an empty
+    /// list it answers the dictionary applied to unit (0 for a sum, 1 for a
+    /// product), which is the caller's member, and on any other it answers as
+    /// numericFold does.
+    @MainActor
+    static func numericFoldWith(
+        _ dec: @escaping (MarDec, MarDec) throws -> MarDec,
+        _ ints: @escaping (Int, Int) -> Int,
+        _ unit: Int
+    ) -> MarFn {
+        MarFn.native(2) { args in
+            guard case .list(let xs) = args[1] else {
+                throw MarRuntimeError.typeMismatch(expected: "List", got: Eval.typeOf(args[1]))
+            }
+            guard !xs.isEmpty else { return try Eval.apply(args[0], .int(unit)) }
+            return try foldNumbers(xs, dec, ints)
+        }
+    }
+
+    /// The fold itself, over a list with at least one element: the first one
+    /// settles the member.
+    static func foldNumbers(
+        _ xs: [MarValue],
+        _ dec: (MarDec, MarDec) throws -> MarDec,
+        _ ints: (Int, Int) -> Int
+    ) throws -> MarValue {
+        let first = xs[0]
+        if case .decimal(let d0) = first {
+            var acc = d0
+            for x in xs.dropFirst() {
+                guard case .decimal(let d) = x else {
+                    throw MarRuntimeError.typeMismatch(expected: "Decimal", got: Eval.typeOf(x))
+                }
+                acc = try dec(acc, d)
+            }
+            return .decimal(acc)
+        }
+        var acc = asInt(first)
+        for x in xs.dropFirst() {
+            guard case .int(let n) = x else {
+                throw MarRuntimeError.typeMismatch(expected: "Int", got: Eval.typeOf(x))
+            }
+            acc = ints(acc, n)
+        }
+        return .int(acc)
     }
 
     static func asInt(_ v: MarValue) -> Int {

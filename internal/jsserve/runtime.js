@@ -2297,9 +2297,9 @@
       }
       case 'EQualified': {
         // `impl` is the implementation the typechecker chose for THIS
-        // occurrence (see ast.EQualified.Impl): today only a Decimal
-        // List.sum / List.product, whose empty-list zero the values
-        // cannot reveal.
+        // occurrence (see ast.EQualified.Impl): the polymorphic form of a
+        // definition that takes `number` dictionaries, or the List.sum /
+        // List.product native that takes one (ADR 0045).
         if (e.impl !== undefined) {
           const chosen = envLookup(env, e.impl);
           if (chosen !== undefined) return chosen;
@@ -4936,8 +4936,10 @@
     // listSum / listProduct : List number -> number. A non-empty list
     // decides itself: all elements share one type, so the first one
     // settles it, which keeps the runtime right even where a call site
-    // was never elaborated. The empty list has nothing to inspect, so its
-    // answer is the `empty` the typechecker picked by naming the impl.
+    // was never elaborated. The empty list has nothing to inspect: a
+    // reference at Int reads this fold, whose answer is `empty`, and any
+    // other reads numericFoldWith's, which the checker hands the member's
+    // dictionary (ADR 0045).
     const numericFold = (who, dec, int, empty) => native(1, ([l]) => {
       if (l.xs.length === 0) return empty();
       if (l.xs[0].k === 'De') {
@@ -4955,9 +4957,15 @@
       }
       return VInt(acc);
     });
+    // numericFoldWith is fold with a `number` dictionary ahead of the list:
+    // on an empty list it answers the dictionary applied to unit (0 for a
+    // sum, 1 for a product), which is the caller's member, and on any other
+    // it answers as fold does.
+    const numericFoldWith = (fold, unit) => native(2, ([dict, l]) =>
+      l.xs.length === 0 ? apply(dict, VInt(unit)) : apply(fold, l));
     const listSumImpl = numericFold('listSum', decAddV, (a, b) => a + b, () => VInt(0));
     def('listSum', listSumImpl);
-    def('listSumDecimal', numericFold('listSum', decAddV, (a, b) => a + b, () => VDec(0n, 0)));
+    def('listSumWith', numericFoldWith(listSumImpl, 0));
     def('List.sum', listSumImpl);
     def('listFilter', native(2, ([fn, l]) => VList(l.xs.filter(x => apply(fn, x).b))));
     def('List.filter', native(2, ([fn, l]) => VList(l.xs.filter(x => apply(fn, x).b))));
@@ -5174,7 +5182,7 @@
     const listProductImpl = numericFold('listProduct', decMulV, (a, b) => a * b, () => VInt(1));
     def('listProduct', listProductImpl);
     def('List.product', listProductImpl);
-    def('listProductDecimal', numericFold('listProduct', decMulV, (a, b) => a * b, () => VDec(1n, 0)));
+    def('listProductWith', numericFoldWith(listProductImpl, 1));
 
     // listSort / listSortBy / listSortWith: Array.prototype.sort is
     // stable in all modern JS engines (ES2019+), so insertion order

@@ -25,6 +25,9 @@ func SerializeModule(m *ast.Module) map[string]any {
 		if s := serializeDecl(d); s != nil {
 			decls = append(decls, s)
 		}
+		if v, ok := d.(*ast.ValueDecl); ok && len(v.Dicts) > 0 {
+			decls = append(decls, serializePolyDecl(v))
+		}
 	}
 	// Imports' Exposing lists are needed at JS-runtime load time so
 	// `import View exposing (column)` actually binds `column` in the
@@ -54,11 +57,26 @@ func SerializeModule(m *ast.Module) map[string]any {
 func serializeDecl(d ast.Decl) any {
 	switch n := d.(type) {
 	case *ast.ValueDecl:
+		// A definition with `number` dictionaries is, under its own name, the
+		// definition at Int: its dictionary parameters bound to the Int one
+		// around the body. serializePolyDecl ships the other binding.
+		body := serializeExpr(n.Body)
+		if len(n.Dicts) > 0 {
+			bs := make([]any, len(n.Dicts))
+			for i, name := range n.Dicts {
+				bs[i] = map[string]any{
+					"pattern": map[string]any{"kind": "PVar", "name": name},
+					"body":    serializeNumDict(ast.NumDict{}),
+					"isBind":  false,
+				}
+			}
+			body = map[string]any{"kind": "ELet", "bindings": bs, "body": body}
+		}
 		return map[string]any{
 			"kind":   "ValueDecl",
 			"name":   n.Name,
 			"params": serializePatterns(n.Params),
-			"body":   serializeExpr(n.Body),
+			"body":   body,
 		}
 	case *ast.CustomTypeDecl:
 		ctors := make([]any, len(n.Constructors))
@@ -88,6 +106,48 @@ func withImpl(m map[string]any, impl string) map[string]any {
 		m["impl"] = impl
 	}
 	return m
+}
+
+// serializePolyDecl is the second binding of a definition with `number`
+// dictionaries (ast.ValueDecl.Dicts): under ast.PolyName, the function of
+// them, its dictionary parameters ahead of its own. The JS and Swift runtimes
+// load it as one more definition.
+func serializePolyDecl(v *ast.ValueDecl) map[string]any {
+	return map[string]any{
+		"kind":   "ValueDecl",
+		"name":   ast.PolyName(v.Name),
+		"params": serializePatterns(ast.RuntimeParams(v.Dicts, v.Params)),
+		"body":   serializeExpr(v.Body),
+	}
+}
+
+// withDicts ships a reference's `number` dictionaries (ast.EVar.Dicts) as the
+// applications they are, so the JS and Swift runtimes run them without
+// knowing what they are for.
+func withDicts(ref map[string]any, dicts []ast.NumDict) map[string]any {
+	out := ref
+	for _, d := range dicts {
+		out = map[string]any{"kind": "EApp", "fn": out, "arg": serializeNumDict(d)}
+	}
+	return out
+}
+
+// serializeNumDict is one dictionary as an expression: the enclosing
+// definition's own parameter, or one of the two members.
+func serializeNumDict(d ast.NumDict) map[string]any {
+	switch {
+	case d.Param != "":
+		return map[string]any{"kind": "EVar", "name": d.Param}
+	case d.Decimal:
+		return map[string]any{"kind": "EQualified", "module": ast.ModuleName{"Decimal"}, "name": "fromInt"}
+	}
+	// The identity, written out: a name for it could be shadowed by the
+	// program.
+	return map[string]any{
+		"kind":   "ELambda",
+		"params": []any{map[string]any{"kind": "PVar", "name": "$n"}},
+		"body":   map[string]any{"kind": "EVar", "name": "$n"},
+	}
 }
 
 // serializeWireShape carries the call site's expected shape to the two
@@ -158,7 +218,13 @@ func serializeExpr(e ast.Expr) any {
 		if n.AsDecimal {
 			return map[string]any{"kind": "EDecimal", "coef": fmt.Sprintf("%d", n.Value), "scale": 0}
 		}
-		return map[string]any{"kind": "EInt", "value": n.Value}
+		lit := map[string]any{"kind": "EInt", "value": n.Value}
+		// A literal that reads its member from a dictionary ships as the
+		// application it is.
+		if n.Dict != "" {
+			return map[string]any{"kind": "EApp", "fn": map[string]any{"kind": "EVar", "name": n.Dict}, "arg": lit}
+		}
+		return lit
 	case *ast.EDecimal:
 		// Coefficient ships as a STRING: a 34-digit coefficient
 		// overflows JSON number parsers (JS Number tops out at 2^53),
@@ -175,7 +241,7 @@ func serializeExpr(e ast.Expr) any {
 	case *ast.EUnit:
 		return map[string]any{"kind": "EUnit"}
 	case *ast.EVar:
-		return withImpl(map[string]any{"kind": "EVar", "name": n.Name}, n.Impl)
+		return withDicts(withImpl(map[string]any{"kind": "EVar", "name": n.Name}, n.Impl), n.Dicts)
 	case *ast.ECtor:
 		return map[string]any{"kind": "ECtor", "module": n.Module, "name": n.Name}
 	case *ast.EQualified:
@@ -183,7 +249,7 @@ func serializeExpr(e ast.Expr) any {
 		if n.Wire != nil {
 			m["wire"] = serializeWireShape(*n.Wire)
 		}
-		return m
+		return withDicts(m, n.Dicts)
 	case *ast.ENegate:
 		return map[string]any{"kind": "ENegate", "inner": serializeExpr(n.Inner)}
 	case *ast.EApp:
@@ -214,10 +280,11 @@ func serializeExpr(e ast.Expr) any {
 		}
 	case *ast.ELet:
 		bs := make([]any, len(n.Bindings))
-		for i, b := range n.Bindings {
+		for i := range n.Bindings {
+			b := &n.Bindings[i]
 			bs[i] = map[string]any{
 				"pattern": serializePattern(b.Pattern),
-				"body":    serializeExpr(b.Body),
+				"body":    serializeExpr(b.RuntimeBody()),
 				"isBind":  b.IsBind,
 			}
 		}

@@ -85,16 +85,20 @@ func doInfer(e ast.Expr, env *TypeEnv, s *Subst) (Type, error) {
 	case *ast.EUnit:
 		return TUnit{}, nil
 	case *ast.EVar:
-		return inferVar(n.Name, n.Pos, env)
+		t, ok := env.Lookup(n.Name)
+		if !ok {
+			return nil, errorf(n.Pos, "unknown identifier: %s", n.Name)
+		}
+		return s.instantiateRef(n, t), nil
 	case *ast.EQualified:
 		// Look up "Module.name": for now, flatten to a single key.
 		key := joinName(n.Module, n.Name)
 		if t, ok := env.Lookup(key); ok {
-			return Instantiate(t), nil
+			return s.instantiateRef(n, t), nil
 		}
 		// Fall back to bare name
 		if t, ok := env.Lookup(n.Name); ok {
-			return Instantiate(t), nil
+			return s.instantiateRef(n, t), nil
 		}
 		return nil, errorf(n.Pos, "unknown qualified name: %s", key)
 	case *ast.ECtor:
@@ -384,7 +388,8 @@ func inferLet(n *ast.ELet, env *TypeEnv, s *Subst) (Type, error) {
 	}
 
 	cur := env
-	for _, b := range n.Bindings {
+	for i := range n.Bindings {
+		b := &n.Bindings[i]
 		// IsBind (`x <- effect` syntax) currently checks like a regular
 		// binding. Strict typing of effect bind chains would unwrap the
 		// Effect on the RHS and bind `x` to the inner type.
@@ -406,6 +411,11 @@ func inferLet(n *ast.ELet, env *TypeEnv, s *Subst) (Type, error) {
 		switch b.Pattern.(type) {
 		case *ast.PVar, *ast.PWildcard:
 			scheme := Generalize(cur, tBound, s)
+			if f, ok := scheme.(TForall); ok && s.lets != nil {
+				if _, named := b.Pattern.(*ast.PVar); named {
+					s.lets[b] = f.Vars
+				}
+			}
 			cur = bindPattern(b.Pattern, scheme, cur)
 		default:
 			tPat, newEnv, perr := inferPattern(b.Pattern, cur, s)

@@ -420,12 +420,15 @@ func CheckModuleWith(
 	// For annotated values, bind the SCHEME (TForall) so recursive references
 	// instantiate it (giving polymorphism). For unannotated values, bind a
 	// fresh var that will be unified during inference.
+	placeholders := map[string]int{}
 	for _, d := range mod.Decls {
 		if v, ok := d.(*ast.ValueDecl); ok {
 			if t, has := annotations[v.Name]; has {
 				valueEnv.bindHere(v.Name, t)
 			} else {
-				valueEnv.bindHere(v.Name, FreshVar())
+				fv := FreshVar()
+				placeholders[v.Name] = fv.ID
+				valueEnv.bindHere(v.Name, fv)
 			}
 		}
 	}
@@ -513,7 +516,25 @@ func CheckModuleWith(
 		}
 	}
 
-	// (see annotationStaysGeneral, below)
+	// The check above sees each annotation right after its own body, while a
+	// value with no annotation is a placeholder variable until its own turn
+	// comes: in `f : a -> String` / `f x = g x`, an unannotated
+	// `g y = String.fromInt y` declared below fixes `a` to Int after that
+	// check has passed, and callers would be handed `forall a`. This one runs
+	// once every body has been inferred, so the answer does not depend on
+	// which of the two is written first (ADR 0015).
+	for _, d := range mod.Decls {
+		v, ok := d.(*ast.ValueDecl)
+		if !ok {
+			continue
+		}
+		if _, has := annotationBodies[v.Name]; !has {
+			continue
+		}
+		if err := annotationStaysGeneral(v.Name, annotationVars[v.Name], annotationVarNames, s); err != nil {
+			return nil, errorf(v.Pos, "%v", err)
+		}
+	}
 
 	// --- Pass 4: generalize and store ---
 	for _, d := range mod.Decls {
@@ -522,10 +543,20 @@ func CheckModuleWith(
 			continue
 		}
 		if _, has := annotations[v.Name]; has {
-			// Use the explicitly-given scheme; rebuild from scratch to get
-			// fresh display IDs.
+			// The annotation's scheme, over its variables as the finished
+			// substitution has them. A declaration checked later can have
+			// unified an annotation's variable with one of its own
+			// (`f : a -> a` / `f x = g x`, with `g` below), and the applied
+			// body then names that one: quantify what the body says, or the
+			// scheme quantifies a variable that does not occur in it and
+			// leaves the real one free for every importer to share.
 			body := s.Apply(annotationBodies[v.Name])
-			ids := annotationVars[v.Name]
+			ids := make([]int, 0, len(annotationVars[v.Name]))
+			for _, id := range annotationVars[v.Name] {
+				if rv, ok := s.Apply(TVar{ID: id}).(TVar); ok {
+					ids = append(ids, rv.ID)
+				}
+			}
 			if len(ids) > 0 {
 				res.ValueTypes[v.Name] = TForall{Vars: ids, Body: body}
 			} else {
@@ -585,6 +616,7 @@ func CheckModuleWith(
 	}
 
 	Elaborate(res.ExprTypes, CtorsFromEnv(valueEnv))
+	elaborateModuleDicts(mod, s, res.ExprTypes, annotationVars, placeholders, res.ValueTypes)
 
 	// Everything the runtimes cannot re-derive is now written into the
 	// tree. Mark it, so the evaluating and serializing sides can refuse a
@@ -594,22 +626,21 @@ func CheckModuleWith(
 	return res, nil
 }
 
-// Elaborate writes the checker's numeric decisions back onto the tree, in the
-// two places where a `number` can resolve to Decimal and the runtime would
-// otherwise have no way to know:
+// Elaborate writes the checker's per-node decisions back onto the tree: an
+// integer literal whose context typed it as Decimal, and the shape a wire
+// boundary (JSON.decode, Service.call, Auth) expects at this occurrence.
 //
-//   - an integer literal whose context typed it as Decimal, and
-//   - a reference to List.sum / List.product instantiated at Decimal, which
-//     picks the implementation whose empty-list zero is a Decimal.
+// A literal whose type is still a variable is left to the dictionary pass
+// (numdict.go): it sits in a definition that is polymorphic over `number`, and
+// which member it is depends on each use of that definition. So is a
+// reference to List.sum or List.product, whose empty-list answer depends on
+// the member the same way.
 //
-// Anything still a variable: a literal in a genuinely polymorphic position,
-// or one nobody constrained, is left alone: it stays `number` in the type and
-// Int in the value, which is the behavior that existed before this pass.
-//
-// Exported because the module checker is not the only caller: the REPL runs
-// Infer directly, and a node it typed as Decimal has to be elaborated before
-// Eval sees it, or the type-checker and the runtime disagree: a disagreement
-// that shows up as `+: expected Int` on `1 + 1.50`.
+// Every caller of Infer has to elaborate before Eval sees the tree, or the
+// type-checker and the runtime disagree: a disagreement that shows up as
+// `+: expected Int` on `1 + 1.50`. The module checker calls this and the
+// dictionary pass itself; a lone expression, as the REPL checks one, goes
+// through ElaborateExpr, which does both.
 func Elaborate(exprTypes map[ast.Expr]Type, tags CtorLookup) {
 	for e, t := range exprTypes {
 		switch n := e.(type) {
@@ -618,9 +649,7 @@ func Elaborate(exprTypes map[ast.Expr]Type, tags CtorLookup) {
 				n.AsDecimal = true
 			}
 		case *ast.EQualified:
-			name := joinName(n.Module, n.Name)
-			n.Impl = decimalImplFor(name, t)
-			switch name {
+			switch joinName(n.Module, n.Name) {
 			case "JSON.decode":
 				n.Wire = decodeShapeFor(t, tags)
 			case "Service.call":
@@ -630,8 +659,6 @@ func Elaborate(exprTypes map[ast.Expr]Type, tags CtorLookup) {
 			case "Auth.me":
 				n.Wire = authUserShapeFor(t, tags, 0)
 			}
-		case *ast.EVar:
-			n.Impl = decimalImplFor(n.Name, t)
 		}
 	}
 }
@@ -743,29 +770,6 @@ func decodeShapeFor(t Type, tags CtorLookup) *ast.WireShape {
 func isDecimalType(t Type) bool {
 	con, ok := t.(TCon)
 	return ok && con.Name == TDecimal.Name && len(con.Args) == 0
-}
-
-// decimalImplFor returns the Decimal-specific native implementation for a
-// reference to name, or "" when the reference is anything else or its
-// instantiation is not Decimal. The returned names are registered in the
-// runtimes but deliberately not in the typecheck env, which is what keeps
-// them unwritable from Mar source: the language keeps one name, List.sum.
-func decimalImplFor(name string, t Type) string {
-	var impl string
-	switch name {
-	case "List.sum", "listSum":
-		impl = "listSumDecimal"
-	case "List.product", "listProduct":
-		impl = "listProductDecimal"
-	default:
-		return ""
-	}
-	// The reference's own type is the instantiated arrow, List a -> a.
-	arrow, ok := t.(TArrow)
-	if !ok || !isDecimalType(arrow.To) {
-		return ""
-	}
-	return impl
 }
 
 // --- Type name environment for resolving type expressions ---

@@ -196,31 +196,42 @@ func readAll(t *testing.T, dir, ext string) string {
 // client and not the other is a program that computes two different answers
 // with nothing failing anywhere.
 //
-// The marks are read out of `Elaborate` rather than listed here, so a fourth
-// one cannot be added without this test asking how it crosses.
+// The marks are read out of `Elaborate` and out of the `number` dictionary
+// pass (ADR 0045) rather than listed here, so another one cannot be added
+// without this test asking how it crosses.
 func TestEveryElaborationMarkReachesBothClientRuntimes(t *testing.T) {
 	// How each mark crosses, and what proves it.
 	crossings := map[string]struct {
 		how   string
-		serve string // what internal/jsserve/serialize.go must contain
-		js    string // what runtime.js must contain
-		swift string // what the Swift decoder must contain
+		serve []string // what internal/jsserve/serialize.go must contain
+		js    string   // what runtime.js must contain
+		swift string   // what the Swift decoder must contain
 	}{
 		"AsDecimal": {
 			how:   "converted at serialization: the literal ships as an EDecimal node, so no client needs to know the flag exists",
-			serve: `"kind": "EDecimal"`,
+			serve: []string{`"kind": "EDecimal"`},
 		},
 		"Impl": {
 			how:   "the `impl` key, resolved to a plain name when the client decodes",
-			serve: `m["impl"] = impl`,
+			serve: []string{`m["impl"] = impl`},
 			js:    "e.impl !== undefined",
 			swift: `dict["impl"]`,
 		},
 		"Wire": {
 			how:   "the `wire` key, carrying the shape a decoded value has to have",
-			serve: `m["wire"] = serializeWireShape`,
+			serve: []string{`m["wire"] = serializeWireShape`},
 			js:    "e.wire !== undefined",
 			swift: `dict["wire"]`,
+		},
+		"Dict": {
+			how:   "converted at serialization: the literal ships as the application of its dictionary to it",
+			serve: []string{`if n.Dict != ""`},
+		},
+		"Dicts": {
+			how: "converted at serialization: a reference ships as its applications to its dictionaries, a " +
+				"definition as one more definition for its polymorphic form, and a `let` binding as the " +
+				"function of its dictionaries",
+			serve: []string{`withDicts(`, `serializePolyDecl(`, `b.RuntimeBody()`},
 		},
 	}
 
@@ -236,12 +247,14 @@ func TestEveryElaborationMarkReachesBothClientRuntimes(t *testing.T) {
 	for _, mark := range marks {
 		c, known := crossings[mark]
 		if !known {
-			t.Errorf("`%s` is written by Elaborate and this test does not know how it reaches the web and the phone. "+
+			t.Errorf("`%s` is written by the elaboration and this test does not know how it reaches the web and the phone. "+
 				"Add it above with the crossing, or the mark is Go-only and the other two runtimes answer differently.", mark)
 			continue
 		}
-		if c.serve != "" && !strings.Contains(serveSrc, c.serve) {
-			t.Errorf("`%s` crosses %s, but internal/jsserve/serialize.go no longer contains %q", mark, c.how, c.serve)
+		for _, serve := range c.serve {
+			if !strings.Contains(serveSrc, serve) {
+				t.Errorf("`%s` crosses %s, but internal/jsserve/serialize.go no longer contains %q", mark, c.how, serve)
+			}
 		}
 		if c.js != "" && !strings.Contains(jsSrc, c.js) {
 			t.Errorf("`%s` is serialized but runtime.js no longer reads it (%q)", mark, c.js)
@@ -259,25 +272,51 @@ func TestEveryElaborationMarkReachesBothClientRuntimes(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Errorf("this test still explains how `%s` crosses, but Elaborate no longer writes it", mark)
+			t.Errorf("this test still explains how `%s` crosses, but the elaboration no longer writes it", mark)
 		}
 	}
 }
 
-// elaborationMarks reads the fields Elaborate assigns on AST nodes.
+// elaborationMarks reads the fields the elaboration assigns on AST nodes:
+// Elaborate, and the walk of the `number` dictionary pass, which writes the
+// fields of the node, binding or declaration in hand (n, b, d). The pass's
+// own bookkeeping lives on its receiver, e, which is not a node.
 func elaborationMarks(t *testing.T) []string {
 	t.Helper()
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filepath.Join("..", "typecheck", "check.go"), nil, 0)
-	if err != nil {
-		t.Fatalf("parse check.go: %v", err)
-	}
 	seen := map[string]bool{}
-	for _, decl := range file.Decls {
+	for _, src := range []struct {
+		file  string
+		funcs map[string]bool
+	}{
+		{"check.go", map[string]bool{"Elaborate": true}},
+		{"numdict.go", map[string]bool{"walk": true, "run": true}},
+	} {
+		scanMarks(t, src.file, src.funcs, seen)
+	}
+	out := make([]string, 0, len(seen))
+	for m := range seen {
+		out = append(out, m)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// scanMarks adds to seen every field that funcs, in internal/typecheck/file,
+// assign on a local other than the receiver e.
+func scanMarks(t *testing.T, file string, funcs map[string]bool, seen map[string]bool) {
+	t.Helper()
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, filepath.Join("..", "typecheck", file), nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", file, err)
+	}
+	found := false
+	for _, decl := range parsed.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "Elaborate" {
+		if !ok || !funcs[fn.Name.Name] {
 			continue
 		}
+		found = true
 		ast.Inspect(fn, func(n ast.Node) bool {
 			assign, ok := n.(*ast.AssignStmt)
 			if !ok {
@@ -288,19 +327,16 @@ func elaborationMarks(t *testing.T) []string {
 				if !ok {
 					continue
 				}
-				if id, ok := sel.X.(*ast.Ident); ok && id.Name == "n" {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name != "e" {
 					seen[sel.Sel.Name] = true
 				}
 			}
 			return true
 		})
 	}
-	out := make([]string, 0, len(seen))
-	for m := range seen {
-		out = append(out, m)
+	if !found {
+		t.Fatalf("found none of %v in %s; the scan is broken, not the checker", funcs, file)
 	}
-	sort.Strings(out)
-	return out
 }
 
 // A subscription that one client runtime does not recognise does not fail: it

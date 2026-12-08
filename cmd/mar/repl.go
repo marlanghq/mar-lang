@@ -58,6 +58,7 @@ func runRepl() int {
 			tEnv = typecheck.BaseEnv()
 			rEnv = runtime.BaseEnv()
 			subst = typecheck.NewSubst()
+			subst.EnableExprTracking()
 			userBindings = map[string]bool{}
 			fmt.Println("(session cleared)")
 			continue
@@ -182,7 +183,7 @@ func replEvalExpr(exprSrc string, tEnv *typecheck.TypeEnv, rEnv *runtime.Env, su
 	if err != nil {
 		return nil, nil, err
 	}
-	typecheck.Elaborate(subst.ExtractExprTypes(), typecheck.CtorsFromEnv(tEnv))
+	typecheck.ElaborateExpr(vd.Body, subst, typecheck.CtorsFromEnv(tEnv))
 	v, err := runtime.Eval(vd.Body, rEnv)
 	if err != nil {
 		return nil, nil, err
@@ -207,7 +208,7 @@ func replBind(name, exprSrc string, tEnv *typecheck.TypeEnv, rEnv *runtime.Env, 
 	if err != nil {
 		return err
 	}
-	typecheck.Elaborate(subst.ExtractExprTypes(), typecheck.CtorsFromEnv(tEnv))
+	typecheck.ElaborateExpr(vd.Body, subst, typecheck.CtorsFromEnv(tEnv))
 	v, err := runtime.Eval(vd.Body, rEnv)
 	if err != nil {
 		return err
