@@ -126,7 +126,7 @@ function relink(parent) {
 
 // A DOM element, faked only as far as the renderer actually reaches.
 //
-// Three of these are load-bearing rather than filler, and each was added
+// Two of these are load-bearing rather than filler, and each was added
 // because leaving it out made the fake LIE — the runtime ran without error and
 // simply failed to update, which in a test reads as a bug in the code under
 // test. Getting them right is what makes an assertion here mean anything:
@@ -136,8 +136,6 @@ function relink(parent) {
 //     screen freezes at its first render.
 //   className / classList sharing one string — the renderer writes classes
 //     both ways, and the selector above has to see either.
-//   outerHTML — patchDOM's "did the nav bar actually change?" check. Left
-//     undefined it compares undefined to undefined, always "same".
 function mkEl(tag) {
   let cls = '';
   const classes = () => cls.split(/\s+/).filter(Boolean);
@@ -237,7 +235,21 @@ function mkEl(tag) {
       }
       return cur === this ? null : cur;
     },
-    querySelectorAll() { return []; },
+    // One shape, taken from the runtime: ':scope > *', optionally narrowed by
+    // ':not(.cls)' steps. It is how a section's patch finds its rows to
+    // refresh each row's index and edit affordances; answering [] skipped that
+    // sweep, so every row kept the index of the render that built it and no
+    // test could see it. Anything else THROWS, for the reason closest does.
+    querySelectorAll(sel) {
+      const raw = String(sel || '').trim();
+      const rows = /^:scope\s*>\s*\*((?::not\(\.[A-Za-z0-9_-]+\))*)$/.exec(raw);
+      if (rows) {
+        const skip = (rows[1].match(/\.[A-Za-z0-9_-]+/g) || []).map((s) => s.slice(1));
+        return this.children.filter((c) => !skip.some((s) => c.classList && c.classList.contains(s)));
+      }
+      throw new Error('FakeBrowser.querySelectorAll does not understand the selector ' +
+        JSON.stringify(raw) + ' — teach it that shape rather than letting it answer "none"');
+    },
     // closest used to answer null always, and that made the fake LIE in the
     // way this file warns about: the runtime's link interceptor starts with
     // ev.target.closest('a[href^="/"]'), so with a null answer NO in-app link
@@ -297,13 +309,6 @@ function mkEl(tag) {
     },
   };
   Object.defineProperty(el, 'className', { get: () => cls, set: (v) => { cls = String(v); }, enumerable: true });
-  // Structure + classes + text: enough of a fingerprint for "did this
-  // subtree change?", which is all the runtime asks it.
-  Object.defineProperty(el, 'outerHTML', { get() {
-    const kids = el.children.map((c) => (c.outerHTML === undefined ? String(c.textContent || '') : c.outerHTML)).join('');
-    const t = el.tagName.toLowerCase();
-    return '<' + t + ' class="' + cls + '">' + String(el.textContent || '') + kids + '</' + t + '>';
-  } });
   // Every element is handed out wrapped, so a member the runtime reads and
   // this fake does not have gets RECORDED instead of coming back undefined.
   //

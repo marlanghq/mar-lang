@@ -8318,14 +8318,29 @@
     return null;
   }
 
-  // dispatchOnMove applies a Mar `(Int -> Int -> msg)` handler to
-  // the (from, to) indices and pushes the resulting Msg through
-  // the current MVU dispatcher.
+  // listEditHandler reads a section's list-editing handler (`onMove`
+  // or `onDelete`) off the view the section shows NOW. The gestures
+  // that fire these are wired once, when the section or the row is
+  // built, but the handler is a value of each render: it can close
+  // over model data (`\i -> Delete (nameAt i model.items)`). Read at
+  // the moment of the gesture, through the view patchDOM keeps on the
+  // section node, it acts on the list as it is on screen, not as it
+  // was when the row was built. iOS reads it from the current view the
+  // same way.
+  function listEditHandler(sectionEl, name) {
+    const a = getAttrRaw(sectionEl.__marView, name);
+    return (a && a.handler) || null;
+  }
+
+  // dispatchOnMove applies the section's `(Int -> Int -> msg)` onMove
+  // handler to the (from, to) indices and pushes the resulting Msg
+  // through the current MVU dispatcher.
   //
   // Used by the list reorder gesture: both the mouse/touch drag
   // (attachListReorderDrag) and the keyboard grab
   // (attachListReorderKeyboard, below).
-  function dispatchOnMove(handler, from, to) {
+  function dispatchOnMove(sectionEl, from, to) {
+    const handler = listEditHandler(sectionEl, 'onMove');
     if (!handler || from === to || !currentDispatch) return;
     try {
       const partial = apply(handler, VInt(from));
@@ -8357,7 +8372,10 @@
   // drop indicator needed (the visible gap IS the indicator). This
   // mirrors iOS table-view drag where the list reflows continuously
   // under the finger rather than waiting for the release.
-  function attachListReorderDrag(listEl, handler) {
+  //
+  // `sectionEl` is the section the list belongs to: the drop reads
+  // its onMove handler from there (listEditHandler).
+  function attachListReorderDrag(listEl, sectionEl) {
     let dragging = null;
     const rows = () => Array.from(listEl.children).filter(c =>
       !c.classList.contains('mar-drop-indicator') &&
@@ -8607,7 +8625,7 @@
 
       // Step 4: trigger the model update + re-render.
       if (lastTargetIdx !== startIdx) {
-        dispatchOnMove(handler, startIdx, lastTargetIdx);
+        dispatchOnMove(sectionEl, startIdx, lastTargetIdx);
       }
 
       // Step 5: dragged row is now at its final slot. Measure.
@@ -8772,14 +8790,17 @@
   // common and both must work: delete right away (drop from the
   // model + Service.call to persist), or open a `UI.confirm` and
   // delete only if the user agrees. The tap is a question, not a
-  // verdict: see the click handler.
+  // verdict: see the click handler. `handler` is the onDelete of
+  // `sectionEl`'s current view (listEditHandler), and `idx` the
+  // row's position in the last render, so both describe the list
+  // the person is looking at.
   //
   // Idempotent: re-rendering a row that already has the button
   // reuses the existing DOM node + listener (no stacking). When
   // `editing=false`, any leftover button from a previous render
   // gets removed, so flipping editing mode off cleans up after
   // itself.
-  function attachRowDeleteAffordance(rowEl, posIndex, handler, isEditing) {
+  function attachRowDeleteAffordance(rowEl, posIndex, sectionEl, isEditing) {
     let btn = rowEl.querySelector(':scope > .mar-row-delete');
     if (!isEditing) {
       // Browse mode: remove any stale button from a previous
@@ -8824,9 +8845,10 @@
         // reconciler, driven by the row actually leaving the list, not
         // to this click, which only asks the question.
         try {
+          const handler = listEditHandler(sectionEl, 'onDelete');
+          if (!handler || !currentDispatch) return;
           const idxV = VInt(parseInt(btn.dataset.idx || '0', 10));
-          const msg = apply(handler, idxV);
-          if (currentDispatch) currentDispatch(msg);
+          currentDispatch(apply(handler, idxV));
         } catch (e) {
           console.error('[mar] onDelete dispatch failed:', e);
         }
@@ -8858,7 +8880,11 @@
   //
   // Live position announcements go through a single
   // <div aria-live="polite"> attached to the list.
-  function attachListReorderKeyboard(listEl, handler, liveHost) {
+  //
+  // `sectionEl` is the section the list belongs to: the drop reads
+  // its onMove handler from there (listEditHandler), and it hosts the
+  // live region.
+  function attachListReorderKeyboard(listEl, sectionEl) {
     const rows = () => Array.from(listEl.children).filter(c =>
       !c.classList.contains('mar-drop-indicator') &&
       !c.classList.contains('mar-live-region'));
@@ -8866,7 +8892,7 @@
     // One shared live region per list: assistive tech reads
     // updates as polite announcements.
     //
-    // Hosted on `liveHost` (the section wrapper), NOT on `listEl`
+    // Hosted on `sectionEl` (the section wrapper), NOT on `listEl`
     // (the section-body), because `.mar-section-body > *` applies
     // padding (10px 0), min-height (22px), and border-bottom (0.5px)
     // to every direct child. Even though the live region is
@@ -8877,7 +8903,7 @@
     // to read as a "phantom extra row" the moment Edit is toggled.
     // Hosting on the section wrapper sidesteps all of that: the
     // wrapper has no descendant rules to inherit.
-    const host = liveHost || listEl;
+    const host = sectionEl;
     let live = host.querySelector(':scope > .mar-live-region');
     if (!live) {
       live = document.createElement('div');
@@ -8943,7 +8969,7 @@
         // Fire the handler. The model update will cause a re-
         // render that "officially" places the row; our local DOM
         // moves were just preview.
-        dispatchOnMove(handler, startIdx, currentIdx);
+        dispatchOnMove(sectionEl, startIdx, currentIdx);
         announce('Moved to position ' + (currentIdx + 1) + ' of ' + rows().length + '.');
       } else if (commit) {
         announce('Dropped in place.');
@@ -9128,11 +9154,48 @@
         }
       }
     }
-    // Only set type for <input>; <textarea> ignores it.
-    if (node.tagName === 'INPUT') node.type = type;
-    if (autocomplete) node.setAttribute('autocomplete', autocomplete);
-    if (inputmode) node.setAttribute('inputmode', inputmode);
-    if (pattern) node.setAttribute('pattern', pattern);
+    // Every attribute is written or removed, so a view that drops a
+    // kind (a "show password" toggle) takes the field back to plain
+    // text instead of keeping what an earlier render set.
+    syncAttr(node, 'type', type);
+    syncAttr(node, 'autocomplete', autocomplete);
+    syncAttr(node, 'inputmode', inputmode);
+    syncAttr(node, 'pattern', pattern);
+  }
+
+  // syncAttr makes one DOM attribute say `value`: written when it
+  // differs, removed when `value` is null or ''. Writing only on a
+  // difference keeps a re-render that changes nothing (one per
+  // keystroke, for a field echoing the model) from touching the DOM.
+  function syncAttr(node, name, value) {
+    if (value === null || value === undefined || value === '') {
+      if (node.hasAttribute(name)) node.removeAttribute(name);
+    } else if (node.getAttribute(name) !== value) {
+      node.setAttribute(name, value);
+    }
+  }
+
+  // applyTextInput makes a textField's <input> or a textArea's
+  // <textarea> show its view: value, placeholder, input kind (fields
+  // only; a textArea has none, on iOS either), sizing and the
+  // disabled flag. createDOM and patchDOM both call it, so whatever a
+  // field shows after its first render it also shows after any
+  // other: a password toggle flips the type, a placeholder follows
+  // the model. iOS builds the field from the current view every
+  // render, so this is the same contract.
+  function applyTextInput(node, view) {
+    if (node.tagName === 'INPUT') applyInputKind(node, view);
+    syncAttr(node, 'placeholder', getAttr(view, 'placeholder'));
+    // Only write the value if it diverges: avoids resetting the
+    // cursor mid-keystroke when the model just echoes what the user
+    // typed.
+    if (node.value !== view.text) node.value = view.text;
+    applySizing(node, view);
+    // `<input disabled>` natively suppresses focus, typing, AND the
+    // `input` / `keydown` events, so neither attachInputDispatcher
+    // nor attachSubmitDispatcher needs an extra guard once the DOM
+    // property is in sync.
+    applyDisabledAttr(node, view);
   }
 
   function attachInputDispatcher(node) {
@@ -9169,13 +9232,17 @@
   // and amount fields, built by UI.chars / UI.lines) and applies them
   // to the DOM element. Both attrs are optional: sizing without them
   // falls back to the input's default (full-width, browser/CSS
-  // default height).
+  // default height). Every call derives the whole sizing from the
+  // view it is given, so a view that drops `width (chars N)` clears
+  // the max-width an earlier render set.
   //
   // Padding constants here MUST stay in sync with the .mar-textfield
   // CSS rule (10px 14px) so the calc() math lands on a width that
   // actually fits N character columns visually.
   function applySizing(node, view) {
     const w = readLengthAttr(view, 'width');
+    let maxWidth = '';
+    let flex = '';
     if (w && w.unit === 'chars') {
       // The width budget has to cover four things, in order:
       //
@@ -9197,22 +9264,25 @@
       // proportional fonts (system-ui, SF Pro), causing horizontal
       // scroll-flicker when the cursor passes near the trailing
       // edge of code/numeric inputs.
-      node.style.maxWidth = 'calc(' + w.amount + 'ch + 34px)';
+      maxWidth = 'calc(' + w.amount + 'ch + 34px)';
       // Opt the input out of the hstack flex:1 stretch rule so a
       // sized field beside a button doesn't get re-expanded by the
       // flex layout. `0 0 auto` = don't grow, don't shrink, use the
       // declared (max-)width.
-      node.style.flex = '0 0 auto';
+      flex = '0 0 auto';
     }
+    node.style.maxWidth = maxWidth;
+    node.style.flex = flex;
     const h = readLengthAttr(view, 'height');
-    if (h && h.unit === 'lines') {
-      if (node.tagName === 'TEXTAREA') {
-        // For <textarea>, the HTML-native `rows` attribute is the
-        // right way to set initial height in lines. The user can
-        // still drag the resize handle to grow it further (CSS rule
-        // `resize: vertical` is preserved).
-        node.setAttribute('rows', String(h.amount));
-      }
+    if (node.tagName === 'TEXTAREA') {
+      // For <textarea>, the HTML-native `rows` attribute is the
+      // right way to set initial height in lines. The user can
+      // still drag the resize handle to grow it further (CSS rule
+      // `resize: vertical` is preserved). Without `height (lines N)`
+      // it gets three lines of room: a reasonable default that
+      // doesn't commit to a tall fixed block.
+      const lines = (h && h.unit === 'lines') ? h.amount : 3;
+      syncAttr(node, 'rows', String(lines));
     }
   }
 
@@ -9382,26 +9452,18 @@
   // bar's small centered title takes over: the same handoff iOS
   // does. Both nodes are always returned (display:none when empty)
   // so the create and patch paths can address slots positionally.
+  //
+  // The row remembers the frame it was drawn for (_marNavFrame, see
+  // navChromeParts): the patch path keeps it, and patches the app's
+  // leading / trailing views into it, for as long as that frame holds.
   function buildNavigationChrome(view) {
-    const titleAttr = view.attrs && view.attrs.find(a => a.name === 'navigationTitle');
-    const trailingAttr = view.attrs && view.attrs.find(a => a.name === 'topBarTrailing');
-    const leadingAttr  = view.attrs && view.attrs.find(a => a.name === 'topBarLeading');
-    const depth = currentNavDepth();
-    // Back chevron is framework-owned and independent of any
-    // user-provided topBarLeading content: it appears whenever
-    // there's a previous page to return to. SwiftUI works the same
-    // way: .navigationBarBackButtonHidden(true) is the explicit
-    // opt-out, not the default consequence of setting toolbar
-    // items. Without this, a sub-page that uses topBarLeading for
-    // a custom button (Edit, Filter, ...) silently loses the
-    // ability to navigate back, which was the bug that motivated
-    // this whole refactor.
-    const autoBack = depth > 0;
+    const { titleAttr, leadingAttr, trailingAttr, autoBack, frame } = navChromeParts(view);
     const hasButtons = autoBack || !!leadingAttr || !!trailingAttr;
 
     // Slot 0: pinned toolbar row.
     const toolbarRow = document.createElement('div');
     toolbarRow.className = 'mar-nav-toolbar-row';
+    toolbarRow._marNavFrame = frame;
     if (!hasButtons && !titleAttr) {
       toolbarRow.style.display = 'none';
     } else {
@@ -9466,6 +9528,36 @@
 
     wireNavInlineTitle(toolbarRow, titleAttr ? header : null);
     return [toolbarRow, header];
+  }
+
+  // navChromeParts reads what a navigationStack's chrome is made of.
+  //
+  // The chrome is two kinds of thing. The FRAME is drawn by the
+  // framework: the back chevron (and the previous title it names),
+  // the inline and large titles, and which slots exist, which also
+  // picks the row's layout classes. The topBarLeading / topBarTrailing
+  // views are the app's, mounted inside the frame. `frame` is a key
+  // for the first kind: two renders with the same key draw the same
+  // frame, and differ only in what the app's views say.
+  //
+  // The back chevron is framework-owned and independent of any
+  // topBarLeading content: it appears whenever there's a previous
+  // page to return to. SwiftUI works the same way:
+  // .navigationBarBackButtonHidden(true) is the explicit opt-out,
+  // not the default consequence of setting toolbar items, so a
+  // sub-page that puts a custom button (Edit, Filter, ...) in
+  // topBarLeading keeps its way back.
+  function navChromeParts(view) {
+    const attr = (name) => (view.attrs && view.attrs.find(a => a.name === name)) || null;
+    const titleAttr = attr('navigationTitle');
+    const leadingAttr = attr('topBarLeading');
+    const trailingAttr = attr('topBarTrailing');
+    const autoBack = currentNavDepth() > 0;
+    const backLabel = autoBack ? ((history.state && history.state.prevTitle) || '') : null;
+    const frame = JSON.stringify([
+      titleAttr ? titleAttr.value.s : null, backLabel, !!leadingAttr, !!trailingAttr,
+    ]);
+    return { titleAttr, leadingAttr, trailingAttr, autoBack, frame };
   }
 
   // wireNavInlineTitle drives the large-title → inline-title
@@ -12017,7 +12109,10 @@
         // flag. In edit mode each row gets a drag handle (mouse /
         // touch) AND becomes keyboard-focusable with grab + arrow
         // semantics (screen-reader friendly). Both
-        // gestures dispatch the same onMove(from, to) handler.
+        // gestures dispatch the same onMove(from, to) handler,
+        // and, like the delete button, read it from the section's
+        // current view when they fire (listEditHandler): the
+        // listeners bound here outlive the render that bound them.
         const onMoveAttrS = getAttrRaw(view, 'onMove');
         const editingS = !!(onMoveAttrS && onMoveAttrS.editing);
         const handlerS = onMoveAttrS && onMoveAttrS.handler;
@@ -12039,18 +12134,18 @@
             ensureRowEditAffordances(childEl, i, totalS);
           }
           if (deleteHandlerS) {
-            attachRowDeleteAffordance(childEl, i, deleteHandlerS, deleteEditingS);
+            attachRowDeleteAffordance(childEl, i, e, deleteEditingS);
           }
           body.appendChild(childEl);
         }
         if (editingS && handlerS) {
-          attachListReorderDrag(body, handlerS);
+          attachListReorderDrag(body, e);
           // Live-region hosted on the section wrapper (`e`), not on
           // the body. See the function for why, TLDR: appending to
           // body shifts the last actual row out of `:last-child` and
           // it gains a hairline border, reading as a phantom extra
           // row.
-          attachListReorderKeyboard(body, handlerS, e);
+          attachListReorderKeyboard(body, e);
         }
         e.appendChild(body);
         const f = document.createElement('p');
@@ -12073,16 +12168,7 @@
       case 'textField': {
         ensureUIStyles();
         e.className = 'mar-textfield';
-        applyInputKind(e, view);
-        applySizing(e, view);
-        const ph = getAttr(view, 'placeholder');
-        if (ph) e.setAttribute('placeholder', ph);
-        e.value = view.text;
-        // `<input disabled>` natively suppresses focus, typing, AND
-        // the `input` / `keydown` events, so neither
-        // attachInputDispatcher nor attachSubmitDispatcher needs an
-        // extra guard once we sync the DOM property here.
-        applyDisabledAttr(e, view);
+        applyTextInput(e, view);
         attachInputDispatcher(e);
         attachSubmitDispatcher(e);
         break;
@@ -12096,15 +12182,7 @@
         // lives alongside.
         ensureUIStyles();
         e.className = 'mar-textfield mar-textarea';
-        const ph = getAttr(view, 'placeholder');
-        if (ph) e.setAttribute('placeholder', ph);
-        e.value = view.text;
-        // A reasonable default: three lines of room without
-        // committing to a tall fixed block. User code can override
-        // via `[ height (lines N) ]` (applySizing sets rows).
-        if (!e.hasAttribute('rows')) e.setAttribute('rows', '3');
-        applySizing(e, view);
-        applyDisabledAttr(e, view);
+        applyTextInput(e, view);
         attachInputDispatcher(e);
         attachSubmitDispatcher(e);
         break;
@@ -13155,18 +13233,11 @@
       }
       case 'textField':
       case 'textArea':
-        // Only write if the value diverges: avoids resetting the cursor
-        // mid-keystroke when the model just echoes what the user typed.
-        // Same patch path for both shapes; the input vs textarea is
-        // already pinned by node.tagName from the initial createDOM.
-        if (node.value !== newView.text) node.value = newView.text;
-        applyDisabledAttr(node, newView);
-        // Re-apply sizing on every patch, cheap (idempotent: same
-        // attrs produce the same inline style), and necessary when
-        // user code dynamically swaps the width/height attr (rare
-        // but valid: e.g. `if model.compact then width (chars 12)
-        // else width (chars 40)`).
-        applySizing(node, newView);
+        // The same pass createDOM made: value, placeholder, input
+        // kind, sizing, disabled, all from the new view. The input vs
+        // textarea is already pinned by node.tagName from the initial
+        // createDOM.
+        applyTextInput(node, newView);
         break;
       case 'datePicker': {
         // The value is the Date attr's YYYY-MM-DD (dateInputValue).
@@ -13293,35 +13364,42 @@
       // the body wrapper stays the same DOM node so any focused input
       // inside keeps focus + cursor + selection.
       case 'navigationStack': {
-        // Slots 0+1: pinned toolbar row + large-title header. Build the
-        // fresh chrome, carry the scrolled state onto it first (so a
-        // scrolled page doesn't read as "changed" and the inline title
-        // doesn't blink off for a frame on every patch), then decide
-        // whether to actually swap the DOM.
+        // Slots 0+1: pinned toolbar row + large-title header.
+        //
+        // While the frame is the one the mounted row was drawn for
+        // (navChromeParts), the mounted chrome stays and the app's
+        // topBarLeading / topBarTrailing views are patched into it like
+        // any other view. That is what puts THIS render's message,
+        // label and disabled flag on a toolbar button: a Save that
+        // sends `Save model.draft` sends the draft as typed so far.
+        //
+        // Keeping the nodes matters as much as patching them. A page
+        // that animates via Time.every re-renders every frame, and a
+        // real mousedown → (re-render) → mouseup that straddled two
+        // different button nodes would fire no `click`: the back button
+        // and the toolbar actions would go dead. Patched in place, the
+        // nodes keep their identity, their listeners and the row's
+        // observer, so the click lands.
+        //
+        // A new frame (title, depth, a slot appearing or leaving)
+        // rebuilds both slots. The scrolled state carries over so the
+        // inline title doesn't blink off for a frame.
         const oldRow = node.children[0];
-        const oldBar = node.children[1];
-        const [newRow, newBar] = buildNavigationChrome(newView);
-        if (oldRow && oldRow.classList.contains('mar-nav-scrolled')) {
-          newRow.classList.add('mar-nav-scrolled');
-        }
-        // Only replace the chrome nodes when the bar's rendered output
-        // actually changed. Replacing them mid-click is the bug this
-        // guards: a real mousedown → (re-render) → mouseup straddles two
-        // different button nodes, so the browser fires no `click` and the
-        // back button / toolbar actions go DEAD on any page that animates
-        // via Time.every (the whole view re-renders every frame, but the
-        // bar's content is identical). Keeping the mounted nodes preserves
-        // their identity, and their observer + listeners, so the click
-        // lands. The observer only toggles mar-nav-scrolled (carried
-        // above), so outerHTML is a faithful "did the bar change?" check.
-        const chromeSame = oldRow && oldBar
-          && oldRow.outerHTML === newRow.outerHTML
-          && oldBar.outerHTML === newBar.outerHTML;
-        if (chromeSame) {
-          // Bin the throwaway row's observer so it doesn't leak watching a
-          // detached header; keep the mounted row (and its live observer).
-          if (newRow._marNavObserver) newRow._marNavObserver.disconnect();
+        const parts = navChromeParts(newView);
+        if (oldRow && oldRow._marNavFrame === parts.frame) {
+          if (parts.leadingAttr) {
+            const side = oldRow.children[0];
+            patchDOM(side.children[side.children.length - 1], parts.leadingAttr.value);
+          }
+          if (parts.trailingAttr) {
+            const side = oldRow.children[oldRow.children.length - 1];
+            patchDOM(side.children[0], parts.trailingAttr.value);
+          }
         } else {
+          const [newRow, newBar] = buildNavigationChrome(newView);
+          if (oldRow && oldRow.classList.contains('mar-nav-scrolled')) {
+            newRow.classList.add('mar-nav-scrolled');
+          }
           if (oldRow && oldRow._marNavObserver) oldRow._marNavObserver.disconnect();
           node.replaceChild(newRow, node.children[0]);
           node.replaceChild(newBar, node.children[1]);
@@ -13404,7 +13482,7 @@
           }
           if (newOnDelS && newOnDelS.handler) {
             for (let i = 0; i < rows.length; i++) {
-              attachRowDeleteAffordance(rows[i], i, newOnDelS.handler, newDelEdS);
+              attachRowDeleteAffordance(rows[i], i, node, newDelEdS);
             }
           }
         }
