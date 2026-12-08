@@ -27,6 +27,12 @@ LDFLAGS := -s -w \
 	-X 'main.version=$(VERSION)' \
 	-X 'main.commit=$(COMMIT)'
 
+# mar carries the fingerprint of the server source it is built from, and
+# `mar build` refuses stubs built from other source (internal/stubsource).
+# Expanded only by the targets that build mar.
+SERVER_SOURCE = $(shell go run ./internal/stubsource/cmd)
+MAR_LDFLAGS   = $(LDFLAGS) -X 'mar/internal/appbundle/stubs.builtFrom=$(SERVER_SOURCE)'
+
 # Cross-compile targets for the production runtime stub. These get
 # embedded into ./mar via go:embed so `mar build --target <X>` works
 # without a local Go toolchain for X.
@@ -55,7 +61,7 @@ all: build
 
 build: stubs ios-template
 	@echo "Building mar $(VERSION) ($(COMMIT))"
-	@go build -trimpath -ldflags "$(LDFLAGS)" -o mar ./cmd/mar
+	@go build -trimpath -ldflags "$(MAR_LDFLAGS)" -o mar ./cmd/mar
 	@echo "Built ./mar"
 
 # Regenerate the embedded iOS Xcode project from the template. xcodegen
@@ -82,7 +88,9 @@ ios-template:
 stubs:
 	@echo "Cross-compiling mar-runtime stubs"
 	@mkdir -p $(STUB_DIR)
-	@for t in $(STUB_TARGETS); do \
+	@printf '' > $(STUB_DIR)/SOURCE
+	@src=$$(go run ./internal/stubsource/cmd) || exit 1; \
+	for t in $(STUB_TARGETS); do \
 		os=$$(echo $$t | cut -d- -f1); \
 		arch=$$(echo $$t | cut -d- -f2); \
 		out="$(STUB_DIR)/$$t"; \
@@ -91,8 +99,9 @@ stubs:
 		GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 \
 			go build -trimpath -ldflags "$(LDFLAGS)" \
 			-o "$$out" ./cmd/mar-runtime || exit 1; \
-	done
-	@echo "Built $$(ls $(STUB_DIR) | grep -v '^README$$' | wc -l | tr -d ' ') stubs"
+	done; \
+	echo "$$src" > $(STUB_DIR)/SOURCE
+	@echo "Built $$(ls $(STUB_DIR) | grep -v -e '^README$$' -e '^SOURCE$$' | wc -l | tr -d ' ') stubs"
 
 # Cross-compile the full ./mar binary for every supported platform into
 # RELEASE_DIR, then zip each one. Each binary embeds the runtime stubs +
@@ -110,7 +119,7 @@ release: stubs ios-template
 		mkdir -p "$(RELEASE_DIR)/$$t"; \
 		echo "  building $$t"; \
 		GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 \
-			go build -trimpath -ldflags "$(LDFLAGS)" -o "$(RELEASE_DIR)/$$t/$$bin" ./cmd/mar || exit 1; \
+			go build -trimpath -ldflags "$(MAR_LDFLAGS)" -o "$(RELEASE_DIR)/$$t/$$bin" ./cmd/mar || exit 1; \
 		rm -f "$(RELEASE_DIR)/mar-$(VERSION)-$$t.zip"; \
 		( cd "$(RELEASE_DIR)/$$t" && zip -q "../mar-$(VERSION)-$$t.zip" "$$bin" ); \
 		echo "  packaged $(RELEASE_DIR)/mar-$(VERSION)-$$t.zip"; \
