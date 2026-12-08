@@ -78,6 +78,10 @@ const (
 	// storage type cannot show — today, a Decimal scale. See
 	// migrate_declared.go.
 	StepRestateColumn
+	// StepChangeEnumSet: the constructors an `Entity.enum` column accepts,
+	// changed in the CHECK where the table is defined. The rows are not
+	// touched. See migrate_enum.go.
+	StepChangeEnumSet
 )
 
 // MigrationStep is one item in the diff plan.
@@ -103,6 +107,20 @@ type MigrationStep struct {
 	// as if nothing had happened. A migration is the one place where half
 	// of something is worse than none of it.
 	SQLs []string
+
+	// run is a step whose statements depend on the table as it is when the
+	// step applies, which can differ from the table the plan read: an
+	// earlier step of the same run may have changed it. applyStep calls it
+	// inside the step's transaction, in place of SQL/SQLs, and records the
+	// statements it returns.
+	run func(tx *sql.Tx) ([]string, error)
+
+	// Remember lists the fields whose declared type this step makes true of
+	// the table. applyStep writes them to the declared-type catalog inside
+	// the step's own transaction, so the catalog never disagrees with a
+	// step that committed: a run can stop at a later step, and the next one
+	// must not restate the same column again.
+	Remember []EntityField
 
 	// Description is a one-line human summary used in plan/status output
 	// and in the audit table's `migration_kind` column. Stable:
@@ -131,6 +149,8 @@ func (s MigrationStep) migrationKind() string {
 		// planUniqueIndexes); using it as the audit suffix means
 		// audit log greps can distinguish indexes on the same table.
 		return "create_unique_index_" + s.Column
+	case StepChangeEnumSet:
+		return "change_enum_set_" + s.Column
 	}
 	return "unknown"
 }
@@ -345,10 +365,13 @@ func (m *Migrator) Run() (RunSummary, error) {
 			applied = append(applied, step)
 		}
 	}
-	// Only once every step has applied. The catalog says what the numbers
-	// in each column MEAN, so it has to describe the table as it now is —
-	// writing it earlier would record a claim the data had not caught up
-	// with. A blocked plan returns above and writes nothing.
+	// The catalog says what the numbers in each column MEAN. A step that
+	// gives a column its type has already written it, in its own
+	// transaction (see applyStep), so a run that stopped above left the
+	// catalog true of every step that committed. What is left is adopting
+	// the columns the catalog has never seen, and that waits until every
+	// step has applied: before then the declaration is a claim the data has
+	// not caught up with.
 	for _, ent := range m.entities {
 		if err := m.rememberDeclaredTypes(ent); err != nil {
 			return RunSummary{}, fmt.Errorf("record declared types for %s: %w", ent.Table, err)
@@ -364,9 +387,11 @@ func (m *Migrator) Run() (RunSummary, error) {
 
 // applyStep runs one step and records it, as one transaction.
 //
-// The audit row goes inside the transaction with the DDL it describes, not
-// after it: a crash between the two would leave the ledger claiming a
-// migration that did not happen, and the next boot would trust it.
+// The audit row and the declared types the step establishes go inside the
+// transaction with the DDL they describe, not after it: a crash or a later
+// failure between the two would leave the ledger claiming a migration that
+// did not happen, or the catalog describing data the step already changed,
+// and the next boot would trust either.
 func (m *Migrator) applyStep(step MigrationStep) error {
 	stmts := step.SQLs
 	if len(stmts) == 0 {
@@ -377,15 +402,29 @@ func (m *Migrator) applyStep(step MigrationStep) error {
 		return fmt.Errorf("migration %s on %s: begin: %w",
 			step.migrationKind(), step.Table, err)
 	}
-	for _, stmt := range stmts {
-		if strings.TrimSpace(stmt) == "" {
-			continue
-		}
-		if _, err := tx.Exec(stmt); err != nil {
+	if step.run != nil {
+		ran, err := step.run(tx)
+		if err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("migration %s on %s failed: %w",
 				step.migrationKind(), step.Table, err)
 		}
+		step.SQL, step.SQLs = "", ran
+	} else {
+		for _, stmt := range stmts {
+			if strings.TrimSpace(stmt) == "" {
+				continue
+			}
+			if _, err := tx.Exec(stmt); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("migration %s on %s failed: %w",
+					step.migrationKind(), step.Table, err)
+			}
+		}
+	}
+	if err := rememberFieldsTx(tx, step.Table, step.Remember); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("record declared types for %s: %w", step.Table, err)
 	}
 	if err := m.recordMigrationTx(tx, step); err != nil {
 		_ = tx.Rollback()
@@ -588,6 +627,7 @@ func (m *Migrator) planEntity(ent VEntity) ([]MigrationStep, error) {
 			Kind:        StepCreateTable,
 			Table:       ent.Table,
 			SQL:         buildCreateTableSQLNew(ent),
+			Remember:    ent.Fields,
 			Description: fmt.Sprintf("create table %s", ent.Table),
 		}}
 		// Indexes follow the CREATE TABLE so the column references
@@ -608,6 +648,7 @@ func (m *Migrator) planEntity(ent VEntity) ([]MigrationStep, error) {
 
 	var steps []MigrationStep
 	hasRows, _ := m.tableHasRows(ent.Table)
+	recreating := false
 
 	for _, f := range ent.Fields {
 		row, found := liveByName[f.Name]
@@ -623,6 +664,7 @@ func (m *Migrator) planEntity(ent VEntity) ([]MigrationStep, error) {
 		if blocked := assertCompatibleColumn(ent, f, row, hasRows, liveByName); blocked != nil {
 			if blocked.Kind == StepRecreateEmpty {
 				steps = append(steps, *blocked)
+				recreating = true
 				continue
 			}
 			steps = append(steps, *blocked)
@@ -632,12 +674,15 @@ func (m *Migrator) planEntity(ent VEntity) ([]MigrationStep, error) {
 
 	// The constructor set of an enum column, which the storage-type diff
 	// cannot see: a TEXT column with any set is just TEXT. The old set is
-	// recorded exactly in the CHECK the migrator itself wrote.
-	enumSteps, err := m.planEnumSets(ent, hasRows)
-	if err != nil {
-		return nil, err
+	// recorded exactly in the CHECK the migrator itself wrote. A table being
+	// recreated gets every declared CHECK from its new definition.
+	if !recreating {
+		enumSteps, err := m.planEnumSets(ent)
+		if err != nil {
+			return nil, err
+		}
+		steps = append(steps, enumSteps...)
 	}
-	steps = append(steps, enumSteps...)
 
 	// Columns the live table has and the declaration does not.
 	//
@@ -913,6 +958,7 @@ Fill in a constant and restart, or drop `+"`"+`Entity.notNull`+"`"+` to make the
 		Table:       ent.Table,
 		Column:      f.Name,
 		SQL:         fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s", quoteIdent(ent.Table), columnDefSQL(f)),
+		Remember:    []EntityField{f},
 		Description: fmt.Sprintf("add column %s.%s (%s)", ent.Table, f.Name, f.SQLType),
 	}, nil
 }
@@ -1060,6 +1106,7 @@ func assertCompatibleColumn(ent VEntity, f EntityField, live tableInfoRow, hasRo
 					Kind:        StepRecreateEmpty,
 					Table:       ent.Table,
 					SQLs:        buildRecreateEmptySQL(ent),
+					Remember:    ent.Fields,
 					Description: fmt.Sprintf("recreate empty table %s (nullability change)", ent.Table),
 				}
 			}
@@ -1211,11 +1258,7 @@ func columnDefSQL(f EntityField) string {
 		parts = append(parts, "NOT NULL")
 	}
 	if f.AcceptedCtors != nil {
-		quoted := make([]string, len(f.AcceptedCtors))
-		for i, t := range f.AcceptedCtors {
-			quoted[i] = "'" + strings.ReplaceAll(t, "'", "''") + "'"
-		}
-		parts = append(parts, "CHECK("+f.Name+" IN ("+strings.Join(quoted, ", ")+"))")
+		parts = append(parts, enumCheckSQL(f.Name, f.AcceptedCtors))
 	}
 	return strings.Join(parts, " ")
 }
@@ -1236,22 +1279,37 @@ func buildCreateTableSQLNew(e VEntity) string {
 	return "CREATE TABLE " + quoteIdent(e.Table) + " (" + strings.Join(cols, ", ") + ")"
 }
 
-// buildRecreateEmptySQL drops the (empty) table and recreates it
-// with the current declared schema. Wrapped in a transaction so a
-// failure mid-recreate doesn't leave the DB without the table.
+// buildRecreateEmptySQL replaces the (empty) table with one built from
+// the current declared schema. Run as one transaction by applyStep, so a
+// failure part-way leaves the original table as it was.
+//
+// The table has no rows, but its AUTOINCREMENT high-water mark still
+// matters: an id that was handed out and deleted must never be handed out
+// again, or a session still naming it signs in as whoever gets it next.
+// DROP TABLE deletes the table's sqlite_sequence row, so the new table is
+// created under another name first, takes over the old row's value, and is
+// renamed into place: RENAME carries its sqlite_sequence row with it.
 func buildRecreateEmptySQL(e VEntity) []string {
 	cols := make([]string, len(e.Fields))
+	serial := false
 	for i, f := range e.Fields {
 		cols[i] = columnDefSQL(f)
+		serial = serial || f.Serial
 	}
-	// Two statements, run as one transaction by applyStep. This used to be
-	// one string reading "BEGIN; DROP TABLE ...; CREATE TABLE ...; COMMIT"
-	// handed to a single Exec, which does not roll back on the driver we
-	// ship: a CREATE that failed left the DROP committed and the table gone.
-	return []string{
-		"DROP TABLE " + quoteIdent(e.Table),
-		"CREATE TABLE " + quoteIdent(e.Table) + " (" + strings.Join(cols, ", ") + ")",
+	tmp := e.Table + "_mar_recreate"
+	stmts := []string{
+		"CREATE TABLE " + quoteIdent(tmp) + " (" + strings.Join(cols, ", ") + ")",
 	}
+	if serial {
+		// The CREATE above made sure sqlite_sequence exists.
+		stmts = append(stmts, "INSERT INTO sqlite_sequence (name, seq) SELECT "+
+			quotedList([]string{tmp})+", seq FROM sqlite_sequence WHERE name = "+
+			quotedList([]string{e.Table}))
+	}
+	return append(stmts,
+		"DROP TABLE "+quoteIdent(e.Table),
+		"ALTER TABLE "+quoteIdent(tmp)+" RENAME TO "+quoteIdent(e.Table),
+	)
 }
 
 // sqlTypeForDDL returns the storage type to write into the CREATE /

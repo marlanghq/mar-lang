@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"database/sql"
 	"fmt"
 	"strings"
 )
@@ -125,18 +126,28 @@ func (m *Migrator) rememberDeclaredTypes(ent VEntity) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, f := range ent.Fields {
+	if err := rememberFieldsTx(tx, ent.Table, ent.Fields); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// rememberFieldsTx writes the declared type of each field into the catalog,
+// inside the caller's transaction: applyStep's, for the fields a step
+// establishes, so the catalog commits or rolls back with the step.
+func rememberFieldsTx(tx *sql.Tx, table string, fields []EntityField) error {
+	for _, f := range fields {
 		d := declaredTypeOf(f)
 		if _, err := tx.Exec(
 			`INSERT INTO `+declaredTypeCatalog+` (table_name, column_name, declared, scale)
 			 VALUES (?, ?, ?, ?)
 			 ON CONFLICT (table_name, column_name) DO UPDATE SET declared = excluded.declared, scale = excluded.scale`,
-			ent.Table, f.Name, d.Kind, d.Scale,
+			table, f.Name, d.Kind, d.Scale,
 		); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // planDeclaredTypeChanges compares the catalog with the declaration and says
@@ -188,8 +199,9 @@ func (m *Migrator) planOneTypeChange(ent VEntity, f EntityField, was, now declar
 	}
 	if was.Kind == "Date" && now.Kind == "Time" {
 		return &MigrationStep{
-			Kind:  StepRestateColumn,
-			Table: ent.Table,
+			Kind:     StepRestateColumn,
+			Table:    ent.Table,
+			Remember: []EntityField{f},
 			SQLs: []string{
 				fmt.Sprintf("UPDATE %s SET %s = %s * %d", quoteIdent(ent.Table), quoteIdent(f.Name), quoteIdent(f.Name), msPerDay),
 			},
@@ -231,8 +243,9 @@ func (m *Migrator) planScaleChange(ent VEntity, f EntityField, from, to int) (*M
 	if to > from {
 		factor := scaleFactor(to - from)
 		return &MigrationStep{
-			Kind:  StepRestateColumn,
-			Table: ent.Table,
+			Kind:     StepRestateColumn,
+			Table:    ent.Table,
+			Remember: []EntityField{f},
 			SQLs: []string{
 				fmt.Sprintf("UPDATE %s SET %s = %s * %d", table, col, col, factor),
 			},
@@ -268,8 +281,9 @@ func (m *Migrator) planScaleChange(ent VEntity, f EntityField, from, to int) (*M
 		}, nil
 	}
 	return &MigrationStep{
-		Kind:  StepRestateColumn,
-		Table: ent.Table,
+		Kind:     StepRestateColumn,
+		Table:    ent.Table,
+		Remember: []EntityField{f},
 		SQLs: []string{
 			fmt.Sprintf("UPDATE %s SET %s = %s / %d", table, col, col, factor),
 		},
@@ -315,8 +329,9 @@ func (m *Migrator) planTimeToDate(ent VEntity, f EntityField) (*MigrationStep, e
 		}, nil
 	}
 	return &MigrationStep{
-		Kind:  StepRestateColumn,
-		Table: ent.Table,
+		Kind:     StepRestateColumn,
+		Table:    ent.Table,
+		Remember: []EntityField{f},
 		SQLs: []string{
 			fmt.Sprintf("UPDATE %s SET %s = %s / %d", table, col, col, msPerDay),
 		},

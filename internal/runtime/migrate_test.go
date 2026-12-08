@@ -606,3 +606,32 @@ func indentedBlock(hint string) string {
 	}
 	return strings.Join(out, "\n")
 }
+
+// Recreating an empty table still has to keep its AUTOINCREMENT high-water
+// mark: the table being empty says nothing about which ids were handed out.
+func TestMigrate_NullabilityChange_EmptyTable_KeepsTheHighWaterMark(t *testing.T) {
+	db := openTempDB(t)
+	if _, err := NewMigrator(db, []VEntity{notesEntity()}).Run(); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO notes (body) VALUES ('a'), ('b')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM notes`); err != nil {
+		t.Fatal(err)
+	}
+	relaxed := VEntity{Table: "notes", Fields: []EntityField{
+		{Name: "id", SQLType: "INTEGER", NotNull: true, Serial: true},
+		{Name: "body", SQLType: "TEXT"},
+	}}
+	if _, err := NewMigrator(db, []VEntity{relaxed}).Run(); err != nil {
+		t.Fatalf("relax migrate: %v", err)
+	}
+	res, err := db.Exec(`INSERT INTO notes (body) VALUES (NULL)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, _ := res.LastInsertId(); id != 3 {
+		t.Fatalf("ids 1 and 2 were handed out already; the next row has to get 3, got %d", id)
+	}
+}

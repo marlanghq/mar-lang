@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"database/sql"
 	"fmt"
 	"regexp"
 	"strings"
@@ -21,10 +22,38 @@ import (
 // The old set is recorded, exactly, in the CHECK text the migrator itself
 // wrote: `PRAGMA table_info` merely does not return it. sqlite_master does.
 
-// checkInPattern matches the CHECK the migrator emits in columnDefSQL:
-// `CHECK(<column> IN ('A', 'B'))`. Anchored on the column name so a table with
-// several enum columns yields the right one.
-var checkInPattern = regexp.MustCompile(`(?i)CHECK\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s+IN\s*\(([^)]*)\)\s*\)`)
+// checkInPattern matches the CHECK that holds an enum column's constructor
+// set: `CHECK("<column>" IN ('A', 'B'))`, which is what columnDefSQL writes.
+// SQLite reads a bare column name the same as a quoted one, and a table's
+// definition can hold either, so both are matched: group 1 is a quoted name,
+// group 2 a bare one, group 3 the list. Anchored on the column name so a
+// table with several enum columns yields the right one.
+var checkInPattern = regexp.MustCompile(`(?i)CHECK\s*\(\s*(?:"((?:[^"]|"")+)"\s*|([A-Za-z_][A-Za-z0-9_]*)\s+)IN\s*\(([^)]*)\)\s*\)`)
+
+// enumCheckSQL is the CHECK that holds a column's constructor set. The column
+// is quoted like everywhere else it is named, so a field called `order` or
+// `group`, reserved words in SQL, is a column like any other.
+func enumCheckSQL(column string, tags []string) string {
+	return "CHECK(" + quoteIdent(column) + " IN (" + quotedList(tags) + "))"
+}
+
+// findEnumCheck locates a column's constructor-set CHECK in a table
+// definition. Returns the bounds of the whole CHECK and of its list, or nil
+// when the column has none.
+func findEnumCheck(ddl, column string) (check, list []int) {
+	for _, loc := range checkInPattern.FindAllStringSubmatchIndex(ddl, -1) {
+		name := ""
+		if loc[2] >= 0 {
+			name = strings.ReplaceAll(ddl[loc[2]:loc[3]], `""`, `"`)
+		} else {
+			name = ddl[loc[4]:loc[5]]
+		}
+		if strings.EqualFold(name, column) {
+			return loc[0:2], loc[6:8]
+		}
+	}
+	return nil, nil
+}
 
 // liveEnumSet reads the constructor set a column's CHECK currently enforces.
 // Returns ok=false when the column has no CHECK, which is what a column that
@@ -37,21 +66,19 @@ func (m *Migrator) liveEnumSet(table, column string) ([]string, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	for _, match := range checkInPattern.FindAllStringSubmatch(ddl, -1) {
-		if !strings.EqualFold(match[1], column) {
+	_, list := findEnumCheck(ddl, column)
+	if list == nil {
+		return nil, false, nil
+	}
+	var tags []string
+	for _, raw := range strings.Split(ddl[list[0]:list[1]], ",") {
+		raw = strings.TrimSpace(raw)
+		if len(raw) < 2 || raw[0] != '\'' || raw[len(raw)-1] != '\'' {
 			continue
 		}
-		var tags []string
-		for _, raw := range strings.Split(match[2], ",") {
-			raw = strings.TrimSpace(raw)
-			if len(raw) < 2 || raw[0] != '\'' || raw[len(raw)-1] != '\'' {
-				continue
-			}
-			tags = append(tags, strings.ReplaceAll(raw[1:len(raw)-1], "''", "'"))
-		}
-		return tags, true, nil
+		tags = append(tags, strings.ReplaceAll(raw[1:len(raw)-1], "''", "'"))
 	}
-	return nil, false, nil
+	return tags, true, nil
 }
 
 // planEnumSets compares each enum column's declared constructors against the
@@ -68,15 +95,11 @@ func (m *Migrator) liveEnumSet(table, column string) ([]string, bool, error) {
 // widening goes out FIRST and applies, so the operator's own
 // `UPDATE t SET c = 'New' WHERE c = 'Old'` is not rejected by a constraint
 // quoting a set their source no longer contains. The next boot then narrows.
-func (m *Migrator) planEnumSets(ent VEntity, hasRows bool) ([]MigrationStep, error) {
+func (m *Migrator) planEnumSets(ent VEntity) ([]MigrationStep, error) {
 	var steps []MigrationStep
 	var blocked *MigrationStep
 
-	widened := ent
-	widenedFields := append([]EntityField(nil), ent.Fields...)
-	needsWidening := false
-
-	for i, f := range ent.Fields {
+	for _, f := range ent.Fields {
 		if f.AcceptedCtors == nil {
 			continue
 		}
@@ -87,10 +110,8 @@ func (m *Migrator) planEnumSets(ent VEntity, hasRows bool) ([]MigrationStep, err
 		if !ok || sameTagSet(live, f.AcceptedCtors) {
 			continue
 		}
-		removed := missingFrom(live, f.AcceptedCtors)
-		added := missingFrom(f.AcceptedCtors, live)
-
-		if len(removed) > 0 {
+		target := f.AcceptedCtors
+		if removed := missingFrom(live, f.AcceptedCtors); len(removed) > 0 {
 			held, err := m.tagsStillHeld(ent.Table, f.Name, removed)
 			if err != nil {
 				return nil, err
@@ -106,66 +127,138 @@ func (m *Migrator) planEnumSets(ent VEntity, hasRows bool) ([]MigrationStep, err
 				// A rename is an addition and a removal at once. Widen
 				// first so the operator's UPDATE is not refused by the
 				// old constraint, then let the block stop the boot.
-				if len(added) > 0 {
-					widenedFields[i].AcceptedCtors = union(live, f.AcceptedCtors)
-					needsWidening = true
+				if len(missingFrom(f.AcceptedCtors, live)) == 0 {
+					continue
 				}
-				continue
+				target = union(live, f.AcceptedCtors)
 			}
 		}
-		// Nothing departing is still held: the declared set is reachable
-		// in one rebuild, whether it widened, narrowed, or both.
-		widenedFields[i].AcceptedCtors = f.AcceptedCtors
-		needsWidening = true
-		_ = hasRows
+		steps = append(steps, changeEnumSetStep(ent.Table, f.Name, target))
 	}
 
-	if needsWidening {
-		widened.Fields = widenedFields
-		rebuild, err := m.buildRebuildSteps(widened)
-		if err != nil {
-			return nil, err
-		}
-		steps = append(steps, rebuild...)
-	}
 	if blocked != nil {
 		steps = append(steps, *blocked)
 	}
 	return steps, nil
 }
 
-// buildRebuildSteps rewrites a table to a new definition, keeping every row.
-// SQLite cannot alter a CHECK in place, so this is the copy-and-swap it
-// documents, run as ONE transaction by applyStep: a failure part-way leaves
-// the original table exactly as it was.
-func (m *Migrator) buildRebuildSteps(ent VEntity) ([]MigrationStep, error) {
-	tmp := ent.Table + "_mar_rebuild"
-	cols := make([]string, len(ent.Fields))
-	defs := make([]string, len(ent.Fields))
-	for i, f := range ent.Fields {
-		cols[i] = quoteIdent(f.Name)
-		defs[i] = columnDefSQL(f)
+// changeEnumSetStep sets the constructors a column's CHECK accepts, without
+// moving a row.
+//
+// SQLite has no ALTER for a CHECK, and the general way around that, copying
+// the rows into a new table, dropping the old one and renaming the copy,
+// rewrites much more than the constraint. Measured on the driver we ship:
+// the columns no field declares are lost with their data, DROP TABLE deletes
+// the AUTOINCREMENT high-water mark so the ids of deleted rows are handed out
+// again (and a session still naming a deleted user signs in as the next one),
+// the indexes and triggers go with the old table, and with foreign keys on,
+// DROP TABLE first deletes every row, which runs ON DELETE CASCADE in the
+// tables that point at this one.
+//
+// A CHECK is not part of how a row is stored. It exists only as text in the
+// table's definition in sqlite_master and is evaluated when a row is written,
+// so changing that text changes the constraint and nothing else. SQLite
+// documents this procedure for constraint changes
+// (https://www.sqlite.org/lang_altertable.html#otheralter): edit the
+// definition under writable_schema, then bump schema_version so every
+// connection reads it again, all in one transaction.
+//
+// The statements are worked out when the step applies, from the definition as
+// it is then: an earlier step of the same run may have added a column to it.
+func changeEnumSetStep(table, column string, tags []string) MigrationStep {
+	return MigrationStep{
+		Kind:   StepChangeEnumSet,
+		Table:  table,
+		Column: column,
+		run: func(tx *sql.Tx) ([]string, error) {
+			return rewriteEnumCheck(tx, table, column, tags)
+		},
+		Description: fmt.Sprintf("set the constructors %s.%s accepts to %s",
+			table, column, strings.Join(tags, ", ")),
 	}
-	list := strings.Join(cols, ", ")
+}
 
+// rewriteEnumCheck replaces a column's CHECK in the table definition and
+// returns the statements it ran, for the audit row.
+//
+// Two checks run inside the transaction, after the new definition is in
+// place, and either one rolls it back. Reading the table makes SQLite parse
+// the new definition, so one that does not parse fails here instead of
+// leaving a database that cannot be opened. And no row may hold a constructor
+// outside the new set: the plan looked, but another writer can add one before
+// the step applies, and SQLite never checks a CHECK against rows already
+// stored.
+func rewriteEnumCheck(tx *sql.Tx, table, column string, tags []string) ([]string, error) {
+	var ddl string
+	if err := tx.QueryRow(
+		`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, table,
+	).Scan(&ddl); err != nil {
+		return nil, err
+	}
+	check, _ := findEnumCheck(ddl, column)
+	if check == nil {
+		return nil, fmt.Errorf("the definition of %s has no CHECK for %s: %s", table, column, ddl)
+	}
+	rewritten := ddl[:check[0]] + enumCheckSQL(column, tags) + ddl[check[1]:]
+
+	var version int64
+	if err := tx.QueryRow(`PRAGMA schema_version`).Scan(&version); err != nil {
+		return nil, err
+	}
 	stmts := []string{
-		"CREATE TABLE " + quoteIdent(tmp) + " (" + strings.Join(defs, ", ") + ")",
-		"INSERT INTO " + quoteIdent(tmp) + " (" + list + ") SELECT " + list + " FROM " + quoteIdent(ent.Table),
-		"DROP TABLE " + quoteIdent(ent.Table),
-		"ALTER TABLE " + quoteIdent(tmp) + " RENAME TO " + quoteIdent(ent.Table),
+		"PRAGMA writable_schema = ON",
+		"UPDATE sqlite_master SET sql = " + quotedList([]string{rewritten}) +
+			" WHERE type = 'table' AND name = " + quotedList([]string{table}),
+		fmt.Sprintf("PRAGMA schema_version = %d", version+1),
+		"PRAGMA writable_schema = OFF",
 	}
-	// The indexes went with the old table; the declaration is the record of
-	// which ones should exist.
-	for _, idxCols := range ent.UniqueIndexes {
-		name := uniqueIndexName(ent.Table, idxCols)
-		stmts = append(stmts, buildCreateUniqueIndexSQL(ent.Table, name, idxCols))
+	var err error
+	for _, stmt := range stmts[:3] {
+		if _, err = tx.Exec(stmt); err != nil {
+			break
+		}
 	}
-	return []MigrationStep{{
-		Kind:        StepRecreateEmpty,
-		Table:       ent.Table,
-		SQLs:        stmts,
-		Description: fmt.Sprintf("rewrite %s to match its declared constructor sets (keeping every row)", ent.Table),
-	}}, nil
+	// writable_schema belongs to the connection, not to the transaction: a
+	// rollback leaves it on. It goes off whatever happened above.
+	if _, offErr := tx.Exec(stmts[3]); err == nil {
+		err = offErr
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	held, err := tagsOutside(tx, table, column, tags)
+	if err != nil {
+		return nil, err
+	}
+	if len(held) > 0 {
+		return nil, enumTagStillHeldError(table, column, held, tags)
+	}
+	return stmts, nil
+}
+
+// tagsOutside returns the values rows hold that are not in tags, with their
+// counts, in the same shape tagsStillHeld reports them.
+func tagsOutside(tx *sql.Tx, table, column string, tags []string) ([]string, error) {
+	col := quoteIdent(column)
+	rows, err := tx.Query(
+		"SELECT " + col + ", count(*) FROM " + quoteIdent(table) +
+			" WHERE " + col + " NOT IN (" + quotedList(tags) + ")" +
+			" GROUP BY " + col + " ORDER BY " + col)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var held []string
+	for rows.Next() {
+		var tag string
+		var n int
+		if err := rows.Scan(&tag, &n); err != nil {
+			return nil, err
+		}
+		held = append(held, fmt.Sprintf("%s (%d row%s)", tag, n, plural(n, "")))
+	}
+	return held, rows.Err()
 }
 
 // tagsStillHeld returns which of the departing tags any row still holds.

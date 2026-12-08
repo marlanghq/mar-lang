@@ -148,7 +148,7 @@ duplication between `auth.EnsureSchema` and the new `Migrator`.
 CREATE TABLE IF NOT EXISTS _mar_schema_migrations (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     table_name      TEXT    NOT NULL,
-    migration_kind  TEXT    NOT NULL,    -- create_table | add_column_<n> | recreate_empty | create_index_<n>
+    migration_kind  TEXT    NOT NULL,    -- create_table | add_column_<n> | recreate_empty | create_index_<n> | change_enum_set_<n>
     sql_text        TEXT    NOT NULL,
     applied_at      INTEGER NOT NULL     -- unix millis
 );
@@ -347,7 +347,41 @@ If the user changes `name : String` (notNull) to `name : Maybe String`
 table is empty (often the case in dev), the migrator drops the table
 and recreates with the new schema. Loses zero rows.
 
+The new table keeps the old one's AUTOINCREMENT high-water mark. An
+empty table can still have handed out ids, and a deleted user's id must
+never go to the next one, or a session still naming it signs in as them.
+
 This was already in the lispy version; keep it.
+
+### Enum constructor changes → the CHECK is rewritten in place
+
+An `Entity.enum` column stores the tag as TEXT with a
+`CHECK("<column>" IN (...))`. Adding constructors widens the CHECK.
+Removing one narrows it when no row holds it, and blocks with an
+`UPDATE` hint when some row does. A rename is one addition and one
+removal: the widening applies first, so the hint's `UPDATE` is accepted,
+and the next boot narrows.
+
+SQLite has no ALTER for a CHECK, and the migrator does not copy the
+table to change one: a copy loses the AUTOINCREMENT high-water mark,
+the columns no field declares, the indexes and triggers, and (with
+foreign keys on) runs `ON DELETE CASCADE` in the tables that point at
+it. A CHECK is only text in the table's definition, so the migrator
+edits that text with SQLite's documented procedure for constraint
+changes (`writable_schema`, then `schema_version` + 1), in one
+transaction that also verifies the definition parses and that no row
+holds a constructor outside the new set. The rows are not touched.
+
+### Changes the storage type cannot see → `_mar_column_types`
+
+`Int`, `Time`, `Date` and `Decimal` at any scale are all INTEGER, so
+`_mar_column_types` records what each column was declared as. A Decimal
+scale change multiplies (or exactly divides) the stored coefficients,
+and Date ↔ Time converts days and midnights; any other change between
+them blocks. Every step that gives a column its type (create table, add
+column, recreate, restate) writes the catalog row in its own
+transaction, so a run that stops at a later step leaves the catalog
+true of everything that committed, and no restate is applied twice.
 
 ### Primary key changes → blocked with no automatic fix
 
@@ -417,7 +451,8 @@ migrator per se, but spec it here for completeness.
    column, restart → boot succeeds, warning logged.
 9. **Crash mid-migration**: simulate by killing the process during
    `Migrator.Run()`; restart should pick up where left off (each
-   statement is its own transaction; idempotent by design).
+   step is one transaction, carrying its audit row and the declared
+   types it establishes; idempotent by design).
 10. **History audit**: `SELECT * FROM _mar_schema_migrations
     ORDER BY id` returns every applied step in order.
 11. **CI plan command**: `mar migrate plan` against a DB with a
