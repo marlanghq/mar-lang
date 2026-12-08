@@ -383,10 +383,12 @@ func (ix valueIndex) definition(mod string, e ast.Expr) (ast.Expr, string, bool)
 			}
 		}
 	case *ast.EQualified:
+		// The checker has already replaced an import alias with the module
+		// it stands for (import_alias.go), so the qualifier is a module name.
 		qualifier := strings.Join(n.Module, ".")
 		for _, imp := range ix.imports[mod] {
 			from := strings.Join(imp.Module, ".")
-			if imp.Alias == qualifier || (imp.Alias == "" && from == qualifier) {
+			if from == qualifier {
 				if body, ok := ix.bodies[from][n.Name]; ok {
 					return body, from, true
 				}

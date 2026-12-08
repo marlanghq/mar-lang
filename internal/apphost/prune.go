@@ -146,31 +146,14 @@ func (idx *declIndex) walk(from string, e ast.Expr) {
 			idx.reach(m, x.Name)
 		}
 	case *ast.EQualified:
-		// An alias (`import Backend.Notes as N`) resolves to a module the
-		// index may not know under that name; candidates() covers the bare
-		// case, and an unknown module here simply finds nothing.
+		// The checker has already replaced an import alias with the module it
+		// stands for, so the qualifier is a module name. An unknown module
+		// here simply finds nothing.
 		idx.reach(joinModuleName(x.Module), x.Name)
-		idx.reach(idx.resolveAlias(from, x.Module), x.Name)
 	}
 	// Every other kind reaches a declaration only through its children, if it
 	// has any (literals, EUnit, ECtor and EFieldAccessor have none).
 	ast.EachChild(e, func(child ast.Expr) { idx.walk(from, child) })
-}
-
-// resolveAlias maps `import Backend.Notes as N` so that `N.notes` finds the
-// module it was aliased to. Returns the path unchanged when it is not an alias.
-func (idx *declIndex) resolveAlias(from string, path ast.ModuleName) string {
-	name := joinModuleName(path)
-	mod, ok := idx.inMod[from]
-	if !ok || len(path) != 1 {
-		return name
-	}
-	for _, imp := range mod.Imports {
-		if imp.Alias == path[0] {
-			return joinModuleName(imp.Module)
-		}
-	}
-	return name
 }
 
 // backendOnlyLeak reports a declaration that survived pruning and still calls

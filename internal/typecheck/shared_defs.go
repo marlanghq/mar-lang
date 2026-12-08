@@ -24,16 +24,13 @@ func checkSharedDefs(mod *ast.Module) error {
 			local[v.Name] = true
 		}
 	}
-	// The names App goes by in this module, and whether `shared` is App's
-	// when written bare.
-	appNames := map[string]bool{"App": true}
+	// Whether `shared` is App's when written bare. Written qualified it is
+	// always `App.shared`: an import alias of App has already been replaced
+	// with App by the time this runs (import_alias.go).
 	bare := false
 	for _, imp := range mod.Imports {
 		if strings.Join(imp.Module, ".") != "App" {
 			continue
-		}
-		if imp.Alias != "" {
-			appNames[imp.Alias] = true
 		}
 		if imp.Exposing.All {
 			bare = true
@@ -47,7 +44,7 @@ func checkSharedDefs(mod *ast.Module) error {
 	isShared := func(e ast.Expr, bound scope) bool {
 		switch n := e.(type) {
 		case *ast.EQualified:
-			return n.Name == "shared" && appNames[strings.Join(n.Module, ".")]
+			return n.Name == "shared" && strings.Join(n.Module, ".") == "App"
 		case *ast.EVar:
 			// A parameter, a local binding or a definition of this module
 			// named `shared` is not App's.

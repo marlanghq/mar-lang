@@ -142,6 +142,7 @@ Rules:
 - **Private by default.** Only what's in `exposing (...)` is visible.
 - **A module's own names come first.** A constructor the module declares, of a custom type or a record alias, hides one with the same name that an import exposes, as in Elm. The imported one is still reachable qualified: `Geo.Point`.
 - **Between two imports, the later one wins.** When two imports both expose a name, the bare name means the one from the import listed last, and the other is reachable qualified. Elm refuses such a bare name as ambiguous.
+- **`import Backend.Notes as Notes`** gives a module a shorter name: `Notes.all` reaches what `Backend.Notes.all` reaches, values, constructors and types alike, and the full name still works. Two imports may share a name, and it may also be the name of a builtin module: each name goes to the one module that has it, and a name that more than one of them has is an error, as in Elm.
 - **`exposing (..)`** is recommended for builder DSLs (`Entity`, `Default`); qualified imports are recommended for `Repo` and similar.
 
 ### 2.4 Migrations

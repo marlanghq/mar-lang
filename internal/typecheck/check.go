@@ -213,6 +213,12 @@ func CheckModuleWith(
 		}
 	}
 
+	// `import A as B`: every `B.name` becomes the module that has the name,
+	// before anything below reads a qualifier. See import_alias.go.
+	if err := resolveImportAliases(mod, valueEnv, tEnv); err != nil {
+		return nil, err
+	}
+
 	// Two declarations of one name is a whole-module question, so it is
 	// asked here: before Pass 1 overwrites the first declaration with the
 	// second, and long before orderValueDecls indexes a deduplicated list
