@@ -286,6 +286,7 @@ If the field is absent or `[]`:
 - Boot proceeds normally; `_mar_admin_*` tables still get created.
 - `/_mar/admin` still serves the login page.
 - Any login attempt fails (no email is in the empty `_mar_admins`), returns the same generic "code sent if recognized" response.
+- The panel never sends a code, so it needs no SMTP: an app with no admins and no `Auth.config` starts in production without a `mail` block.
 - Net effect: panel exists but is inaccessible. Safe default for projects that haven't set up admins yet.
 
 But "safe default + silent" is a footgun: developers who don't know the panel exists never benefit from it. We emit a discovery warning so the feature surfaces itself:
@@ -316,12 +317,12 @@ Three layers because each catches a different audience: `mar dev` for the develo
 
 ### 4.3 Production validation
 
-The build-time production-config check (which today exists for `Auth.config` use → `auth.sessionSecret` + `mail` block required) gets one extension: **a non-empty `admins` list also triggers the `auth.sessionSecret` requirement**, because admin session cookies use the same HMAC key (see §3.2a). It does *not* trigger the `mail` requirement on its own, admin codes can fall back to terminal output in dev, and a project that ships to prod with admins but no SMTP will get a runtime warning rather than a build-time error (since admin login simply won't work, but the rest of the app can).
+The build-time production-config check (which today exists for `Auth.config` use → `auth.sessionSecret` + `mail` block required) gets one extension: **a non-empty `admins` list also triggers the `auth.sessionSecret` requirement**, because admin session cookies use the same HMAC key (see §3.2a). It does *not* trigger the `mail` requirement on its own: admin codes print to the terminal in dev, and production checks mail at boot instead. A binary with at least one admin and no usable SMTP refuses to start, because each admin code would otherwise be printed to the log stream; with SMTP configured, it connects to the server at boot and refuses to start when that fails, the same two checks user sign-in gets. With no admins the panel sends nothing, and neither check applies to it.
 
 What the check does NOT enforce:
 
 - **Non-empty `admins` itself.** Admin is opt-in, many projects (single dev, internal tools, CLI-only apps) won't bother. Empty list = panel exists but is inaccessible (see §4.2 for the discovery warnings).
-- **`mail` when only `admins` is set.** Belongs in a runtime check, not build (so the project can still ship and operate fine without admin login working).
+- **`mail` when only `admins` is set.** The boot check above covers it: the build passes, and the binary refuses to start until SMTP is configured.
 
 ## 5. CLI: `mar admin`
 
@@ -425,7 +426,7 @@ Considered briefly and rejected: the whole design rests on **`mar.json` is the s
 Reusing the app's SMTP from `mar.json["mail"]` means:
 
 - **Dev**: no SMTP configured → admin panel codes print to the terminal alongside auth codes (same `MailSink.Stdout` path the framework already uses).
-- **Prod**: SMTP configured → codes sent via that transport. If `mail` block is missing in prod, the existing build-time check already fails the build with a clear error before deploy completes.
+- **Prod**: SMTP configured → codes sent via that transport, and boot refuses to start when it cannot connect to that server. If the `mail` block is missing in prod and at least one admin is listed, the binary refuses to start rather than print codes to its log stream (for an app with `Auth.config`, a production build already asks for the `mail` block).
 
 Net: admin panel works in dev with zero config, works in prod with the same SMTP config the app already needs. No new admin-specific configuration surface.
 

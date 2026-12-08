@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"mar/internal/admin"
 	"mar/internal/auth"
 	"mar/internal/project"
 	"mar/internal/ratelimit"
@@ -98,14 +99,10 @@ func SMTP() auth.SMTPConfig {
 // valid code to stdout, which on Fly / journald means the code lands in
 // the production log stream. Security audit 2026-07-15, finding #6.
 //
-// Two surfaces can send:
-//
-//   - user auth  - mounted when the program called Auth.config and a
-//     session secret is plumbed;
-//   - admin panel: mounted on any project with a session secret and a
-//     database, with NO Auth.config required. This is the one the audit
-//     found: an admin-only project has no Auth.config, so it slipped
-//     past the user-auth checks entirely.
+// The surfaces that can send are the ones codeSenders reports. An app
+// with neither has no code to deliver, so it boots without SMTP: the
+// admin panel of an app with no admins still mounts, and answers every
+// sign-in without sending anything.
 //
 // Failing at boot (rather than per request) follows the house rule the
 // repo already applies to a short sessionSecret and to a bad SMTP
@@ -116,8 +113,7 @@ func guardMailSink() error {
 	if cfg.Complete() || cfg.AllowStdoutSink {
 		return nil
 	}
-	userAuth := runtime.CurrentAuth() != nil && AuthSecret() != ""
-	adminPanel := AuthSecret() != "" && runtime.CurrentDBPath() != ""
+	userAuth, adminPanel := codeSenders()
 	if !userAuth && !adminPanel {
 		return nil
 	}
@@ -139,6 +135,44 @@ func guardMailSink() error {
 			"or run this project with `mar dev`, where printing the code locally "+
 			"is the intended behavior.",
 		surface)
+}
+
+// codeSenders reports which surfaces can email a one-time code:
+//
+//   - user auth: mounted when the program called Auth.config and a
+//     session secret is plumbed;
+//   - admin panel: mounted on any project with a session secret and a
+//     database, with no Auth.config required. It emails a code only to
+//     an address in _mar_admins, which boot syncs from mar.json's
+//     `admins`, so it can send exactly when that table has a row.
+//
+// When the table cannot be read the panel counts as a sender, so a
+// check built on this refuses rather than lets through.
+func codeSenders() (userAuth, adminPanel bool) {
+	userAuth = runtime.CurrentAuth() != nil && AuthSecret() != ""
+	if AuthSecret() == "" || runtime.CurrentDBPath() == "" {
+		return userAuth, false
+	}
+	db, err := adminDB()
+	if err != nil {
+		return userAuth, true
+	}
+	admins, err := admin.ListAdmins(db)
+	return userAuth, err != nil || len(admins) > 0
+}
+
+// checkMailAtBoot runs both boot-time mail checks for every surface that
+// can send a code: guardMailSink refuses a sender with no SMTP behind it,
+// and maybeVerifySMTP refuses one whose SMTP does not answer. An app with
+// no sender passes both, whatever mar.json's `mail` block holds.
+func checkMailAtBoot() error {
+	if err := guardMailSink(); err != nil {
+		return err
+	}
+	if userAuth, adminPanel := codeSenders(); !userAuth && !adminPanel {
+		return nil
+	}
+	return maybeVerifySMTP()
 }
 
 // maybeVerifySMTP runs the boot-time SMTP connectivity check. Returns

@@ -489,7 +489,7 @@ the framework switches the email transport to a **dev sink** that:
 2. Pushes the email into the dev dock's "Mail" panel (a new panel registered when `Auth.config` is detected in the app), so the developer can read codes without a real inbox.
 3. Returns success to the handler so the flow continues end-to-end.
 
-In production builds (`mar build`), this sink is unavailable; missing SMTP config makes `Auth.config` log a startup warning and `request-code` returns `EmailDeliveryFailed`.
+In production builds (`mar build`), this sink is unavailable: a binary whose `Auth.config` (or admin panel with at least one admin) would send a code with no usable SMTP refuses to start, and one whose SMTP does not answer at boot refuses to start too.
 
 ## 10. iOS
 

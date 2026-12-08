@@ -369,8 +369,8 @@ func ValidateProductionConfig(projectDir string) error {
 	// Two triggers for sessionSecret + mail config:
 	//   - User auth (Auth.config registered): needs both.
 	//   - Admin panel (mar.json admins non-empty): needs sessionSecret
-	//     (shared HMAC) but mail is best-effort (admin login degrades
-	//     to "doesn't work" rather than blocking the whole app).
+	//     (shared HMAC); mail is checked when the binary boots instead
+	//     (jsserve.checkMailAtBoot), not here.
 	authInUse := runtime.CurrentAuth() != nil
 	adminInUse := manifest != nil && len(manifest.Admins) > 0
 	if !authInUse && !adminInUse {
@@ -382,8 +382,8 @@ func ValidateProductionConfig(projectDir string) error {
 		missing = append(missing, `"auth": { "sessionSecret": "env:SESSION_SECRET" }`)
 	}
 	// Mail required only when user-auth is in use. Admin-only projects
-	// can still ship: the panel just won't be able to send codes
-	// until SMTP is configured (logged at boot).
+	// still build; the binary refuses to start without SMTP while an
+	// admin is listed (jsserve.checkMailAtBoot).
 	if authInUse {
 		if manifest == nil || manifest.Mail == nil {
 			// Multi-line JSON snippet so the operator can paste

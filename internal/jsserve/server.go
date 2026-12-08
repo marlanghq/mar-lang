@@ -628,35 +628,28 @@ func newServerHandler(lp *LiveProgram, hub *ReloadHub) (http.Handler, error) {
 		mux.HandleFunc("/_mar/reload", hub.ServeReload)
 	}
 
+	// Mail: before either surface that emails one-time codes (user
+	// sign-in, the admin panel with at least one admin) mounts, refuse
+	// to boot if the codes would have nowhere to go but the log stream,
+	// and validate that the SMTP config, if any, actually works. The
+	// boot SMTP check connects, runs STARTTLS, authenticates, and
+	// disconnects. Failures here mean the deploy would silently swallow
+	// every sign-in attempt (auth.Send would error per request); failing
+	// fast at boot surfaces the misconfiguration immediately.
+	//
+	// The SMTP check is skipped when SMTP isn't configured (Host empty,
+	// dev's stdout sink path). To boot without SMTP verification, omit
+	// the `mail.from` field from mar.json: there's no env-var escape
+	// hatch, by design.
+	if err := checkMailAtBoot(); err != nil {
+		return nil, err
+	}
+
 	// Auth: when the user called Auth.config in their program, the
 	// runtime registered a non-nil VAuth. Combined with a configured
 	// session secret (from mar.json or .mar/dev-secrets.json), we
 	// mount the framework HTTP endpoints at /_auth/*.
-	//
-	// Before mounting the handlers, validate that the SMTP config:
-	// if any: actually works. The boot SMTP check connects, runs
-	// STARTTLS, authenticates, and disconnects. Failures here mean
-	// the deploy would silently swallow every sign-in attempt
-	// (auth.Send would error per request); failing fast at boot
-	// surfaces the misconfiguration immediately.
-	//
-	// Skipped automatically when SMTP isn't configured (Host empty,
-	// dev's stdout sink path). To boot without SMTP verification,
-	// omit the `mail.from` field from mar.json: there's no env-var
-	// escape hatch, by design.
-	// Before either mail-sending surface mounts, refuse to boot if the
-	// codes would have nowhere to go but the log stream. Covers user
-	// auth AND the admin panel: the admin panel is the case that
-	// motivated this, since an admin-only project needs no Auth.config
-	// and so slipped past every check below.
-	if err := guardMailSink(); err != nil {
-		return nil, err
-	}
-
 	if runtime.CurrentAuth() != nil && AuthSecret() != "" {
-		if err := maybeVerifySMTP(); err != nil {
-			return nil, err
-		}
 		mountAuthHandlers(mux)
 	}
 

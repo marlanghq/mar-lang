@@ -1,9 +1,12 @@
 package jsserve
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"mar/internal/admin"
 	"mar/internal/auth"
 	"mar/internal/runtime"
 )
@@ -29,10 +32,31 @@ func withAuthState(t *testing.T, secret string, cfg auth.SMTPConfig, dbPath stri
 	runtime.SetDBPath(dbPath)
 }
 
-// The motivating case: admin panel reachable (secret + db), no SMTP,
-// no dev sink. This is what an admin-only Fly deploy looked like.
+// adminDatabase makes a database the way a binary's boot leaves it: the
+// admin tables exist and _mar_admins holds exactly `admins`, the list
+// mar.json gave. Returns its path.
+func adminDatabase(t *testing.T, admins ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "guard.db")
+	prevDB := runtime.CurrentDBPath()
+	t.Cleanup(func() { runtime.SetDBPath(prevDB) })
+	runtime.SetDBPath(path)
+	db, err := runtime.OpenDB()
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if _, _, err := admin.Boot(db, admins, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("admin boot: %v", err)
+	}
+	return path
+}
+
+// The motivating case: admin panel reachable (secret + db) with an admin
+// to email, no SMTP, no dev sink: an admin-only Fly deploy with no `mail`
+// block.
 func TestGuardMailSinkRefusesAdminOnlyWithoutSMTP(t *testing.T) {
-	withAuthState(t, "a-secret-long-enough-for-the-panel", auth.SMTPConfig{}, "/tmp/guard-test.db")
+	withAuthState(t, "a-secret-long-enough-for-the-panel", auth.SMTPConfig{},
+		adminDatabase(t, "ops@example.com"))
 
 	err := guardMailSink()
 	if err == nil {
@@ -49,7 +73,7 @@ func TestGuardMailSinkRefusesAdminOnlyWithoutSMTP(t *testing.T) {
 // `mar dev` opts into the sink, so the same configuration must boot.
 func TestGuardMailSinkAllowsDevSink(t *testing.T) {
 	withAuthState(t, "a-secret-long-enough-for-the-panel",
-		auth.SMTPConfig{AllowStdoutSink: true}, "/tmp/guard-test.db")
+		auth.SMTPConfig{AllowStdoutSink: true}, adminDatabase(t, "ops@example.com"))
 
 	if err := guardMailSink(); err != nil {
 		t.Fatalf("mar dev must still boot without SMTP, got: %v", err)
@@ -60,7 +84,7 @@ func TestGuardMailSinkAllowsDevSink(t *testing.T) {
 func TestGuardMailSinkAllowsCompleteSMTP(t *testing.T) {
 	withAuthState(t, "a-secret-long-enough-for-the-panel",
 		auth.SMTPConfig{Host: "smtp.example.com", Port: 587, Password: "hunter2"},
-		"/tmp/guard-test.db")
+		adminDatabase(t, "ops@example.com"))
 
 	if err := guardMailSink(); err != nil {
 		t.Fatalf("complete SMTP must boot, got: %v", err)
@@ -74,7 +98,7 @@ func TestGuardMailSinkAllowsCompleteSMTP(t *testing.T) {
 func TestGuardMailSinkRefusesHostWithoutPassword(t *testing.T) {
 	withAuthState(t, "a-secret-long-enough-for-the-panel",
 		auth.SMTPConfig{Host: "smtp.example.com", Port: 587},
-		"/tmp/guard-test.db")
+		adminDatabase(t, "ops@example.com"))
 
 	if err := guardMailSink(); err == nil {
 		t.Fatal("host without password cannot deliver; guard must refuse")
@@ -89,6 +113,23 @@ func TestGuardMailSinkIgnoresProjectsThatSendNoMail(t *testing.T) {
 
 	if err := guardMailSink(); err != nil {
 		t.Fatalf("a project with no auth and no admin panel must boot, got: %v", err)
+	}
+}
+
+// An app whose admin panel has no admin, and that never called Auth.config,
+// has no code to email: request-code sends only to an address in
+// _mar_admins, and that table is empty. docs/admin-panel.md 4.2: boot
+// proceeds normally. This is what `mar init`'s backend scaffold is, built
+// and run with no `mail` block, and it has to start.
+func TestAnAppWithNoAdminsAndNoSignInBootsWithoutSMTP(t *testing.T) {
+	withAuthState(t, "a-secret-long-enough-for-the-panel", auth.SMTPConfig{},
+		adminDatabase(t))
+
+	if err := guardMailSink(); err != nil {
+		t.Fatalf("nothing in this app sends a code, so nothing needs SMTP: %v", err)
+	}
+	if _, err := newServerHandler(&LiveProgram{}, nil); err != nil {
+		t.Fatalf("the server must build its routes: %v", err)
 	}
 }
 
@@ -124,6 +165,36 @@ func TestSMTPThatDoesNotAnswerStopsTheBoot(t *testing.T) {
 		if !strings.Contains(strings.ToLower(err.Error()), "smtp") &&
 			!strings.Contains(err.Error(), "127.0.0.1") {
 			t.Fatalf("the error should say what could not be reached: %v", err)
+		}
+	})
+}
+
+// The SMTP connection check covers every surface that sends, not only user
+// sign-in. An admin-only app (admins listed, no Auth.config) emails its
+// admins their codes through the same SMTP, so a mail block that cannot
+// connect stops its boot too. With no admin to email, the same unreachable
+// block is never used, and the app starts.
+func TestTheAdminPanelsSMTPIsCheckedAtBoot(t *testing.T) {
+	unreachable := auth.SMTPConfig{
+		Host:     "127.0.0.1",
+		Port:     1, // reserved, and nothing listens there
+		Username: "u",
+		Password: "p",
+	}
+
+	t.Run("with an admin to email", func(t *testing.T) {
+		withAuthState(t, "a-secret-long-enough-for-the-panel", unreachable,
+			adminDatabase(t, "ops@example.com"))
+		if _, err := newServerHandler(&LiveProgram{}, nil); err == nil {
+			t.Fatal("the deploy would start and fail on the first admin sign-in instead")
+		}
+	})
+
+	t.Run("with no admin", func(t *testing.T) {
+		withAuthState(t, "a-secret-long-enough-for-the-panel", unreachable,
+			adminDatabase(t))
+		if _, err := newServerHandler(&LiveProgram{}, nil); err != nil {
+			t.Fatalf("nothing sends mail, so nothing connects to the SMTP: %v", err)
 		}
 	})
 }

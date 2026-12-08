@@ -154,7 +154,8 @@ func SyncAdmins(db *sql.DB, desired []string, nowMs int64) (added, removed int, 
 
 // ListAdmins returns the current rows of _mar_admins (post-sync), in
 // alphabetical order by email. Used by `mar-runtime admin list` (over
-// SSH for production inspection) and by tests.
+// SSH for production inspection), by the boot-time mail check (the
+// panel sends a code only to a listed admin), and by tests.
 func ListAdmins(db *sql.DB) ([]Admin, error) {
 	rows, err := db.Query(`
 		SELECT email, createdAt, lastLoginAt
