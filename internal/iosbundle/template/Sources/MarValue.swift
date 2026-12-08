@@ -90,14 +90,198 @@ enum MarValue: @unchecked Sendable {
 
     /// Tagged union constructor. The tag and the args are the whole identity,
     /// the same as Go's `VCtor{Tag, Args}` and the browser's
-    /// `(tag, args) => ({k:'C', tag, args})`.
-    case ctor(tag: String, args: [MarValue])
+    /// `(tag, args) => ({k:'C', tag, args})`. The args are a MarArgs, which
+    /// decides how they are held (see there); build one from an array with
+    /// `.ctor(tag:args:)` below, as every builtin does.
+    case ctor(tag: String, args: MarArgs)
 
     case fn(MarFn)
     /// The one case that embeds a MarValue by value (via MarView.msg :
     /// MarValue?), so it alone carries `indirect` to keep the enum finite.
     indirect case view(MarView)
     case effect(MarEffect)
+}
+
+extension MarValue {
+    /// A constructor value from its arguments as an array, which is how the
+    /// loader, the builtins and the codecs build one. Overloads the case by
+    /// the type of `args`: an array lands here, a MarArgs (one taken from
+    /// another constructor) goes to the case as it is.
+    static func ctor(tag: String, args: [MarValue]) -> MarValue {
+        .ctor(tag: tag, args: MarArgs(args, chains: !MarArgs.neverChains(tag)))
+    }
+}
+
+/// The arguments of a constructor value: an array, held as it is or, every
+/// so many levels of nesting, through a MarArgsBox.
+///
+/// The box is what keeps releasing a deep value from recursing down the
+/// stack. Swift releases a value by recursion: a constructor's argument
+/// array frees its elements, an element that is another constructor frees
+/// its own array, and so on, with no frame of ours in between to stop it. A
+/// chain a program builds without nesting a single call
+/// (`List.foldl (\_ acc -> Link acc) End (List.range 1 n)`) took the stack
+/// down when it was dropped: 6,000 links on an iPhone app's 1 MB main
+/// thread. A box has a deinit, and there MarRelease bounds the stack a
+/// release uses (see MarRelease).
+///
+/// Not every constructor needs one, and a box is one more allocation. Mar
+/// types recurse only through custom types, so a value nests without bound
+/// only through constructors (and closures and effects, which MarFn and
+/// MarEffect cover); a list, tuple, record, Dict or Set nests only as deep
+/// as the program's types are written. So `depth` counts the levels a
+/// release of these arguments goes down before it meets a deinit of ours,
+/// and a constructor is boxed only when that would pass `boxEvery`: a
+/// chain of a million links gets a box every 17th link, a tree every 17
+/// levels, and `Just 1`, `Rect x y w h` and `Pair a b` none at all.
+///
+/// The count looks one level into a tuple, a record, or a list or Set of
+/// at most `shortList` items (`Got [ a, b ]`), and no further. A longer
+/// list or Set, a Dict or a view it takes as deep as `boxEvery`, so a
+/// constructor holding one is boxed, one small allocation next to the
+/// collection's own, and building a constructor never walks a whole list.
+struct MarArgs: RandomAccessCollection {
+    private enum Storage {
+        case inline([MarValue], depth: UInt8)
+        case boxed(MarArgsBox)
+    }
+
+    private let storage: Storage
+
+    /// The most levels of nesting a release goes down between two deinits
+    /// of ours through constructors. At a few hundred bytes of stack a
+    /// level (a record between two constructors included), well inside
+    /// MarRelease.reserve.
+    static let boxEvery: UInt8 = 16
+
+    /// The most items of a list or Set argument the count looks into.
+    static let shortList = 4
+
+    /// Maybe and Result. The checker keeps every user type from declaring
+    /// these constructors (bareBuiltinCtors), and neither type holds itself,
+    /// so they nest only as deep as the program's types: never boxed,
+    /// however deep what they hold. The constructors they sit between are
+    /// still counted through them. `Ok items` and `Just record` from a
+    /// decoder or Dict.get cost what they always did.
+    @inline(__always)
+    static func neverChains(_ tag: String) -> Bool {
+        tag == "Just" || tag == "Ok" || tag == "Err"
+    }
+
+    /// `chains` false: held inline whatever the depth (neverChains).
+    init(_ items: [MarValue], chains: Bool) {
+        var deepest: UInt8 = 0
+        for v in items {
+            let d = MarArgs.depth(of: v)
+            if d > deepest { deepest = d }
+        }
+        if chains && deepest >= MarArgs.boxEvery {
+            storage = .boxed(MarArgsBox(items))
+        } else {
+            storage = .inline(items, depth: deepest == .max ? deepest : deepest + 1)
+        }
+    }
+
+    /// The levels a release of these arguments goes down before it meets a
+    /// deinit of ours: 0 when they are boxed or there are none.
+    var depth: UInt8 {
+        switch storage {
+        case .inline(let items, let depth): return items.isEmpty ? 0 : depth
+        case .boxed: return 0
+        }
+    }
+
+    /// The levels a release of `v` goes down before it meets a deinit of
+    /// ours, as far as it can be told without walking a collection.
+    private static func depth(of v: MarValue) -> UInt8 {
+        switch v {
+        case .ctor(_, let args):
+            return args.depth
+        case .tuple(let xs):
+            var deepest: UInt8 = 0
+            for x in xs { deepest = Swift.max(deepest, shallowDepth(of: x)) }
+            return xs.isEmpty ? 0 : (deepest == .max ? deepest : deepest + 1)
+        case .record(let fields, _):
+            var deepest: UInt8 = 0
+            for x in fields.values { deepest = Swift.max(deepest, shallowDepth(of: x)) }
+            return fields.isEmpty ? 0 : (deepest == .max ? deepest : deepest + 1)
+        case .list(let xs), .set(let xs):
+            if xs.isEmpty { return 0 }
+            if xs.count > shortList { return boxEvery }
+            var deepest: UInt8 = 0
+            for x in xs { deepest = Swift.max(deepest, shallowDepth(of: x)) }
+            return deepest == .max ? deepest : deepest + 1
+        case .dict(let pairs):
+            return pairs.isEmpty ? 0 : boxEvery
+        case .view:
+            return boxEvery
+        default:
+            return 0
+        }
+    }
+
+    /// `depth(of:)` for the elements of a tuple or record: a constructor's
+    /// own count, and `boxEvery` for anything else that holds values.
+    private static func shallowDepth(of v: MarValue) -> UInt8 {
+        switch v {
+        case .ctor(_, let args):
+            return args.depth
+        case .tuple(let xs), .list(let xs), .set(let xs):
+            return xs.isEmpty ? 0 : boxEvery
+        case .record(let fields, _):
+            return fields.isEmpty ? 0 : boxEvery
+        case .dict(let pairs):
+            return pairs.isEmpty ? 0 : boxEvery
+        case .view:
+            return boxEvery
+        default:
+            return 0
+        }
+    }
+
+    /// The arguments as an array.
+    var items: [MarValue] {
+        switch storage {
+        case .inline(let items, _): return items
+        case .boxed(let box): return box.items
+        }
+    }
+
+    var startIndex: Int { 0 }
+    var endIndex: Int { count }
+
+    var count: Int {
+        switch storage {
+        case .inline(let items, _): return items.count
+        case .boxed(let box): return box.items.count
+        }
+    }
+
+    var isEmpty: Bool { count == 0 }
+
+    subscript(position: Int) -> MarValue {
+        switch storage {
+        case .inline(let items, _): return items[position]
+        case .boxed(let box): return box.items[position]
+        }
+    }
+
+    func makeIterator() -> IndexingIterator<[MarValue]> { items.makeIterator() }
+}
+
+/// The arguments of a constructor that MarArgs boxes, for the deinit.
+final class MarArgsBox {
+    let items: [MarValue]
+
+    init(_ items: [MarValue]) {
+        self.items = items
+    }
+
+    deinit {
+        if let release = MarRelease.mustHold() {
+            release.pointee.held.append(.values(items))
+        }
+    }
 }
 
 /// One entry of a `.dict`. A struct rather than a `(MarValue, MarValue)`
@@ -120,6 +304,12 @@ struct MarPair {
 /// `apply` function's `concat([arg])` pattern but in-place isn't safe
 /// because the caller might re-apply the same partial twice, so we
 /// always return a fresh MarFn from `apply` instead of mutating.
+///
+/// `applied`, `env` and `native` are what a chain of functions nests
+/// through (a closure whose frame holds the previous closure, a partial
+/// application of a partial application, a Random generator built on the
+/// previous one), so the deinit hands them to MarRelease when the stack is
+/// low.
 final class MarFn {
     let arity: Int
     let applied: [MarValue]
@@ -140,6 +330,14 @@ final class MarFn {
         self.body = body
         self.env = env
         self.native = native
+    }
+
+    deinit {
+        if let release = MarRelease.mustHold() {
+            if !applied.isEmpty { release.pointee.held.append(.values(applied)) }
+            if let env { release.pointee.held.append(.env(env)) }
+            if let native { release.pointee.held.append(.native(native)) }
+        }
     }
 
     /// Native function constructor: used by Builtins to register
@@ -329,6 +527,10 @@ final class MarConfirmShowing {
 /// a background task in `run` and dispatch a Msg via the global
 /// MarDispatcher when the response arrives: `run` itself returns
 /// `.unit` synchronously.
+///
+/// `run` captures the effects an effect is made of (Task.map, Task.andThen,
+/// Cmd.batch), which is how a chain of effects nests, so the deinit hands it
+/// to MarRelease when the stack is low.
 final class MarEffect {
     let tag: String
     let run: () throws -> MarValue
@@ -336,6 +538,140 @@ final class MarEffect {
     init(tag: String, run: @escaping () throws -> MarValue) {
         self.tag = tag
         self.run = run
+    }
+
+    deinit {
+        if let release = MarRelease.mustHold() {
+            release.pointee.held.append(.run(run))
+        }
+    }
+}
+
+// MARK: - Releasing a deep value
+
+/// How releasing a value stays within the stack, whatever its depth.
+///
+/// Swift frees a value by recursion: dropping the last reference to an
+/// object runs its deinit, then drops what the object holds, which frees
+/// those in turn, and so on down. Every level of nesting is a few frames, so
+/// a value nested 6,000 deep (a chain of constructors, of closures, of
+/// effects) overflowed an iPhone app's 1 MB main thread when it was dropped,
+/// a crash the app cannot catch, and an error unwinding past one did the
+/// same. No recursion limit applies: List.foldl builds such a value in a
+/// loop, without nesting a single call.
+///
+/// Such a value nests through an object of ours every few levels: a
+/// MarArgsBox (MarArgs boxes a constructor's arguments every so many levels
+/// of nesting), a MarFn or a MarEffect.
+/// The deinit of each calls `mustHold` first. When the stack is down to
+/// `reserve`, the deinit hands what its object holds to `held`, as a copy,
+/// so dropping the object frees nothing more and the release goes no deeper
+/// there. When the stack has room, the deinit first frees whatever is
+/// waiting in `held`, one item at a time, each item going down only as far
+/// as `reserve` again and handing on the rest; then its own object goes as
+/// Swift drops it.
+///
+/// A chain of any length is so freed in pieces, by a loop, and no release
+/// takes the stack below `reserve`. What a deep release left in `held` is
+/// freed by the next of these deinits with room on that thread, which while
+/// a program runs is at once: every call that builds a closure, an effect
+/// or a nested constructor drops one. The objects keep their fields `let`,
+/// and that is why the rest waits for the next deinit rather than being
+/// freed by the deinit that started the release: a deinit runs before its
+/// object's fields are dropped and cannot drop a `let` early, and making
+/// MarFn's fields `var` cost every function call about 5% (a retain and a
+/// release of what a call reads from them).
+///
+/// Views are not covered. A view's children are views held in an array,
+/// with no object of ours between them, so a view nested thousands deep
+/// still releases by recursion; the renderer recurses over the same depth
+/// to draw it, so no app shows one.
+///
+/// The state is per thread: the last reference to a value can go on any
+/// thread (a URLSession completion that captured one), and a deinit is not
+/// isolated to the main actor.
+enum MarRelease {
+    /// What a deinit handed over instead of dropping it.
+    enum Held {
+        case values([MarValue])
+        case env(Env)
+        case native(@MainActor ([MarValue]) throws -> MarValue)
+        case run(() throws -> MarValue)
+    }
+
+    struct State {
+        /// The lowest stack address a release may reach on this thread: the
+        /// bottom of its stack plus `reserve`.
+        let floor: UInt
+        /// Whether `drain` is running on this thread, so a deinit it causes
+        /// does not start another.
+        var draining = false
+        var held: [Held] = []
+    }
+
+    /// Stack a release leaves free. Between two deinits of ours a release
+    /// uses a few hundred bytes (a constructor's argument array, a
+    /// closure's frame), so this is ample. It is below the evaluator's
+    /// reserve (Eval.stackReserve), so a value dropped where evaluation
+    /// stopped short of the stack's end still has room to be freed there.
+    static let reserve: UInt = 32 * 1024
+
+    private static let key: pthread_key_t = {
+        var key = pthread_key_t()
+        let status = pthread_key_create(&key) { raw in
+            let state = raw.assumingMemoryBound(to: State.self)
+            state.deinitialize(count: 1)
+            state.deallocate()
+        }
+        precondition(status == 0, "pthread_key_create: \(status)")
+        return key
+    }()
+
+    /// Called first by the deinits of MarArgsBox, MarFn and MarEffect.
+    /// Returns this thread's state when the stack is low: the caller then
+    /// appends what its object holds to `held`. Returns nil when there is
+    /// room, after freeing what was held.
+    @inline(__always)
+    static func mustHold() -> UnsafeMutablePointer<State>? {
+        let state = state()
+        var here: UInt8 = 0
+        let position = withUnsafeMutablePointer(to: &here) { UInt(bitPattern: $0) }
+        if position < state.pointee.floor {
+            return state
+        }
+        if !state.pointee.held.isEmpty && !state.pointee.draining {
+            drain(state)
+        }
+        return nil
+    }
+
+    /// This thread's state, made the first time a deinit of ours runs on it.
+    @inline(__always)
+    private static func state() -> UnsafeMutablePointer<State> {
+        if let raw = pthread_getspecific(key) {
+            return raw.assumingMemoryBound(to: State.self)
+        }
+        return makeState()
+    }
+
+    @inline(never)
+    private static func makeState() -> UnsafeMutablePointer<State> {
+        let thread = pthread_self()
+        let top = UInt(bitPattern: pthread_get_stackaddr_np(thread))
+        let size = UInt(pthread_get_stacksize_np(thread))
+        let state = UnsafeMutablePointer<State>.allocate(capacity: 1)
+        state.initialize(to: State(floor: top > size + reserve ? top - size + reserve : 0))
+        pthread_setspecific(key, state)
+        return state
+    }
+
+    /// Frees what was held, the last first, until nothing is left. Freeing
+    /// one item can hold more, which this loop then frees as well.
+    @inline(never)
+    private static func drain(_ state: UnsafeMutablePointer<State>) {
+        state.pointee.draining = true
+        while state.pointee.held.popLast() != nil {}
+        state.pointee.draining = false
     }
 }
 

@@ -74,9 +74,9 @@ enum Eval {
     /// for the paths the measurement did not reach and for the error path.
     ///
     /// It does not cover native code whose own recursion follows the depth
-    /// of a value (`==` and ordering on a nested value, the JSON of one, and
-    /// releasing one): a value nested deeply enough overflows the stack from
-    /// anywhere.
+    /// of a value (`==` and ordering on a nested value, the JSON of one): a
+    /// value nested deeply enough overflows the stack from anywhere.
+    /// Releasing one is bounded on its own (MarRelease).
     static let stackReserve: UInt = 64 * 1024
 
     /// The lowest stack address evaluation may reach on `stackThread`: the

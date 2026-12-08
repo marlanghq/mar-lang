@@ -1469,7 +1469,7 @@ enum MarBuiltins {
             guard case .ctor(let tag, let ctorArgs) = args[0] else {
                 throw MarRuntimeError.typeMismatch(expected: "Page", got: Eval.typeOf(args[0]))
             }
-            var withPresentation = ctorArgs
+            var withPresentation = ctorArgs.items
             while withPresentation.count < 6 { withPresentation.append(.unit) }
             if withPresentation.count == 6 {
                 withPresentation.append(.bool(true))

@@ -124,7 +124,7 @@ final class PageRuntime {
               let page = try? MarSharedRegistry.resolve(shared.wrapper).page,
               case .ctor(_, let args) = page, args.count >= 4
         else { return nil }
-        return args
+        return args.items
     }
 
     @ObservationIgnored private var initFn: MarValue { liveArgs?[1] ?? capturedInit }
@@ -515,7 +515,7 @@ final class PageRuntime {
     func subscriptionItems() -> [MarValue] {
         do {
             let applied = try PageRuntime.applyExtras(subscriptionsFn, user: user, params: params)
-            if case .ctor("__Sub", let items) = try Eval.apply(applied, model) { return items }
+            if case .ctor("__Sub", let items) = try Eval.apply(applied, model) { return items.items }
             return []
         } catch {
             report("subscriptions", error, .page)

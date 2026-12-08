@@ -399,7 +399,7 @@ func wireDump(_ v: MarValue) -> String {
     case .tuple(let xs): return "Tu" + all(xs)
     case .record(let fs, _):
         return "R{" + fs.keys.sorted().map { "\($0)=" + wireDump(fs[$0]!) }.joined(separator: ",") + "}"
-    case .ctor(let tag, let cargs): return "K" + tag + all(cargs)
+    case .ctor(let tag, let cargs): return "K" + tag + all(cargs.items)
     case .dict(let pairs):
         return "Di[" + pairs.map { "(" + wireDump($0.key) + ">" + wireDump($0.value) + ")" }.joined(separator: ",") + "]"
     case .set(let items): return "Se" + all(items)

@@ -364,3 +364,216 @@ func runSwiftOnStack(t *testing.T, bin, src, entry string, kb int) (string, stri
 	}
 	return stdout.String(), stderr.String(), ""
 }
+
+// Releasing a value is native recursion over its depth: Swift frees a
+// constructor's argument array, which frees the constructor inside it, and so
+// on down, a few frames a level. List.foldl builds a chain a million deep
+// without nesting a single call, so no recursion limit sees it, and dropping
+// it took an iPhone app's 1 MB main thread down: 6,000 links were enough, as
+// were 1,700 closures each holding the previous one. MarRelease bounds the
+// stack a release uses (MarArgsBox, MarFn and MarEffect hand what they hold
+// to it when the stack is low), so each of these builds a value a million
+// deep (200,000 for the one whose levels hold five-item lists) on 1 MB,
+// drops it, and answers. Before that, every one of them ended in SIGSEGV.
+//
+// The shapes are the ways a value nests without bound: constructors (built
+// by a fold and by a tail loop, through Maybe and a tuple, through a short
+// list and a longer one, a tree leaning one way), closures holding
+// closures, partial applications of partial applications, generators and
+// tasks built on the previous one, and Cmd.batch of a batch. "two in turn" drops one chain and then builds and
+// drops another, so what the first release set aside is freed by the
+// second. The last one raises an error that unwinds past a chain, which
+// frees it on the way out.
+func TestSwiftReleasesADeepValueWithinTheStack(t *testing.T) {
+	bin := buildHeadlessSwift(t)
+
+	const chainType = `
+
+type Chain
+    = End
+    | Link Chain
+`
+	for _, tc := range []struct{ name, body, answer string }{
+		{"constructors from List.foldl", chainType + `
+
+v : String
+v =
+    case List.foldl (\_ acc -> Link acc) End (List.range 1 1000000) of
+        End ->
+            "0"
+
+        Link _ ->
+            "1"
+`, "1"},
+		{"constructors from a tail loop", chainType + `
+
+build : Chain -> Int -> Chain
+build acc n =
+    if n == 0 then
+        acc
+
+    else
+        build (Link acc) (n - 1)
+
+
+v : String
+v =
+    case build End 1000000 of
+        End ->
+            "0"
+
+        Link _ ->
+            "1"
+`, "1"},
+		{"two in turn", chainType + `
+
+once : Int -> Int -> Int
+once _ total =
+    case List.foldl (\_ acc -> Link acc) End (List.range 1 1000000) of
+        End ->
+            total
+
+        Link _ ->
+            total + 1
+
+
+v : String
+v =
+    String.fromInt (List.foldl once 0 (List.range 1 2))
+`, "2"},
+		{"constructors through Maybe and a tuple", `
+
+type Cell
+    = Cell ( Int, Maybe Cell )
+
+
+v : String
+v =
+    case List.foldl (\i c -> Cell ( i, Just c )) (Cell ( 0, Nothing )) (List.range 1 1000000) of
+        Cell ( n, _ ) ->
+            String.fromInt n
+`, "1000000"},
+		{"constructors through a list", `
+
+type Tree
+    = Node (List Tree)
+
+
+v : String
+v =
+    case List.foldl (\_ t -> Node [ t ]) (Node []) (List.range 1 1000000) of
+        Node kids ->
+            String.fromInt (List.length kids)
+`, "1"},
+		{"constructors through a longer list", `
+
+type Tree
+    = Node (List Tree)
+
+
+leaf : Tree
+leaf =
+    Node []
+
+
+v : String
+v =
+    case List.foldl (\_ t -> Node [ t, leaf, leaf, leaf, leaf ]) leaf (List.range 1 200000) of
+        Node kids ->
+            String.fromInt (List.length kids)
+`, "5"},
+		{"a tree leaning one way", `
+
+type Tree
+    = Leaf
+    | Node Tree Int Tree
+
+
+v : String
+v =
+    case List.foldl (\i t -> Node t i Leaf) Leaf (List.range 1 1000000) of
+        Leaf ->
+            "0"
+
+        Node _ n _ ->
+            String.fromInt n
+`, "1000000"},
+		{"closures from a tail loop", `
+
+chain : (Int -> Int) -> Int -> (Int -> Int)
+chain acc n =
+    if n == 0 then
+        acc
+
+    else
+        chain (\x -> acc x + 1) (n - 1)
+
+
+v : String
+v =
+    String.fromInt (List.length [ chain (\x -> x) 1000000 ])
+`, "1"},
+		{"closures from List.foldl", `
+
+v : String
+v =
+    String.fromInt (List.length [ List.foldl (\_ f -> \x -> f x + 1) (\x -> x) (List.range 1 1000000) ])
+`, "1"},
+		{"partial applications", `
+
+wrap : (Int -> Int) -> Int -> Int
+wrap f x =
+    f x + 1
+
+
+v : String
+v =
+    String.fromInt (List.length [ List.foldl (\_ f -> wrap f) (\x -> x) (List.range 1 1000000) ])
+`, "1"},
+		{"generators", `
+
+v : String
+v =
+    String.fromInt (List.length [ List.foldl (\_ g -> Random.map (\x -> x + 1) g) (Random.constant 0) (List.range 1 1000000) ])
+`, "1"},
+		{"tasks", `
+
+v : String
+v =
+    String.fromInt (List.length [ List.foldl (\_ t -> Task.map (\x -> x + 1) t) (Task.succeed 0) (List.range 1 1000000) ])
+`, "1"},
+		{"commands", `
+
+v : String
+v =
+    String.fromInt (List.length [ List.foldl (\_ c -> Cmd.batch [ c, Cmd.none ]) Cmd.none (List.range 1 1000000) ])
+`, "1"},
+		{"an error unwinding past a chain", chainType + `
+
+stuck : Chain -> Int -> Int
+stuck c n =
+    stuck c (n + 1)
+
+
+v : String
+v =
+    String.fromInt (stuck (List.foldl (\_ acc -> Link acc) End (List.range 1 1000000)) 0)
+`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, crashed := runSwiftOnStack(t, bin, "module M exposing (v)"+tc.body, "M.v", 1024)
+			if crashed != "" {
+				t.Fatalf("the core crashed (%s) releasing the value\nstderr: %s", crashed, stderr)
+			}
+			if tc.answer == "" {
+				if !strings.Contains(stderr, "too much recursion") {
+					t.Fatalf("want the recursion guard's error, got stdout %q, stderr %q", stdout, stderr)
+				}
+				return
+			}
+			if strings.TrimSpace(stdout) != tc.answer || stderr != "" {
+				t.Fatalf("want %q, got stdout %q, stderr %q", tc.answer, stdout, stderr)
+			}
+		})
+	}
+}
