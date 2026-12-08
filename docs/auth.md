@@ -80,7 +80,7 @@ To anchor the API design, here is the entire flow with no code, just labelled st
      │                              - DELETE the code                           │
      │                              - generate session token                    │
      │                              - INSERT auth_sessions(hash(token), ...)    │
-     │                              - Set-Cookie or response body for iOS       │
+     │                              - Set-Cookie + X-Mar-Auth-Token header      │
      │                         13. on failure: increment attempts, maybe lock   │
      │                                       │                                  │
      │ 14. 200 OK { user: {...} }            │                                  │
@@ -451,9 +451,9 @@ In production builds (`mar build`), this sink is unavailable; missing SMTP confi
 
 The same backend serves the iOS app. The differences:
 
-- **No cookies.** `/_auth/verify-code` returns the session token in the `X-Mar-Auth-Token` response header. Browsers ignore it and use the HttpOnly cookie; the iOS runtime stores it in the Keychain.
-- **Token storage.** The Swift runtime (`MarRuntimeIOS`) provides a small Keychain wrapper. After `Auth.verifyCode` resolves on iOS, the runtime stores the token from that header under `kSecAttrAccount = "session"`. Subsequent requests read it back and add `Authorization: Bearer <token>`.
-- **Logout.** `Auth.logout` calls the same endpoint, then clears the Keychain entry.
+- **No cookies.** `/_auth/verify-code` returns the session token in the `X-Mar-Auth-Token` response header. Browsers ignore it and use the HttpOnly cookie; the iOS runtime stores it in the Keychain. The runtime's HTTP session neither stores nor sends cookies, so the `mar_session` cookie the same response sets is dropped, and a `mar_session` cookie left in the app's shared cookie jar is removed at launch and on sign-out.
+- **Token storage.** The Swift runtime (`MarRuntimeIOS`) provides a small Keychain wrapper. After `Auth.verifyCode` resolves on iOS, the runtime stores the token from that header under `kSecAttrAccount = "session"`. Subsequent requests to the app's own server (the same scheme, host and port as the server URL) read it back and add `Authorization: Bearer <token>`. A request to any other origin carries no token, which is how the browser treats its cookie: `Http.get` and `Http.post` to a third-party API never see the session.
+- **Logout.** `Auth.logout` POSTs the same endpoint with the token and does not wait for the answer. It clears the Keychain entry (and any session cookie) right away, so the phone is signed out even when the POST fails; the session row on the server then lasts until it expires.
 - **`Auth.me` semantics.** Identical: returns `Maybe User` based on the stored token's validity.
 
 User code is **identical** between web and iOS: the differences live entirely in the runtime. The app writes one sign-in page, both clients run it, and both reach a logged-in state through the same `Auth.verifyCode` call.

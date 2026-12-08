@@ -1233,6 +1233,24 @@
     return String(v);
   }
 
+  // pathParamRefusal answers the sentence for a `{name:Type}` value that
+  // cannot fill its segment of the path, or null. A param fills exactly one
+  // segment, and these do not stay one. Empty, it is no segment at all: as
+  // the first segment it turns the path into `//host`, which fetch reads as
+  // another server, and anywhere else it leaves a `//` that the server
+  // redirects to the path without it. "." and ".." are dot segments, which
+  // fetch removes before sending and the server redirects away, so the call
+  // would reach another path. Refusing them keeps every request on the app's
+  // server and on the service the contract names. Keep the sentences
+  // identical to pathParamRefusal in
+  // internal/iosbundle/template/Sources/MarBuiltins.swift;
+  // parityfixture.ServicePathCases holds both.
+  function pathParamRefusal(name, value) {
+    if (value === '') return '{' + name + '} in the path cannot be empty';
+    if (value === '.' || value === '..') return '{' + name + '} in the path cannot be "' + value + '"';
+    return null;
+  }
+
   // buildServiceRequest turns a contract's verb + path pattern and the
   // request value into a concrete URL and (optionally) a JSON body. Typed
   // `{name:Type}` params are substituted into the URL; the remaining
@@ -1240,24 +1258,28 @@
   // JSON body (POST / PUT / PATCH). A `()` request yields no body. Whether
   // the request is a record is read off the Mar value: a constructor, a
   // Decimal or a Time also encode as JSON objects, and are sent whole.
+  // A param pathParamRefusal refuses yields `{ refused }` and no URL.
   function buildServiceRequest(verb, pattern, req) {
     const obj = marToJs(req);
     const isObj = !!req && req.k === 'R';
     const fields = isObj ? Object.assign({}, obj) : {};
     let hadParam = false;
-    const segs = pattern.split('/').filter(s => s.length).map(s => {
+    const segs = [];
+    for (const s of pattern.split('/').filter(s => s.length)) {
       const m = /^\{([^:}]+):[^}]*\}$/.exec(s);
-      if (!m) return s;
+      if (!m) { segs.push(s); continue; }
       hadParam = true;
       const name = m[1];
+      const value = pathParamString(fields[name]);
+      const refused = pathParamRefusal(name, value);
+      if (refused) return { refused };
       // The same encoder linkTo and Nav.* use. This built the URL its own
       // way, so `Service.call getNote { slug = "a'b" }` asked for
       // `/item/a'b` while `linkTo notePath { slug = "a'b" }` pointed at
       // `/item/a%27b` — one language, one job, two answers.
-      const enc = encodePathComponent(pathParamString(fields[name]));
+      segs.push(encodePathComponent(value));
       delete fields[name];
-      return enc;
-    });
+    }
     const url = '/' + segs.join('/');
     const restKeys = Object.keys(fields);
     if (verb === 'GET' || verb === 'DELETE') {
@@ -7804,6 +7826,13 @@
         const issuer = effectIssuer;
         const verb = svc.verb || 'POST';
         const built = buildServiceRequest(verb, svc.path || '/', req);
+        if (built.refused) {
+          // Nothing is sent (see pathParamRefusal). The answer arrives like
+          // any other, after this effect has returned.
+          Promise.resolve().then(() => deliverFrom(issuer,
+            apply(toMsg, VCtor('Err', [VCtor('ServerError', [VString(built.refused)])]))));
+          return VUnit();
+        }
         const init = { method: verb, credentials: 'same-origin', headers: {} };
         if (built.body != null) {
           init.body = built.body;

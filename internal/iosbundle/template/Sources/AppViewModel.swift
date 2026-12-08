@@ -90,6 +90,10 @@ final class AppViewModel {
         let url = URL(string: initial) ?? URL(string: "http://localhost:3000")!
         self.api = APIClient(baseURL: url)
         MarDispatcher.shared.baseURL = url
+        // The runtime's requests carry no cookies (MarHTTP.session); a
+        // session cookie left in the shared jar would still be one copy of
+        // a session that sign-out does not reach.
+        MarHTTP.forgetSessionCookies()
 
         // Instant cold-start. If `mar build --target ios` embedded a
         // program.json snapshot in the app bundle, decode and execute

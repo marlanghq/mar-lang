@@ -3,10 +3,11 @@ import Foundation
 // Stand-ins for the parts of the app that need SwiftUI / Observation / Security,
 // so the INTERPRETER core can be compiled and driven from the command line.
 //
-// Every one of them TRAPS rather than answering. A stub that returns a
-// plausible value is the same lie the fake browser told for months: the code
-// runs, does nothing, and the test reads as a pass. If a probe reaches one of
-// these, the probe is testing something outside the core and should say so.
+// Every one of them but the Keychain (below) TRAPS rather than answering. A
+// stub that returns a plausible value is the same lie the fake browser told
+// for months: the code runs, does nothing, and the test reads as a pass. If a
+// probe reaches one of these, the probe is testing something outside the core
+// and should say so.
 enum MarStubTrap {
     static func hit(_ what: String) -> Never {
         fatalError("core-only harness: \(what) is outside the interpreter core")
@@ -51,11 +52,17 @@ enum MarSharedRegistry {
     }
 }
 
+// The one stand-in that answers, because the Keychain is a store and the
+// core's network path (MarHTTP) reads and writes it: it holds what was saved
+// in this process and nothing else, so `load` is nil until a sign-in saved a
+// token. The real one (MarKeychain.swift) needs Security and a signed app.
 enum MarKeychain {
     static let sessionTokenKey = "mar.session"
-    static func save(_ v: String, forKey k: String) { MarStubTrap.hit("MarKeychain.save") }
-    static func load(forKey k: String) -> String? { MarStubTrap.hit("MarKeychain.load") }
-    static func delete(forKey k: String) { MarStubTrap.hit("MarKeychain.delete") }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var items: [String: String] = [:]
+    static func save(_ v: String, forKey k: String) { lock.withLock { items[k] = v } }
+    static func load(forKey k: String) -> String? { lock.withLock { items[k] } }
+    static func delete(forKey k: String) { _ = lock.withLock { items.removeValue(forKey: k) } }
 }
 
 enum MarSound { static func register(_ env: Env) {} }

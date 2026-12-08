@@ -256,7 +256,7 @@ if args.count >= 6, args[1] == "--service-request" {
                 FileHandle.standardError.write("value not found: \(args[5])\n".data(using: .utf8)!)
                 exit(1)
             }
-            let built = MarBuiltins.buildServiceRequest(verb: args[3], pattern: args[4], req: v)
+            let built = try MarBuiltins.buildServiceRequest(verb: args[3], pattern: args[4], req: v).get()
             print(built.url)
             print(built.body ?? "")
         } catch {
@@ -334,7 +334,7 @@ if args.count >= 4, args[1] == "--wire-batch" {
                     // whole or as the `v` field of the request record.
                     let v = try lookup(r["value"] as! String)
                     let req: MarValue = (r["whole"] as? Bool ?? false) ? v : .record(fields: ["v": v], order: ["v"])
-                    let built = MarBuiltins.buildServiceRequest(verb: verb, pattern: pattern, req: req)
+                    let built = try MarBuiltins.buildServiceRequest(verb: verb, pattern: pattern, req: req).get()
                     requests[name] = ["url": built.url, "method": verb, "body": built.body as Any? ?? NSNull()]
                 } catch {
                     requests[name] = ["threw": "\(error)"]
@@ -363,6 +363,109 @@ if args.count >= 4, args[1] == "--wire-batch" {
             exit(1)
         }
     }
+}
+
+// The rule for whom the phone gives its session: for a server URL and each
+// URL after it, print "url true" when MarHTTP.isServerOrigin says the URL is
+// the server's, "url false" otherwise.
+if args.count >= 3, args[1] == "--server-origin" {
+    guard let server = URL(string: args[2]) else { exit(2) }
+    for u in args.dropFirst(3) {
+        let same = URL(string: u).map { MarHTTP.isServerOrigin($0, server: server) } ?? false
+        print("\(u) \(same)")
+    }
+    exit(0)
+}
+
+// Eighth mode: the network, for real. The program's Cmds run through the real
+// builtins and URLSession against servers the test started, with
+// MarDispatcher's baseURL set to the app's server, so what reaches each server
+// (the Authorization header, a cookie, the path) is what a phone sends. The
+// steps run in order:
+//
+//   Main.name   run that Cmd; print "Main.name: s", where s is the String the
+//               Msg it delivers carries
+//   whoami      ask /_auth/whoami as the gate does (MarHTTP.fetchAuthMe);
+//               print "whoami: Just", "whoami: Nothing" or "whoami: failed"
+//   drop-token  delete the Keychain token, which is what sign-out does on the
+//               phone whatever happens to its POST
+//   old-cookie  put a mar_session cookie for the app's server in the shared
+//               jar, as a version of the app that kept cookies left it
+//   jar         print "jar: " and the names of the cookies in the shared jar
+//   logout      MarHTTP.fireLogout, the network half of Auth.logout (the rest
+//               of it is the app's), then wait until its POST is answered
+//   forget      MarHTTP.forgetSessionCookies, as at launch
+//
+// Run with HOME and CFFIXED_USER_HOME pointed at a scratch folder: the shared
+// jar of a command-line process is a file under the home folder.
+@MainActor var netReplies: [MarValue] = []
+
+@MainActor
+func netWait(_ done: @MainActor () -> Bool) async {
+    let deadline = Date().addingTimeInterval(15)
+    while !done() && Date() < deadline {
+        try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+}
+
+if args.count >= 4, args[1] == "--net" {
+    Task { @MainActor in
+        do {
+            let program = try MarJSONCodec.decodeProgram(try Data(contentsOf: URL(fileURLWithPath: args[2])))
+            let env = MarBuiltins.makeEnv()
+            for module in program.modules { try MarLoader.load(module: module, into: env) }
+            guard let server = URL(string: args[3]) else { throw MarRuntimeError.message("bad server URL") }
+            MarDispatcher.shared.baseURL = server
+            for step in args.dropFirst(4) {
+                switch step {
+                case "whoami":
+                    let me = await MarHTTP.fetchAuthMe()
+                    if case .ctor(let tag, _) = me { print("whoami: \(tag)") } else { print("whoami: failed") }
+                case "drop-token":
+                    MarHTTP.clearStoredToken()
+                case "old-cookie":
+                    let cookie = HTTPCookie(properties: [
+                        .name: "mar_session", .value: "OLD-COOKIE-TOKEN", .path: "/",
+                        .domain: server.host ?? "", .expires: Date().addingTimeInterval(86_400),
+                    ])!
+                    HTTPCookieStorage.shared.setCookie(cookie)
+                case "jar":
+                    print("jar: " + (HTTPCookieStorage.shared.cookies ?? []).map(\.name).sorted().joined(separator: ","))
+                case "logout":
+                    MarHTTP.fireLogout()
+                    // Auth.logout does not await its POST; the driver waits
+                    // for it to finish, so the server has seen it.
+                    let deadline = Date().addingTimeInterval(15)
+                    while await !MarHTTP.session.allTasks.isEmpty && Date() < deadline {
+                        try await Task.sleep(nanoseconds: 10_000_000)
+                    }
+                case "forget":
+                    MarHTTP.forgetSessionCookies()
+                default:
+                    guard case .effect(let eff) = env.lookup(step) else {
+                        throw MarRuntimeError.message("not a Cmd: \(step)")
+                    }
+                    netReplies = []
+                    _ = try MarDispatcher.shared.issuing({ msg in netReplies.append(msg) }) { try eff.run() }
+                    await netWait { !netReplies.isEmpty }
+                    guard let msg = netReplies.first else {
+                        print("\(step): (nothing delivered)")
+                        continue
+                    }
+                    if case .ctor(_, let cargs) = msg, cargs.count == 1, case .string(let said) = cargs[0] {
+                        print("\(step): \(said)")
+                    } else {
+                        print("\(step): \(msg)")
+                    }
+                }
+            }
+            exit(0)
+        } catch {
+            FileHandle.standardError.write(Data("error: \(error)\n".utf8))
+            exit(1)
+        }
+    }
+    dispatchMain()
 }
 
 guard args.count >= 3 else {

@@ -561,22 +561,17 @@ func handleVerifyCode(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusInternalServerError, "session_failed")
 		return
 	}
-	// Set cookie. SameSite=Lax, HttpOnly, Secure when over HTTPS.
-	// `isHTTPS` checks both direct TLS and X-Forwarded-Proto so
-	// the flag stays correct behind Fly's proxy (where r.TLS is
-	// always nil because TLS terminates upstream).
+	// Set cookie, for browsers. SameSite=Lax, HttpOnly, Secure when
+	// over HTTPS. `isHTTPS` checks both direct TLS and
+	// X-Forwarded-Proto so the flag stays correct behind Fly's proxy
+	// (where r.TLS is always nil because TLS terminates upstream).
 	//
-	// Both Expires AND Max-Age are set on purpose. By RFC 6265,
-	// Max-Age alone is enough to mark a cookie as persistent and
-	// browsers honor it. But iOS URLSession's HTTPCookieStorage
-	// has a long-standing quirk where Set-Cookie headers carrying
-	// only Max-Age (no Expires) are treated as session cookies
-	// and dropped at app exit: meaning the native iOS app would
-	// ask the user to log in again on every cold start. Emitting
-	// Expires alongside Max-Age makes URLSession persist the
-	// cookie to ~/Library/Cookies/Cookies.binarycookies as
-	// intended. The web side is unaffected: when both are
-	// present, the RFC says Max-Age wins.
+	// Both Expires AND Max-Age are set. By RFC 6265, Max-Age alone
+	// marks a cookie as persistent, and when both are present Max-Age
+	// wins; Expires is for a client that reads only the older
+	// attribute. Native clients do not use this cookie: they take the
+	// token from the header below, and their HTTP session neither
+	// stores nor sends cookies (MarHTTP.session in the iOS runtime).
 	http.SetCookie(w, &http.Cookie{
 		Name:     cookieName,
 		Value:    tok,
@@ -681,10 +676,11 @@ func handleWhoami(w http.ResponseWriter, r *http.Request) {
 //     jar bugs.
 //
 // Bearer wins over cookie if both are present. In practice the same
-// client never sends both (web has no token to bear; native disables
-// cookies on its HTTP client), but if a misbehaving proxy were to
-// inject a stale cookie alongside a fresh Authorization header, the
-// header is the source of truth.
+// client never sends both (web has no token to bear; the iOS runtime's
+// URLSession neither stores nor sends cookies, and removes a
+// mar_session cookie left in the shared jar at launch and on sign-out),
+// but if a misbehaving proxy were to inject a stale cookie alongside a
+// fresh Authorization header, the header is the source of truth.
 func extractSessionToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); h != "" {
 		// Header is "Bearer <token>" (case-insensitive scheme per

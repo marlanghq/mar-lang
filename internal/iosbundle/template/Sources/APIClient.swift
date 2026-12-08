@@ -61,7 +61,7 @@ actor APIClient {
             throw APIError.invalidURL
         }
         do {
-            let (data, resp) = try await URLSession.shared.data(from: url)
+            let (data, resp) = try await MarHTTP.session.data(from: url)
             let http = resp as? HTTPURLResponse
             if let http, !(200..<300).contains(http.statusCode) {
                 let body = String(data: data, encoding: .utf8) ?? ""

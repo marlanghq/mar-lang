@@ -598,6 +598,7 @@ Service.errorToString : Service.Error -> String
 The verb determines how the request travels and what the handler may do:
 
 - **Wire transport.** Path params fill their `{name:Type}` slots in the URL. For `GET` and `DELETE` the remaining request fields ride in a query param; for `POST`, `PUT`, and `PATCH` they ride in the JSON body. The response is always the JSON-encoded `resp`.
+- **A path param fills one segment.** Its value is percent-encoded, so a `/` or `?` in a String stays inside its slot. A String that is empty, `.` or `..` cannot be a segment (the server would never see it as that param, and a leading empty one would point the request at another host), so `Service.call` sends nothing and delivers `Err (Service.ServerError "{owner} in the path cannot be empty")`, or `cannot be "."` / `cannot be ".."`, in the browser and on the phone alike.
 - **A `GET` or `DELETE` request is a record, or `()`.** It has no body, so it travels as fields; the compiler rejects any other request type on these verbs. A `POST`, `PUT` or `PATCH` request can be any value with a wire form.
 - **`GET` is read-only.** The compiler rejects a `GET` whose handler reaches `Repo.create`, `Repo.update`, or `Repo.deleteById`. A call that mutates must be `POST` / `PUT` / `PATCH` / `DELETE`.
 

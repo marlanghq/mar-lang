@@ -62,7 +62,15 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// compares all three. The wire round trip (parityfixture.WireCases)
 	// compares them on the way in.
 	//
-	// `numericFoldWith` (all three) is the newest: List.sum and List.product
+	// `pathParamRefusal` (browser and phone) is the newest: the `{name:Type}`
+	// values Service.call will not put in a URL (empty, "." and ".."), and the
+	// sentence it answers with instead of sending anything.
+	// parityfixture.ServicePathCases compares them by behaviour: the browser's
+	// Service.call against a fake fetch (internal/jsserve
+	// service_path_test.go) and the phone's against a real server
+	// (internal/iosbundle session_scope_test.go), with the same answers.
+	//
+	// `numericFoldWith` (all three) came just before: List.sum and List.product
 	// with a `number` dictionary ahead of the list (ADR 0045), whose answer on
 	// an empty list is the dictionary applied to 0 or 1, the caller's member.
 	// What compares the three is behaviour: the program in
@@ -164,8 +172,8 @@ func TestEveryFunctionImplementedTwiceIsAccountedFor(t *testing.T) {
 	// had it, left the name count unmoved and the test silent. Measured, not
 	// reasoned -- the sabotage was supposed to fail and did not.
 	const (
-		pairs           = 112
-		implementations = 266
+		pairs           = 113
+		implementations = 268
 	)
 
 	js := namesIn(t, []string{"../jsserve/runtime.js"},

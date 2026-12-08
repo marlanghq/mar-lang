@@ -18,14 +18,92 @@ enum MarHTTP {
     /// it as `Authorization: Bearer …` on subsequent requests.
     static let bearerTokenHeader = "X-Mar-Auth-Token"
 
-    /// Attach the stored bearer to `req` if Keychain has one. No-op
-    /// when there's no stored token: that's the pre-login state, the
-    /// request goes out anonymous, and the server returns 401 if the
-    /// route required auth. Called from every request site so the
-    /// runtime never forgets a credential.
+    /// The cookie the server sets on sign-in for browsers. Mirror of
+    /// `cookieName` in internal/jsserve/auth.go. The phone signs in with the
+    /// Bearer only, so the name is here for forgetSessionCookies.
+    static let sessionCookieName = "mar_session"
+
+    /// The URLSession every request of the runtime goes through. It neither
+    /// stores nor sends cookies. The phone's credential is the Bearer from the
+    /// Keychain, which attachBearer gives to the app's own server only. A
+    /// cookie jar would keep a second copy of the session: the server sets a
+    /// mar_session cookie on sign-in and accepts it when no Bearer comes, and
+    /// sign-out cannot count on removing it, because its POST is not awaited.
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
+
+    /// Removes the session cookie from the shared cookie jar. `session` never
+    /// puts one there, but a phone updated from a version of the app that sent
+    /// its requests through URLSession.shared still has the one that version
+    /// stored, and AsyncImage (UI.image) sends whatever the shared jar holds.
+    /// Called at launch and on sign-out.
+    static func forgetSessionCookies() {
+        let jar = HTTPCookieStorage.shared
+        for cookie in jar.cookies ?? [] where cookie.name == sessionCookieName {
+            jar.deleteCookie(cookie)
+        }
+    }
+
+    /// Attach the stored bearer to `req` when the request goes to the app's
+    /// own server, and only then. That is the rule a browser applies to the
+    /// web client's cookie (fetch sends credentials same-origin), so an
+    /// Http.get to a third-party API, or to a URL taken from data, goes out
+    /// without the session on both clients. No-op when there's no stored
+    /// token: that's the pre-login state, the request goes out anonymous, and
+    /// the server returns 401 if the route required auth. Called from every
+    /// request site so the runtime never forgets a credential, and never
+    /// sends it elsewhere.
+    @MainActor
     private static func attachBearer(_ req: inout URLRequest) {
+        guard let url = req.url, isServerOrigin(url, server: MarDispatcher.shared.baseURL) else {
+            return
+        }
         if let tok = MarKeychain.load(forKey: MarKeychain.sessionTokenKey) {
             req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
+    }
+
+    /// A request to the app's own server. One that can change something
+    /// (any method but GET and HEAD) says it is JSON, with a body or without
+    /// one (sign-out, a DELETE): the server refuses a write that does not,
+    /// because that is a request any web page's form could send
+    /// (refuseUnsafeWrite in internal/jsserve). Mirrors the browser's
+    /// Service.call and Auth requests in runtime.js.
+    static func appRequest(method: String, url: URL, body: Data?) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.httpBody = body
+        if method != "GET" && method != "HEAD" {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    /// Whether `url` has the origin of `server`: the same scheme and host,
+    /// without regard to case, and the same port, a missing one being the
+    /// scheme's default. A relative URL is read as resolved, so a path that
+    /// resolves to another host (`//other.example`) is another origin.
+    ///
+    /// Not private: internal/iosbundle drives it through the core harness.
+    static func isServerOrigin(_ url: URL, server: URL) -> Bool {
+        let a = url.absoluteURL
+        let b = server.absoluteURL
+        guard let scheme = a.scheme?.lowercased(), scheme == b.scheme?.lowercased(),
+              let host = a.host?.lowercased(), !host.isEmpty, host == b.host?.lowercased() else {
+            return false
+        }
+        return (a.port ?? defaultPort(scheme)) == (b.port ?? defaultPort(scheme))
+    }
+
+    private static func defaultPort(_ scheme: String) -> Int? {
+        switch scheme {
+        case "http": return 80
+        case "https": return 443
+        default: return nil
         }
     }
 
@@ -36,6 +114,24 @@ enum MarHTTP {
     @MainActor
     static func clearStoredToken() {
         MarKeychain.delete(forKey: MarKeychain.sessionTokenKey)
+    }
+
+    /// Auth.logout's network half. POSTs /_auth/logout with the Bearer, so
+    /// the server deletes that session row, without waiting for the answer,
+    /// then removes every copy of the credential the phone holds: the
+    /// Keychain token (read into the request first) and any session cookie
+    /// in the shared jar. So the phone is signed out whether or not the POST
+    /// lands. One that does not leaves the row on the server until it
+    /// expires, with nothing on the phone that can use it.
+    @MainActor
+    static func fireLogout() {
+        if let url = MarDispatcher.shared.resolve(path: "/_auth/logout") {
+            var req = appRequest(method: "POST", url: url, body: nil)
+            attachBearer(&req)
+            session.dataTask(with: req) { _, _, _ in }.resume()
+        }
+        clearStoredToken()
+        forgetSessionCookies()
     }
 
     /// Generic HTTP fire (used by Http.get / Http.post). `url` is treated
@@ -52,20 +148,30 @@ enum MarHTTP {
     }
 
     /// Service.call variant: `method` is the contract's HTTP verb and
-    /// `request` what buildServiceRequest built: its `url` (typed path
+    /// `built` what buildServiceRequest built: its `url` (typed path
     /// params substituted in, the rest in the `q` query param for GET /
     /// DELETE), relative to the discovered / configured baseURL (resolved
     /// by MarDispatcher), and its `body`, the JSON-encoded payload for POST
     /// / PUT / PATCH, or nil when there's nothing to send. Response is
     /// parsed as JSON before being wrapped in `Ok` so user code gets a
-    /// typed value back instead of a raw string.
+    /// typed value back instead of a raw string. A request it refused (a
+    /// path param that cannot fill its segment) sends nothing and delivers
+    /// `Err (ServerError message)`, as the browser does.
     static func fireService(
         method: String,
-        request: MarBuiltins.ServiceRequest,
+        request built: Result<MarBuiltins.ServiceRequest, MarBuiltins.ServicePathRefusal>,
         toMsg: MarValue,
         responseShape: MarWireShape? = nil,
         reply: @escaping MarReply
     ) {
+        let request: MarBuiltins.ServiceRequest
+        switch built {
+        case .success(let r):
+            request = r
+        case .failure(let refusal):
+            dispatchServiceErr(toMsg, message: refusal.message, reply: reply)
+            return
+        }
         Task { @MainActor in
             guard let url = MarDispatcher.shared.resolve(path: request.url) else {
                 dispatchServiceErr(toMsg, message: "invalid service path: \(request.url)", reply: reply)
@@ -96,7 +202,7 @@ enum MarHTTP {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         attachBearer(&req)
-        URLSession.shared.dataTask(with: req) { data, response, error in
+        session.dataTask(with: req) { data, response, error in
             let result = makeStringResult(data: data, response: response, error: error)
             Task { @MainActor in
                 deliverMsg(result: result, toMsg: toMsg, reply: reply)
@@ -107,7 +213,7 @@ enum MarHTTP {
     private static func sendService(
         _ req: URLRequest, toMsg: MarValue, responseShape: MarWireShape?, reply: @escaping MarReply
     ) {
-        URLSession.shared.dataTask(with: req) { data, response, error in
+        session.dataTask(with: req) { data, response, error in
             // Auth-expiry interceptor: 401 from a Service.call means
             // the session is gone. Route to signInPath instead of
             // surfacing the Err to user code. Mirrors the JS runtime's
@@ -154,12 +260,15 @@ enum MarHTTP {
     ///   .ctor("Nothing", [])  - not logged in
     ///   nil                   - network error (caller decides how to surface)
     static func fetchAuthMe() async -> MarValue? {
-        guard let url = await MainActor.run(body: { MarDispatcher.shared.resolve(path: "/_auth/whoami") })
-        else { return nil }
-        do {
+        let built: URLRequest? = await MainActor.run {
+            guard let url = MarDispatcher.shared.resolve(path: "/_auth/whoami") else { return nil }
             var req = URLRequest(url: url)
             attachBearer(&req)
-            let (data, response) = try await URLSession.shared.data(for: req)
+            return req
+        }
+        guard let req = built else { return nil }
+        do {
+            let (data, response) = try await session.data(for: req)
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 if http.statusCode == 401 {
                     await MainActor.run { clearStoredToken() }
@@ -195,7 +304,7 @@ enum MarHTTP {
             }
             var req = URLRequest(url: url)
             attachBearer(&req)
-            URLSession.shared.dataTask(with: req) { data, response, error in
+            session.dataTask(with: req) { data, response, error in
                 let outcome: FetchOutcome
                 if let error {
                     outcome = .err(transportMessage(error))
@@ -348,7 +457,7 @@ enum MarHTTP {
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             }
             attachBearer(&req)
-            URLSession.shared.dataTask(with: req) { data, response, error in
+            session.dataTask(with: req) { data, response, error in
                 if let http = response as? HTTPURLResponse,
                    (200..<300).contains(http.statusCode),
                    let headerToken = http.value(forHTTPHeaderField: bearerTokenHeader),

@@ -2637,40 +2637,20 @@ enum MarBuiltins {
         // any UI update. Production apps (Gmail / Slack / Twitter)
         // all logout-then-navigate before the server responds.
         //
-        // We post directly via URLSession rather than through a helper that
-        // couples the request to the dispatch, which is exactly the coupling
-        // we want to break here.
+        // MarHTTP.fireLogout sends the POST without coupling it to the
+        // dispatch, which is exactly the coupling we want to break here.
         let authLogout = MarFn.native(1) { args in
             let toMsg = args[0]
             return .effect(MarEffect(tag: "Auth.logout") {
                 let reply = MarDispatcher.shared.replyTo()
                 Task { @MainActor in
-                    if let url = MarDispatcher.shared.resolve(path: "/_auth/logout") {
-                        var req = URLRequest(url: url)
-                        req.httpMethod = "POST"
-                        // Carry the Bearer so the server can identify
-                        // which session row to delete. Without this,
-                        // the request would arrive anonymous and the
-                        // server couldn't revoke the right token:
-                        // session would linger until natural expiry.
-                        if let tok = MarKeychain.load(forKey: MarKeychain.sessionTokenKey) {
-                            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
-                        }
-                        // Fire-and-forget. Server-side session
-                        // cleanup is best-effort; if it doesn't
-                        // arrive the local credential is gone anyway
-                        // (cleared below) so the user is locally
-                        // logged out either way.
-                        URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
-                    }
-                    // Drop the local credential first: covers the
-                    // network-failure case where the server POST
-                    // never lands. On the next request the absence
-                    // of a Bearer + the server having seen no logout
-                    // means a stale session row lingers until TTL,
-                    // but the user is locally signed out and any
-                    // subsequent call hits the 401 → sign-in path.
-                    MarHTTP.clearStoredToken()
+                    // Fire-and-forget POST carrying the Bearer, so the server
+                    // deletes the right session row. Then the Keychain token
+                    // and any session cookie go, so the user is locally
+                    // signed out either way: a POST that never lands leaves
+                    // a row on the server until it expires, and the phone
+                    // holds nothing that could use it.
+                    MarHTTP.fireLogout()
                     // Clear the cached user IMMEDIATELY so any
                     // Page.protected gate re-evaluating right after
                     // sees "no user" and bounces to sign-in. And move
@@ -3439,8 +3419,39 @@ enum MarBuiltins {
         let body: String?
     }
 
+    /// A request buildServiceRequest will not build: `message` is the
+    /// ServerError the Service.call delivers instead of sending anything.
+    struct ServicePathRefusal: Error {
+        let message: String
+    }
+
+    /// The values a `{name:Type}` param cannot take, and the sentence each
+    /// gets. A param fills exactly one segment of the path, and these do not
+    /// stay one. Empty, it is no segment at all: as the first segment it
+    /// turns the path into `//host`, which URL resolution reads as another
+    /// server, and anywhere else it leaves a `//` that the server redirects
+    /// to the path without it. "." and ".." are dot segments, which a browser
+    /// removes before sending and the server redirects away, so the call
+    /// would reach another path. Refusing them keeps every request on the
+    /// app's server and on the service the contract names.
+    ///
+    /// Keep the sentences identical to pathParamRefusal in
+    /// internal/jsserve/runtime.js; parityfixture.ServicePathCases holds both.
+    static func pathParamRefusal(name: String, value: String) -> ServicePathRefusal? {
+        switch value {
+        case "":
+            return ServicePathRefusal(message: "{\(name)} in the path cannot be empty")
+        case ".", "..":
+            return ServicePathRefusal(message: "{\(name)} in the path cannot be \"\(value)\"")
+        default:
+            return nil
+        }
+    }
+
     @MainActor
-    static func buildServiceRequest(verb: String, pattern: String, req: MarValue) -> ServiceRequest {
+    static func buildServiceRequest(
+        verb: String, pattern: String, req: MarValue
+    ) -> Result<ServiceRequest, ServicePathRefusal> {
         // Working copy of the record's fields (empty for a `()` request).
         var fields: [String: MarValue] = [:]
         var isObj = false
@@ -3452,19 +3463,23 @@ enum MarBuiltins {
         // Substitute `{name:Type}` segments out of the path and drop the
         // consumed fields. Bare segments pass through verbatim.
         var hadParam = false
-        let segs: [String] = pattern.split(separator: "/", omittingEmptySubsequences: true).map { seg in
+        var segs: [String] = []
+        for seg in pattern.split(separator: "/", omittingEmptySubsequences: true) {
             let s = String(seg)
-            guard s.hasPrefix("{"), s.hasSuffix("}") else { return s }
+            guard s.hasPrefix("{"), s.hasSuffix("}") else { segs.append(s); continue }
             let inner = s.dropFirst().dropLast()
-            guard let colon = inner.firstIndex(of: ":") else { return s }
+            guard let colon = inner.firstIndex(of: ":") else { segs.append(s); continue }
             let name = String(inner[inner.startIndex..<colon])
             hadParam = true
+            let value = pathParamString(fields[name])
+            if let refusal = pathParamRefusal(name: name, value: value) {
+                return .failure(refusal)
+            }
             // The same encoder linkTo and Nav.* use, via MarPath. This had
             // its own, mirroring JS encodeURIComponent, so a service call
             // and a link to the same value asked for different URLs.
-            let enc = MarPath.encodePathComponent(pathParamString(fields[name]))
+            segs.append(MarPath.encodePathComponent(value))
             fields.removeValue(forKey: name)
-            return enc
         }
         let url = "/" + segs.joined(separator: "/")
 
@@ -3472,19 +3487,19 @@ enum MarBuiltins {
         if verb == "GET" || verb == "DELETE" {
             if !restEmpty {
                 let json = jsonString(forFields: fields, from: req)
-                return ServiceRequest(url: url + "?q=" + percentEncodeQueryValue(json), body: nil)
+                return .success(ServiceRequest(url: url + "?q=" + percentEncodeQueryValue(json), body: nil))
             }
-            return ServiceRequest(url: url, body: nil)
+            return .success(ServiceRequest(url: url, body: nil))
         }
         // POST / PUT / PATCH
         if !isObj {
             // A non-record request value (rare): the whole value is the body.
-            return ServiceRequest(url: url, body: jsonStringWhole(req))
+            return .success(ServiceRequest(url: url, body: jsonStringWhole(req)))
         }
         if restEmpty && hadParam {
-            return ServiceRequest(url: url, body: nil)
+            return .success(ServiceRequest(url: url, body: nil))
         }
-        return ServiceRequest(url: url, body: jsonString(forFields: fields, from: req))
+        return .success(ServiceRequest(url: url, body: jsonString(forFields: fields, from: req)))
     }
 
     /// Renders a single value for a `{name:Type}` URL segment. Mirrors the
