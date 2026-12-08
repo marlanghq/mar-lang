@@ -169,7 +169,7 @@ type VFn struct {
 	Arity int
 	// How deep the call chain was when this value was produced. Set by
 	// applyAt so that a function handed to a builtin (List.map, Dict.foldl)
-	// resumes the count instead of restarting at zero: see MaxCallDepth.
+	// resumes the count instead of restarting at zero: see MaxEvalDepth.
 	Depth int
 	// CtorTag is set when this VFn was produced by makeCtorValue for a
 	// custom-type constructor with arity ≥ 1. Empty string for plain

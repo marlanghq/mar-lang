@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"mar/internal/parser"
 	"mar/internal/runtime"
+	"mar/internal/typecheck"
 )
 
 // The three runtimes stop runaway recursion at three different depths, and that
@@ -18,32 +20,44 @@ import (
 //
 // What nothing said is the DIRECTION. The clients are the tighter budget on
 // purpose, so a program that runs on a phone runs on the server; the asymmetry
-// is only honest that way round. The server's number is DERIVED -- it reads the
-// process stack ceiling and divides by the worst measured frame -- so it moves
-// when someone raises worstCaseFrameBytes or the ceiling shrinks, and nothing
-// noticed if it slipped under the clients'.
+// is only honest that way round. The clients count calls; the server counts
+// levels of nesting, derived from its stack (runtime.MaxEvalDepth), so the two
+// are compared the only way they can be: the server has to answer a recursion
+// as deep as the clients allow, in the shapes the clients document, a plain
+// `1 + count (n - 1)` and a call wrapped in a record, a list and a tuple.
 //
-// Measured when this was written: server 11904, browser 512, phone 512.
-//
-// What this catches, having tried each: raising a client above the server
-// (fails), and either constant being renamed so the scan stops seeing it
-// (fails). What it does NOT catch on its own is the server's derivation
-// shrinking, because minCallDepth clamps it at 1000 and both clients sit under
-// that -- the invariant is held by the clamp there, not by this test. Lower
-// minCallDepth and this fires; that is the honest description of its reach.
+// What this catches: raising a client above what the server answers, the
+// server's budget shrinking under the clients', and either client constant
+// being renamed so the scan stops seeing it.
 func TestTheServerAllowsAtLeastAsMuchRecursionAsTheClients(t *testing.T) {
 	js := constantIn(t, "../jsserve/runtime.js",
 		`MAX_CALL_DEPTH = ([0-9_]+)`)
 	swift := constantIn(t, "../iosbundle/template/Sources/MarEval.swift",
 		`maxCallDepth = ([0-9_]+)`)
+	deepest := max(js, swift)
 
-	server := runtime.MaxCallDepth
-	if server < js || server < swift {
-		t.Errorf("the server stops recursion at %d, the browser at %d and the phone at %d.\n"+
-			"    The clients are meant to be the tighter budget, so that a program which runs\n"+
-			"    on a phone runs on the server. This way round, a program works on the phone\n"+
-			"    and dies on the server, and the reasoning written next to each number is\n"+
-			"    backwards.", server, js, swift)
+	for name, body := range map[string]string{
+		"plain":   "if n <= 0 then 0 else 1 + count (n - 1)",
+		"wrapped": "if n <= 0 then 0 else Tuple.first ( List.length [ .a { a = 1 + count (n - 1) } ], 0 )",
+	} {
+		src := "module M exposing (answer)\n\n\ncount : Int -> Int\ncount n =\n    " + body +
+			"\n\n\nanswer : Int\nanswer =\n    count " + strconv.Itoa(deepest) + "\n"
+		mod, err := parser.Parse(src)
+		if err != nil {
+			t.Fatalf("%s: parse: %v", name, err)
+		}
+		if _, err := typecheck.CheckModule(mod); err != nil {
+			t.Fatalf("%s: typecheck: %v", name, err)
+		}
+		loaded, err := runtime.LoadModule(mod)
+		if err == nil {
+			_, err = loaded.Get("answer")
+		}
+		if err != nil {
+			t.Errorf("%s: the browser and the phone allow %d calls, and the server refuses them: %v.\n"+
+				"    The clients are meant to be the tighter budget, so that a program which runs\n"+
+				"    on a phone runs on the server.", name, deepest, err)
+		}
 	}
 
 	// A floor on the clients too: below this an app breaks on honest recursion,
@@ -55,8 +69,8 @@ func TestTheServerAllowsAtLeastAsMuchRecursionAsTheClients(t *testing.T) {
 	}
 
 	if !t.Failed() {
-		t.Logf("recursion stops at %d on the server, %d in the browser, %d on the phone",
-			server, js, swift)
+		t.Logf("recursion stops at %d nested levels on the server, %d calls in the browser, %d on the phone",
+			runtime.MaxEvalDepth, js, swift)
 	}
 }
 

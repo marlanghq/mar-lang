@@ -17,6 +17,9 @@ type EvalError struct {
 }
 
 func (e *EvalError) Error() string {
+	if e.Pos == (ast.Pos{}) {
+		return "runtime error: " + e.Message
+	}
 	return fmt.Sprintf("runtime error at %d:%d: %s", e.Pos.Line, e.Pos.Column, e.Message)
 }
 
@@ -55,6 +58,12 @@ func Eval(e ast.Expr, env *Env) (Value, error) {
 }
 
 func evalAt(e ast.Expr, env *Env, depth int) (Value, error) {
+	// Every evaluation nested inside another holds a Go frame until it
+	// returns, a call or not: see MaxEvalDepth.
+	if depth >= MaxEvalDepth {
+		return nil, errTooMuchRecursion(e.Position())
+	}
+	depth++
 	switch n := e.(type) {
 	case *ast.EInt:
 		// AsDecimal is the typechecker's elaboration: this literal sat in a
@@ -310,83 +319,83 @@ func evalAt(e ast.Expr, env *Env, depth int) (Value, error) {
 	}
 }
 
-// MaxCallDepth bounds how deep the evaluator will recurse before refusing.
+// MaxEvalDepth bounds how deeply evaluations may nest before the evaluator
+// refuses to go on.
 //
-// Runaway recursion used to take the whole process with it. Go's stack
-// overflow is a FATAL error, not a panic: `recover()` never runs, the deferred
-// handlers at the request boundary never run, and a server answering other
-// users dies because one request called a function that calls itself. Measured
-// before this guard: about 1.1 seconds to consume the 1 GB default stack.
+// Go's stack overflow is a FATAL error, not a panic: `recover()` never runs,
+// the deferred handlers at the request boundary never run, and a server
+// answering other users dies because one request recursed too deep. So the
+// evaluator has to stop before the stack does, and what it counts has to be
+// what the stack spends.
 //
-// The number is DERIVED rather than chosen, because a chosen one goes stale in
-// silence. It was 100_000, described in this comment as "far short of the stack
-// Go will kill us over", and it was not: measured with a fresh process per
-// trial, one Mar call per level, only the cheapest possible shape ever reached
-// it.
+// That is every nested evaluation, not every call. Each one holds an evalAt
+// frame, and the frame of whatever it went through (an operator, a call, a
+// builtin running a callback), until it returns. A count of calls would price
+// a call at its usual few nested expressions, and a function whose recursive
+// call sits inside 25 `++` spends about eight times that per call, enough to
+// overflow the stack under any call budget set for the plain shape.
 //
-//	deep (n-1)                          tail call   reached the guard at 100k
-//	1 + deep (n-1)                                  died between 60k and 80k
-//	case n of _ -> 1 + deep (n-1)                   died between 60k and 80k
-//	List.length [ deep (n-1) ]                      died between 60k and 80k
-//	Tuple.first ( 1 + deep (n-1), 0 )               died between 50k and 55k
-//
-// The guard was set roughly twice as high as the ceiling for ordinary
-// recursion, so it protected exactly one shape — the one the test happened to
-// use. See ADR 0033.
-//
-// Now: ask the process what a goroutine stack may reach, divide by the worst
-// per-frame cost measured above, and keep a factor of four in hand. When evalAt
-// grows a field, the budget shrinks with it instead of drifting out of date.
-var MaxCallDepth = derivedMaxCallDepth()
+// The number is derived rather than chosen: the stack a goroutine can really
+// reach, divided by the most one level of nesting costs, with half of it left
+// unspent. When evalAt grows a field, the budget shrinks with it.
+var MaxEvalDepth = derivedMaxEvalDepth()
 
-// worstCaseFrameBytes is the Go stack one Mar-level call can cost, from the
-// most expensive shape above: ~50k frames inside a 1 GiB stack. Nested calls
-// inside a constructor argument are the expensive case because each argument's
-// evaluation nests another evalAt before the outer one returns.
+// worstCaseLevelBytes is the most Go stack one level of nesting costs: an
+// evalAt frame and the frames between it and the next evalAt, on the costliest
+// path measured (TestEveryLevelOfNestingFitsItsBudget holds every shape in
+// that test to it).
 //
-// Raise this if a measurement ever finds a costlier shape; do not lower it to
+// Raise this if a measurement ever finds a costlier level; do not lower it to
 // buy depth.
-const worstCaseFrameBytes = 21_000
+const worstCaseLevelBytes = 2_500
 
-// stackSafetyFactor is how much of the budget is left unspent. Four means the
-// guard fires with three quarters of the stack still untouched, which is the
-// room a shape nobody has measured yet gets to be wrong in.
-const stackSafetyFactor = 4
+// stackSafetyFactor is how much of the usable stack is left unspent. Two
+// means the guard fires with at least half of it untouched, which is the room
+// a path nobody has measured yet gets to be wrong in.
+const stackSafetyFactor = 2
 
-// Depth is meaningless below a floor (an app would break on honest recursion)
-// and pointless above a ceiling (nothing legitimate goes that deep, and the
-// stack is the real limit anyway).
+// The depth is meaningless below a floor (an app would break on honest
+// recursion) and pointless above a ceiling (nothing legitimate nests that
+// deep, and the stack is the real limit anyway).
 const (
-	minCallDepth = 1_000
-	maxCallDepth = 100_000
+	minEvalDepth = 4_000
+	maxEvalDepth = 1_000_000
 )
 
-// stackCeilingBytes reports how large one goroutine's stack may grow before Go
-// kills the process. debug.SetMaxStack returns the PREVIOUS value, so setting
-// and immediately restoring reads it without changing anything — which matters
-// because this package is imported by the compiler and the LSP, not only by the
-// server, and none of them asked to have their limits moved.
+// stackCeilingBytes reports the goroutine stack limit Go enforces. debug.SetMaxStack
+// returns the PREVIOUS value, so setting and immediately restoring reads it
+// without changing anything, which matters because this package is imported
+// by the compiler and the LSP, not only by the server, and none of them asked
+// to have their limits moved.
 func stackCeilingBytes() int {
 	limit := debug.SetMaxStack(1 << 30)
 	debug.SetMaxStack(limit)
 	return limit
 }
 
-// derivedMaxCallDepth reads the process's own goroutine stack ceiling instead
-// of assuming one. debug.SetMaxStack returns the PREVIOUS value, so setting and
-// immediately restoring is how you read it without changing anything — this
-// leaves the process exactly as it found it, which matters because the package
-// is imported by the compiler and the LSP, not only by the server.
-//
-// Reading rather than hardcoding also means 32-bit hosts (250 MB default) get a
-// budget that fits them, without this file knowing they exist.
-func derivedMaxCallDepth() int {
-	d := stackCeilingBytes() / worstCaseFrameBytes / stackSafetyFactor
-	if d < minCallDepth {
-		return minCallDepth
+// usableStackBytes is how much of that limit a goroutine can actually use. A
+// stack grows by doubling, and a doubling that would pass the limit is the
+// fatal overflow, so the largest stack is the largest power of two within it:
+// 512 MiB under the default limit of 1,000,000,000 bytes, not 1 GB.
+func usableStackBytes() int {
+	ceiling := stackCeilingBytes()
+	usable := 1
+	for usable <= ceiling/2 {
+		usable *= 2
 	}
-	if d > maxCallDepth {
-		return maxCallDepth
+	return usable
+}
+
+// derivedMaxEvalDepth reads the process's own stack limit instead of assuming
+// one, so a 32-bit host (250 MB) gets a budget that fits it without this file
+// knowing it exists.
+func derivedMaxEvalDepth() int {
+	d := usableStackBytes() / worstCaseLevelBytes / stackSafetyFactor
+	if d < minEvalDepth {
+		return minEvalDepth
+	}
+	if d > maxEvalDepth {
+		return maxEvalDepth
 	}
 	return d
 }
@@ -410,8 +419,8 @@ func apply(fn Value, arg Value) (Value, error) {
 }
 
 func applyAt(fn Value, arg Value, depth int) (Value, error) {
-	if depth >= MaxCallDepth {
-		return nil, errTooMuchRecursion()
+	if depth >= MaxEvalDepth {
+		return nil, errTooMuchRecursion(bodyPosition(fn))
 	}
 	f, ok := fn.(VFn)
 	if !ok {
@@ -516,9 +525,23 @@ func callClosure(f VFn, last Value, rest []Value, depth int) (Value, error) {
 	return evalAt(body, env, depth+1)
 }
 
-func errTooMuchRecursion() error {
-	return fmt.Errorf("too much recursion: more than %d nested calls. "+
-		"A function is calling itself without reaching a base case", MaxCallDepth)
+// errTooMuchRecursion reports the budget where it ran out: the expression the
+// evaluator was about to enter, or the body of the function about to be
+// called.
+func errTooMuchRecursion(at ast.Pos) *EvalError {
+	return errorf(at, "too much recursion: the evaluation went more than %d levels deep. "+
+		"A function is calling itself without reaching a base case", MaxEvalDepth)
+}
+
+// bodyPosition is where a function's body starts, for a closure. A builtin has
+// no source position.
+func bodyPosition(fn Value) ast.Pos {
+	if f, ok := fn.(VFn); ok {
+		if body, ok := f.Body.(ast.Expr); ok {
+			return body.Position()
+		}
+	}
+	return ast.Pos{}
 }
 
 // applyArgs is apply folded over several arguments, `apply(apply(fn, a), b)`,
@@ -533,8 +556,8 @@ func applyArgs(fn Value, args ...Value) (Value, error) {
 				// apply(f, a) would build a partial stamped with f.Depth, and
 				// applying the next argument to that resumes at the same
 				// depth: one check covers the batch.
-				if f.Depth >= MaxCallDepth {
-					return nil, errTooMuchRecursion()
+				if f.Depth >= MaxEvalDepth {
+					return nil, errTooMuchRecursion(bodyPosition(f))
 				}
 				take := min(waiting, len(args)-i)
 				next, err := applyBatch(f, args[i:i+take], f.Depth)
@@ -629,8 +652,8 @@ func evalApp(n *ast.EApp, env *Env, depth int) (Value, error) {
 			}
 			// applyAt refuses at the depth limit as soon as it is handed the
 			// first argument, before the second is evaluated. So does this.
-			if j == 0 && depth >= MaxCallDepth {
-				return nil, errTooMuchRecursion()
+			if j == 0 && depth >= MaxEvalDepth {
+				return nil, errTooMuchRecursion(bodyPosition(f))
 			}
 			vals[j] = v
 		}
@@ -695,10 +718,6 @@ func evalBinop(n *ast.EBinop, env *Env, depth int) (Value, error) {
 	right, err := evalAt(n.Right, env, depth)
 	if err != nil {
 		return nil, err
-	}
-	if depth >= MaxCallDepth {
-		return nil, errorf(n.Pos, "too much recursion: more than %d nested calls. "+
-			"A function is calling itself without reaching a base case", MaxCallDepth)
 	}
 	// `|>` and `<|` APPLY an operand and `::` keeps one, so the depth has to
 	// ride along on a function operand exactly as it does in applyAt:

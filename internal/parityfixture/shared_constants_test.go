@@ -22,11 +22,10 @@ import (
 func TestANumberTwoRuntimesNameIsANumberTheyBothMean(t *testing.T) {
 	// Names that differ ON PURPOSE, each with the reason and the test that
 	// owns it. Anything else that differs is a finding.
-	deliberate := map[string]string{
-		"maxcalldepth": "the recursion budget is per-platform on purpose: a goroutine " +
-			"stack is not a V8 stack is not a phone's main thread. policy_numbers_test.go " +
-			"pins the DIRECTION, which is the part that matters",
-	}
+	// The server's recursion budget is not here: it counts levels of nesting,
+	// not calls, under its own name, and policy_numbers_test.go compares it
+	// with the clients' by running a recursion.
+	deliberate := map[string]string{}
 
 	byRuntime := map[string]map[string]string{
 		"server":  scanConstants(t, []string{"../runtime"}, `\b([A-Za-z][A-Za-z0-9]{3,})\s*(?:int|int64)?\s*=\s*([0-9][0-9_]*)\b`),

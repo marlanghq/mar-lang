@@ -328,7 +328,7 @@ func TestRecursionGuardHoldsForEveryShape(t *testing.T) {
 	// Comfortably past the guard, so every shape must trip it rather than
 	// finish. Written in terms of the derived depth so the test follows the
 	// budget instead of pinning a number that goes stale with it.
-	depth := MaxCallDepth * 3
+	depth := MaxEvalDepth * 3
 	for _, s := range shapes {
 		t.Run(s.name, func(t *testing.T) {
 			src := "module M exposing (boom)\n\n\ndeep : Int -> Int\ndeep n =\n" + s.body +
@@ -340,19 +340,19 @@ func TestRecursionGuardHoldsForEveryShape(t *testing.T) {
 }
 
 // The budget is derived, not chosen, so the arithmetic behind it is what needs
-// pinning: a stack ceiling divided by the worst measured frame, with a quarter
-// of it spent. If someone raises the depth without raising the measurement, or
-// drops the safety factor, this is the line that argues back.
-func TestMaxCallDepthStaysInsideItsStackBudget(t *testing.T) {
-	if MaxCallDepth*worstCaseFrameBytes*stackSafetyFactor > stackCeilingBytes() {
-		t.Fatalf("MaxCallDepth=%d at %d B/frame leaves less than a factor of %d against a %d B stack",
-			MaxCallDepth, worstCaseFrameBytes, stackSafetyFactor, stackCeilingBytes())
+// pinning: the usable stack divided by the worst measured level, with half of
+// it left unspent. If someone raises the depth without raising the
+// measurement, or drops the safety factor, this is the line that argues back.
+func TestMaxEvalDepthStaysInsideItsStackBudget(t *testing.T) {
+	if MaxEvalDepth*worstCaseLevelBytes*stackSafetyFactor > usableStackBytes() {
+		t.Fatalf("MaxEvalDepth=%d at %d B/level leaves less than a factor of %d against a %d B stack",
+			MaxEvalDepth, worstCaseLevelBytes, stackSafetyFactor, usableStackBytes())
 	}
-	if MaxCallDepth < minCallDepth {
-		t.Fatalf("MaxCallDepth=%d is below the floor honest recursion needs", MaxCallDepth)
+	if MaxEvalDepth < minEvalDepth {
+		t.Fatalf("MaxEvalDepth=%d is below the floor honest recursion needs", MaxEvalDepth)
 	}
-	t.Logf("MaxCallDepth=%d from a %d B stack at %d B/frame with %dx in hand",
-		MaxCallDepth, stackCeilingBytes(), worstCaseFrameBytes, stackSafetyFactor)
+	t.Logf("MaxEvalDepth=%d from a %d B stack at %d B/level with %dx in hand",
+		MaxEvalDepth, usableStackBytes(), worstCaseLevelBytes, stackSafetyFactor)
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
