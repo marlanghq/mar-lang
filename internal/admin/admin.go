@@ -14,6 +14,8 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+
+	"mar/internal/auth"
 )
 
 // EnsureSchema creates the framework-managed admin tables if they
@@ -25,6 +27,9 @@ import (
 //   - _mar_admins          (email, createdAt, lastLoginAt)
 //   - _mar_admin_codes     (hashed code, email, expiresAt, attempts)
 //   - _mar_admin_sessions  (hashed token, email, expiresAt, createdAt)
+//
+// and _mar_code_sends, the per-address code budget shared with the app's
+// own sign-in (auth.MigrateCodeSends).
 //
 // Schema choices:
 //   - email is the natural key: no surrogate id. Sync inserts/deletes
@@ -65,6 +70,10 @@ func EnsureSchema(db *sql.DB) error {
 		if _, err := db.Exec(s); err != nil {
 			return fmt.Errorf("admin schema: %w", err)
 		}
+	}
+	// The per-address code budget, shared with the app's own sign-in.
+	if err := auth.MigrateCodeSends(db); err != nil {
+		return fmt.Errorf("admin schema: %w", err)
 	}
 	return nil
 }

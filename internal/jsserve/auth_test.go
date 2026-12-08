@@ -81,10 +81,9 @@ func authTestServerFor(t *testing.T, users runtime.VEntity, signup runtime.VFn) 
 	server = httptest.NewServer(mux)
 	cleanup = func() {
 		server.Close()
-		// Reset rate limiters between tests so independent runs
-		// don't carry over budget exhaustion from earlier tests.
-		// Defaults match what initialization in auth.go uses.
-		emailLimiter = newEmailLimiter()
+		// Reset the network limiter between tests so independent runs
+		// don't carry over budget exhaustion from earlier tests. The
+		// per-address budget lives in the test's own database.
 		ipLimiter = newNetworkLimiter()
 	}
 	return server, cleanup

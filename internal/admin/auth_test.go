@@ -1,11 +1,28 @@
 package admin
 
 import (
+	"database/sql"
 	"testing"
 	"time"
+
+	"mar/internal/auth"
 )
 
 const testSecret = "test-secret-32-bytes-long-padding-padding"
+
+// issueCode stores a fresh code for email as the request-code handler
+// does once its mail has gone out, and returns the code.
+func issueCode(t *testing.T, db *sql.DB, email string, now time.Time) string {
+	t.Helper()
+	code, err := auth.Code(6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := StoreCode(db, testSecret, email, code, now); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	return code
+}
 
 // TestIsAdmin_PresentAndAbsent: the gate-membership probe used by
 // RequestCode to decide whether to send (vs silently no-op).
@@ -22,18 +39,12 @@ func TestIsAdmin_PresentAndAbsent(t *testing.T) {
 	}
 }
 
-// TestIssueAndVerifyCode_HappyPath: issue + verify with the same
+// TestStoreAndVerifyCode_HappyPath: store + verify with the same
 // plaintext returns OK and burns the row.
-func TestIssueAndVerifyCode_HappyPath(t *testing.T) {
+func TestStoreAndVerifyCode_HappyPath(t *testing.T) {
 	db := openTestDB(t)
 	now := time.UnixMilli(1_000_000)
-	code, err := IssueCode(db, testSecret, "admin@x.com", now)
-	if err != nil {
-		t.Fatalf("issue: %v", err)
-	}
-	if len(code) != 6 {
-		t.Errorf("code length: got %d, want 6", len(code))
-	}
+	code := issueCode(t, db, "admin@x.com", now)
 	res, err := VerifyCode(db, testSecret, "admin@x.com", code, now.Add(1*time.Second))
 	if err != nil {
 		t.Fatalf("verify: %v", err)
@@ -55,9 +66,9 @@ func TestIssueAndVerifyCode_HappyPath(t *testing.T) {
 func TestVerifyCode_WrongCode(t *testing.T) {
 	db := openTestDB(t)
 	now := time.UnixMilli(1_000_000)
-	_, _ = IssueCode(db, testSecret, "admin@x.com", now)
+	code := issueCode(t, db, "admin@x.com", now)
 
-	res, err := VerifyCode(db, testSecret, "admin@x.com", "000000", now.Add(1*time.Second))
+	res, err := VerifyCode(db, testSecret, "admin@x.com", wrongCode(code), now.Add(1*time.Second))
 	if err != nil {
 		t.Fatalf("verify: %v", err)
 	}
@@ -71,39 +82,37 @@ func TestVerifyCode_WrongCode(t *testing.T) {
 	}
 }
 
-// TestVerifyCode_TooManyAttempts: after MaxCodeAttempts wrong
-// guesses the row is deleted, and subsequent verifies return Invalid
-// (no separate "locked" status leaking the lock signal).
+// TestVerifyCode_TooManyAttempts: the last of auth.MaxCodeAttempts
+// wrong guesses answers TooManyAttempts, and after it the code takes no
+// guess at all: even the right one is Invalid.
 func TestVerifyCode_TooManyAttempts(t *testing.T) {
 	db := openTestDB(t)
 	now := time.UnixMilli(1_000_000)
-	_, _ = IssueCode(db, testSecret, "admin@x.com", now)
+	code := issueCode(t, db, "admin@x.com", now)
 
-	for i := 0; i < MaxCodeAttempts-1; i++ {
-		res, _ := VerifyCode(db, testSecret, "admin@x.com", "000000", now)
+	for i := 0; i < auth.MaxCodeAttempts-1; i++ {
+		res, _ := VerifyCode(db, testSecret, "admin@x.com", wrongCode(code), now)
 		if res != VerifyInvalid {
 			t.Fatalf("attempt %d: got %v, want VerifyInvalid", i, res)
 		}
 	}
 	// Final attempt: crosses the threshold.
-	res, _ := VerifyCode(db, testSecret, "admin@x.com", "000000", now)
+	res, _ := VerifyCode(db, testSecret, "admin@x.com", wrongCode(code), now)
 	if res != VerifyTooManyAttempts {
 		t.Errorf("got %v, want VerifyTooManyAttempts", res)
 	}
-	var n int
-	db.QueryRow(`SELECT COUNT(*) FROM _mar_admin_codes`).Scan(&n)
-	if n != 0 {
-		t.Errorf("expected row to be deleted after lock; got %d rows", n)
+	if res, _ := VerifyCode(db, testSecret, "admin@x.com", code, now); res != VerifyInvalid {
+		t.Errorf("the right code after the last guess: got %v, want VerifyInvalid", res)
 	}
 }
 
 // TestVerifyCode_Expired: once the clock is past expiresAt, the
-// lookup returns no row → Invalid (the row itself is left alone, a
-// future sweeper would clean up).
+// lookup returns no row → Invalid. The row stays until the address's
+// next code is stored a day later (auth.StoreCode).
 func TestVerifyCode_Expired(t *testing.T) {
 	db := openTestDB(t)
 	now := time.UnixMilli(1_000_000)
-	code, _ := IssueCode(db, testSecret, "admin@x.com", now)
+	code := issueCode(t, db, "admin@x.com", now)
 
 	future := now.Add(CodeTTL + time.Second)
 	res, _ := VerifyCode(db, testSecret, "admin@x.com", code, future)
@@ -210,4 +219,12 @@ func TestSyncRevokesSessions_AfterAdminRemoval(t *testing.T) {
 	if err != ErrNoSession {
 		t.Errorf("expected ErrNoSession after sync removal; got %v", err)
 	}
+}
+
+// wrongCode is a 6-digit code other than code.
+func wrongCode(code string) string {
+	if code == "000000" {
+		return "000001"
+	}
+	return "000000"
 }

@@ -1,7 +1,9 @@
 // Admin auth: primitives for the passwordless email-code flow,
 // kept separate from package auth to avoid leaking framework session
 // details into the user-auth surface. Reuses auth.Hash / auth.Code /
-// auth.Token / auth.Equal so the cryptographic shape matches.
+// auth.Token / auth.Equal so the cryptographic shape matches, and
+// shares with user-auth how codes are budgeted, stored and checked
+// (auth.ChargeCode, auth.StoreCode, auth.CheckCode).
 //
 // Tables (created by EnsureSchema in admin.go):
 //
@@ -32,10 +34,6 @@ const CodeTTL = 10 * time.Minute
 // than user-auth's 30 days because admin = sensitive (see §3.3).
 const SessionTTL = 12 * time.Hour
 
-// MaxCodeAttempts is how many wrong code submissions can happen
-// against the same code row before it's locked. Matches user-auth.
-const MaxCodeAttempts = 5
-
 // IsAdmin returns true when `email` (already canonicalized) is in
 // _mar_admins. Used by RequestCode to decide whether to send.
 //
@@ -50,38 +48,41 @@ func IsAdmin(db *sql.DB, email string) bool {
 	return err == nil
 }
 
-// IssueCode generates a fresh 6-digit code, hashes it with the
-// framework session secret, persists the hash with a TTL, and
-// returns the plaintext code so the caller can email it.
+// codeTable is where the admin door keeps its codes, for the code
+// functions shared with the app's own sign-in (package auth). The table
+// has no integer key of its own, so its rowid stands in.
+var codeTable = auth.CodeTable{
+	Table:    "_mar_admin_codes",
+	ID:       "rowid",
+	Email:    "email",
+	Hash:     "codeHash",
+	Attempts: "attempts",
+	Expires:  "expiresAt",
+	Created:  "createdAt",
+	Unit:     time.Millisecond,
+}
+
+// StoreCode keeps code, which has just been mailed to the admin at
+// email, valid for CodeTTL. The caller generates the code (auth.Code),
+// takes a place in the address's budget (auth.ChargeCode with
+// auth.AdminDoor) and sends the mail first: a code is stored only once
+// it went out, so none can be guessed that nobody received.
 //
-// IssueCode does NOT check admin membership: that's IsAdmin's job.
-// We always issue a code (or pretend to) regardless of membership
-// to avoid timing-based enumeration; only IsAdmin's return decides
-// whether the code is actually delivered.
+// StoreCode does NOT check admin membership: that's IsAdmin's job.
 //
 // `now` is injected so tests can pin time. Production passes
 // time.Now().
-func IssueCode(db *sql.DB, secret, email string, now time.Time) (code string, err error) {
+func StoreCode(db *sql.DB, secret, email, code string, now time.Time) error {
 	if db == nil {
-		return "", errors.New("admin.IssueCode: nil db")
+		return errors.New("admin.StoreCode: nil db")
 	}
 	if secret == "" {
-		return "", errors.New("admin.IssueCode: empty session secret")
+		return errors.New("admin.StoreCode: empty session secret")
 	}
-	code, err = auth.Code(6)
-	if err != nil {
-		return "", fmt.Errorf("admin.IssueCode: %w", err)
+	if err := auth.StoreCode(db, codeTable, secret, email, code, now, CodeTTL); err != nil {
+		return fmt.Errorf("admin.StoreCode: %w", err)
 	}
-	hash := auth.Hash(secret, code)
-	expires := now.Add(CodeTTL).UnixMilli()
-	_, err = db.Exec(`
-		INSERT INTO _mar_admin_codes (codeHash, email, expiresAt, attempts, createdAt)
-		VALUES (?, ?, ?, 0, ?)
-	`, hash, email, expires, now.UnixMilli())
-	if err != nil {
-		return "", fmt.Errorf("admin.IssueCode insert: %w", err)
-	}
-	return code, nil
+	return nil
 }
 
 // VerifyCodeResult is the outcome of VerifyCode. Each variant maps
@@ -91,20 +92,19 @@ type VerifyCodeResult int
 const (
 	// VerifyOK: code matched, row deleted, caller should mint a session.
 	VerifyOK VerifyCodeResult = iota
-	// VerifyInvalid: no matching, non-expired code for this email,
-	// or the code didn't match. Caller returns 401 with a generic
+	// VerifyInvalid: no live code with a guess left for this email, or
+	// the code didn't match. Caller returns 401 with a generic
 	// "invalid_code" message.
 	VerifyInvalid
-	// VerifyTooManyAttempts: the code's attempts counter just hit
-	// the lock threshold. Caller returns 401 with "too_many_attempts".
+	// VerifyTooManyAttempts: the guess was wrong and the code's last
+	// (auth.MaxCodeAttempts). Caller returns 401 with "too_many_attempts".
 	VerifyTooManyAttempts
 )
 
-// VerifyCode looks up the most recent unexpired code for `email`,
-// constant-time-compares against the candidate, and on match deletes
-// the row. On mismatch increments attempts; locks (deletes) the code
-// once attempts crosses MaxCodeAttempts so a brute-force attacker
-// gets exactly that many tries per code.
+// VerifyCode spends one guess on the admin's newest live code and
+// compares (auth.CheckCode): the guess is counted before the
+// comparison, so concurrent guesses get no more than
+// auth.MaxCodeAttempts tries at any one code.
 //
 // Returns VerifyOK on a successful match (caller mints session).
 func VerifyCode(db *sql.DB, secret, email, candidate string, now time.Time) (VerifyCodeResult, error) {
@@ -114,53 +114,18 @@ func VerifyCode(db *sql.DB, secret, email, candidate string, now time.Time) (Ver
 	if secret == "" {
 		return VerifyInvalid, errors.New("admin.VerifyCode: empty session secret")
 	}
-	row := db.QueryRow(`
-		SELECT codeHash, attempts
-		FROM _mar_admin_codes
-		WHERE email = ? AND expiresAt >= ?
-		ORDER BY createdAt DESC
-		LIMIT 1
-	`, email, now.UnixMilli())
-	var storedHash string
-	var attempts int
-	if err := row.Scan(&storedHash, &attempts); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return VerifyInvalid, nil
-		}
-		return VerifyInvalid, fmt.Errorf("admin.VerifyCode lookup: %w", err)
-	}
-	candidateHash := auth.Hash(secret, candidate)
-	if !auth.Equal(candidateHash, storedHash) {
-		// Atomic increment (SQLite serializes writes), so concurrent wrong
-		// guesses can't all read the same attempts value and get
-		// MaxCodeAttempts tries per concurrency round.
-		// See docs/security-audit-2026-07-15.md #4.
-		var newAttempts int
-		if err := db.QueryRow(
-			`UPDATE _mar_admin_codes SET attempts = attempts + 1 WHERE codeHash = ? RETURNING attempts`,
-			storedHash,
-		).Scan(&newAttempts); err != nil {
-			return VerifyInvalid, nil
-		}
-		if newAttempts >= MaxCodeAttempts {
-			// Burn the row; further attempts should look identical
-			// to "no code on file" (no error message hints at the lock).
-			_, _ = db.Exec(`DELETE FROM _mar_admin_codes WHERE codeHash = ?`, storedHash)
-			return VerifyTooManyAttempts, nil
-		}
-		return VerifyInvalid, nil
-	}
-	// Match: consume the code atomically so it can't be replayed. If a
-	// concurrent request with the same code already burned it, RowsAffected
-	// == 0 and this one fails. See docs/security-audit-2026-07-15.md #4.
-	res, err := db.Exec(`DELETE FROM _mar_admin_codes WHERE codeHash = ?`, storedHash)
+	check, err := auth.CheckCode(db, codeTable, secret, email, candidate, now)
 	if err != nil {
-		return VerifyInvalid, fmt.Errorf("admin.VerifyCode consume: %w", err)
+		return VerifyInvalid, fmt.Errorf("admin.VerifyCode: %w", err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	switch check {
+	case auth.CodeRight:
+		return VerifyOK, nil
+	case auth.CodeSpent:
+		return VerifyTooManyAttempts, nil
+	default:
 		return VerifyInvalid, nil
 	}
-	return VerifyOK, nil
 }
 
 // CreateSession mints a session token, persists its hash, returns

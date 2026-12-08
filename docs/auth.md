@@ -57,13 +57,15 @@ To anchor the API design, here is the entire flow with no code, just labelled st
      │    { email }                          │                                  │
      ├──────────────────────────────────────▶│                                  │
      │                                       │                                  │
-     │                          2. lookup or upsert user                        │
-     │                          3. invalidate prior unused codes for email      │
+     │                          2. charge the address's code budget             │
+     │                          3. lookup or upsert user                        │
      │                          4. generate 6-digit code                        │
-     │                          5. INSERT auth_codes (hash(code), email, exp)   │
      │                                       │                                  │
-     │                                       │ 6. send email                    │
+     │                                       │ 5. send email                    │
      │                                       ├─────────────────────────────────▶│
+     │                                       │                                  │
+     │                          6. once it is out: INSERT auth_codes            │
+     │                             (hash(code), email, exp)                     │
      │                                       │                                  │
      │ 7. 200 OK { ok: true }                │                                  │
      │◀──────────────────────────────────────┤                                  │
@@ -74,14 +76,15 @@ To anchor the API design, here is the entire flow with no code, just labelled st
      │    { email, code }                    │                                  │
      ├──────────────────────────────────────▶│                                  │
      │                                       │                                  │
-     │                         10. SELECT auth_codes WHERE email = ? AND ...   │
+     │                         10. count one guess on the newest live code      │
+     │                             (one UPDATE, before any compare)             │
      │                         11. constant-time compare hash(code)             │
      │                         12. on success:                                  │
      │                              - DELETE the code                           │
      │                              - generate session token                    │
      │                              - INSERT auth_sessions(hash(token), ...)    │
      │                              - Set-Cookie + X-Mar-Auth-Token header      │
-     │                         13. on failure: increment attempts, maybe lock   │
+     │                         13. on failure: the guess is already counted     │
      │                                       │                                  │
      │ 14. 200 OK { user: {...} }            │                                  │
      │     Set-Cookie: mar_session=...       │                                  │
@@ -184,13 +187,27 @@ CREATE TABLE _mar_auth_codes (
     attempts    INTEGER NOT NULL DEFAULT 0,
     expires_at  INTEGER NOT NULL,         -- unix seconds
     created_at  INTEGER NOT NULL,
-    locked_at   INTEGER                    -- non-null = too many attempts; reject
+    locked_at   INTEGER                    -- not written: a code whose attempts reached 5 takes no more guesses
 );
 CREATE INDEX _mar_auth_codes_email_idx ON _mar_auth_codes(email);
 CREATE INDEX _mar_auth_codes_expires_idx ON _mar_auth_codes(expires_at);
 ```
 
-A background sweep (every ~5 min, single goroutine) deletes rows where `expires_at < now() - 1 day`. The extra day of grace is just to give us a small audit window during incident triage; nothing in the user-facing flow depends on it.
+A row is written only once the code's mail has gone out (§8.4). A background sweep (once a day, single goroutine) deletes rows where `expires_at < now() - 1 day`, and storing a code deletes the same address's rows past that point. The extra day of grace is just to give us a small audit window during incident triage; nothing in the user-facing flow depends on it.
+
+The per-address code budget (§8.4) has its own table, shared with the admin panel's sign-in (`door` is `user` or `admin`):
+
+```sql
+CREATE TABLE _mar_code_sends (
+    id       INTEGER PRIMARY KEY,
+    door     TEXT    NOT NULL,
+    email    TEXT    NOT NULL,
+    sent_at  INTEGER NOT NULL          -- unix seconds
+);
+CREATE INDEX _mar_code_sends_key_idx ON _mar_code_sends(door, email, sent_at);
+```
+
+One row per code an address was sent, or is being sent. Only the last day counts, so asking for a code deletes the address's older rows, and the daily sweep deletes everyone's.
 
 ### 5.2 `auth_sessions`
 
@@ -445,7 +462,7 @@ The framework owns these concerns; the user does not need to think about them.
 - **Length:** 6 digits (configurable: 4–10).
 - **Source:** `crypto/rand`. Never `math/rand`.
 - **Encoding:** decimal digits only (so codes are easy to type; no ambiguous `0`/`O`).
-- **Storage:** HMAC-SHA256 with the session secret. No reversible encryption, no plaintext storage. Codes only exist in plaintext for the moment between generation and email send.
+- **Storage:** HMAC-SHA256 with the session secret. No reversible encryption, no plaintext storage. Codes only exist in plaintext for the moment between generation and email send, and the hash is stored only once the mail has gone out.
 
 ### 8.2 Comparison
 - **Constant-time:** all hash comparisons use `crypto/subtle.ConstantTimeCompare`. No early-exit on first-byte mismatch.
@@ -455,12 +472,13 @@ The framework owns these concerns; the user does not need to think about them.
 - **Symmetric errors:** `verify-code` returns the same generic `InvalidCode` for "no such email", "no such code", "expired code", "wrong code". Distinct only when locked out (then `TooManyAttempts`) or rate-limited (then `RateLimited`).
 
 ### 8.4 Brute force
-- **Per-code attempts:** `auth_codes.attempts` counter; after 5 wrong attempts (fixed) `locked_at` is set, the code becomes unusable, and `TooManyAttempts` is returned for any further attempt.
-- **Per-client request rate:** 20 code requests per client network per hour (fixed), counted on every request that gets past the email-shape check. A client network is an IPv4 address, or the `/64` of an IPv6 address: a `/64` is the smallest block a provider hands out, and its owner can use any of its 2^64 addresses, so counting addresses one by one would give such a client a fresh budget per address. The address is the connection's, or the `X-Forwarded-For` hop when the connection comes from a trusted proxy (`server.trustedProxies`). Sliding window in memory (no extra DB pressure); restarting the server resets it. `RateLimited` carries `retryAfter` in the body.
-- **Per-email request rate:** 3 codes per email per hour (fixed), same mechanism. It is checked after the per-client limit, and an address is charged only for a code that is actually sent to it: a request refused for any reason (the client's own limit, a failed send) costs the address nothing. A code whose mail could not be sent is deleted.
-- **What a stranger can still do to an address.** Anyone may ask for codes for any address, so someone else can use up an address's 3 codes for the hour, and with 5 wrong guesses on each, lock all three; until the hour is over that person cannot get a new code. It takes 3 requests from the attacker's own per-client budget per address, it sends the owner real mail they can see (and sign in with, until the guesses lock the codes), and sessions already open keep working. The limit counts per address on purpose: counted per address and client, every new client network would bring 3 more codes and 15 more guesses against the same account.
-- **Memory.** Each of these limits, and the gateway limit in front of every request (`rateLimit` in `mar.json`), counts per client network too, and remembers at most a fixed number of keys: 10,000 for each sign-in limit, 50,000 for the gateway. A key longer than 64 bytes is kept as its SHA-256, and an address longer than 254 characters, which no mail can reach, is refused as `InvalidEmail` before any limit sees it. So a full limit takes about 2 MB (per address), 3 MB (per client network) or 8 MB (the gateway), however many keys arrive and however long they are. Past the cap, the key used least recently is forgotten and starts over.
-- **What a flood of other addresses does.** Because a full limit forgets its least recently used key, someone who has used up an address's 3 codes and then asks for codes for 10,000 other addresses within the hour gets that address's budget reset. Every one of those requests that gets past the per-client limit counts, whether or not a code is sent: the address takes its place in the table before the code is sent, and a request that fails after that (the mail cannot be sent, the signup hook refuses) gives back the address's code but not its place. So the reset takes 10,000 requests that pass the per-client limit, from at least 500 client networks at 20 an hour each (an IPv6 `/48`, which tunnel brokers hand out, holds 65,536 of them), and buys 15 more guesses at a 6-digit code: the per-address limit slows guessing down, the per-code attempt limit is what stops it. The count lives in memory, so a restart resets it too. Counting the address's codes in the database instead (its `auth_codes` rows created in the last hour) would survive both, at the cost of a query on every request, and would not count the codes that are deleted (one used to sign in, one whose mail failed).
+Why guessing is bounded this way, and what was rejected: [ADR 0047](adrs/0047-guessing-at-sign-in-codes-is-bounded-per-address.md).
+
+- **Per-code attempts:** each code takes 5 guesses (fixed). A guess is counted before it is compared, in the one statement that picks the code (`UPDATE ... SET attempts = attempts + 1 ... RETURNING`), so however many guesses arrive at once, no code is compared against more than 5 of them. The fifth wrong guess answers `TooManyAttempts`; after it the code takes no guess at all, and the next one goes to the address's next newest live code, if it has one.
+- **Per-address code budget:** an address is sent at most 3 codes in any hour and 10 in any day (fixed), counted in the database (`_mar_code_sends`, §5.1), so the count holds however many client networks ask, and through a restart. With 5 guesses a code, that is at most 50 guesses a day at one address's codes: a year of it gives a stranger about a 2% chance at one account, and sends its owner some 3,650 codes they did not ask for. The address is charged only for a code that is actually sent to it: a request refused for any reason (the client's own limit, a failed send) gives its place back. And a code is stored only once its mail has gone out, so no code exists that nobody was sent: none can be guessed while its mail is on the way, or after it failed. Past the budget, request-code answers `RateLimited` with `retryAfter`. The admin panel's sign-in counts the same way, with a budget of its own ([admin-panel.md](admin-panel.md) §3.3).
+- **Per-client request rate:** 20 code requests per client network per hour (fixed), counted on every request that gets past the email-shape check. A client network is an IPv4 address, or the `/64` of an IPv6 address: a `/64` is the smallest block a provider hands out, and its owner can use any of its 2^64 addresses, so counting addresses one by one would give such a client a fresh budget per address. The address is the connection's, or the `X-Forwarded-For` hop when the connection comes from a trusted proxy (`server.trustedProxies`). Sliding window in memory (no extra DB pressure); restarting the server resets it. `RateLimited` carries `retryAfter` in the body. This limit brakes traffic and protects no account: one client may hold many networks (an IPv6 `/48`, which tunnel brokers hand out, holds 65,536 `/64`s). What bounds guessing is the per-address budget above.
+- **What a stranger can still do to an address.** Anyone may ask for codes for any address, so someone else can use up an address's codes for the hour (or the day), and with 5 wrong guesses on each, spend all of them; until a place frees up, that person cannot get a new code. It takes 3 requests from the attacker's own per-client budget per address and hour, it sends the owner real mail they can see (and sign in with, until the guesses spend the codes), and sessions already open keep working. The budget counts per address on purpose: counted per address and client, every new client network would bring more codes and more guesses against the same account.
+- **Memory.** The per-client limits, and the gateway limit in front of every request (`rateLimit` in `mar.json`), count per client network and remember at most a fixed number of keys: 10,000 for each sign-in limit, 50,000 for the gateway. A key longer than 64 bytes is kept as its SHA-256, and an address longer than 254 characters, which no mail can reach, is refused as `InvalidEmail` before any limit sees it. So a full limit takes about 3 MB (per client network) or 8 MB (the gateway), however many keys arrive and however long they are. Past the cap, the key used least recently is forgotten and starts over. None of these limits protects an account, so what a forgotten key costs is braking; the per-address budget is in the database and forgets nothing.
 
 ### 8.5 Session hygiene
 - **Token entropy:** 32 random bytes from `crypto/rand`, base64url-encoded.

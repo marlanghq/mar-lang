@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -38,9 +39,10 @@ const (
 
 // adminIPLimiter is a separate rate bucket from ipLimiter (which
 // covers /_auth/*), with the same shape: 20 code requests per hour per
-// client network. Admin login is rare; 20/hour is generous for genuine ops
-// use and tight enough that brute-forcing the 6-digit code over the wire is
-// infeasible (10^6 / 20 per hour ≈ 50000 hours).
+// client network, so a flood of app sign-ins does not lock admins out. Like
+// ipLimiter it brakes traffic and protects no account: one client may hold
+// many networks. What bounds the guesses at an admin's codes is the
+// address's budget in the database (auth.ChargeCode).
 var adminIPLimiter = newNetworkLimiter()
 
 // mountAdminHandlers registers all /_mar/admin/* routes on mux.
@@ -63,8 +65,8 @@ func mountAdminHandlers(mux *http.ServeMux) {
 	// All /_mar/admin/auth/* and /_mar/admin/api/* endpoints sit
 	// behind the gateway rate limiter (per client network,
 	// mar.json["rateLimit"]). /_mar/admin/auth/request-code additionally
-	// has adminIPLimiter (20/h) running inside the handler: see comment on
-	// that limiter. The sign-in endpoints refuse a POST that does not say
+	// has adminIPLimiter (20/h) and the address's code budget running
+	// inside the handler: see handleAdminRequestCode. The sign-in endpoints refuse a POST that does not say
 	// it is JSON (jsonWrites), as /_auth/* does; the /api/* ones answer
 	// GET only.
 	mux.HandleFunc("/_mar/admin/auth/request-code", rateLimit(jsonWrites(handleAdminRequestCode)))
@@ -163,7 +165,11 @@ func gateAdminSession(w http.ResponseWriter, r *http.Request) (email string, ok 
 //
 // Always returns 200 (after a small minimum delay) regardless of
 // whether the email is in _mar_admins, to avoid enumeration. Errors
-// are reserved for transport / rate-limiting issues.
+// are reserved for transport issues and the per-network limit. An
+// admin's address past its code budget (auth.CodesPerHour,
+// auth.CodesPerDay) gets the answer a stranger gets: 200 and no mail.
+// A 429 there would tell anyone who asks four times which addresses
+// are admins.
 //
 // In dev (no SMTP configured), the code prints to the terminal so
 // `mar dev` works zero-config. In prod, the code is sent via the
@@ -219,8 +225,25 @@ func handleAdminRequestCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := time.Now()
-	code, err := admin.IssueCode(db, secret, email, now)
+	charge, ok, _, err := auth.ChargeCode(db, auth.AdminDoor, email, time.Now())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[mar admin] code budget failed: %v\n", err)
+		writeAuthError(w, http.StatusInternalServerError, "issue_code")
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	sent := false
+	defer func() {
+		if !sent {
+			_ = charge.Refund()
+		}
+	}()
+	// Generate the code and email it; it is stored only once the mail has
+	// gone out (admin.StoreCode).
+	code, err := auth.Code(6)
 	if err != nil {
 		writeAuthError(w, http.StatusInternalServerError, "issue_code")
 		return
@@ -245,6 +268,14 @@ func handleAdminRequestCode(w http.ResponseWriter, r *http.Request) {
 		),
 	}); err != nil {
 		writeAuthError(w, http.StatusInternalServerError, "send")
+		return
+	}
+	// The mail is out: the address keeps the charge even if storing the
+	// code fails below.
+	sent = true
+	if err := admin.StoreCode(db, secret, email, code, time.Now()); err != nil {
+		fmt.Fprintf(os.Stderr, "[mar admin] storing the code failed: %v\n", err)
+		writeAuthError(w, http.StatusInternalServerError, "issue_code")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

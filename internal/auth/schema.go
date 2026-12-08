@@ -6,9 +6,12 @@ import (
 )
 
 // Migrate creates the framework-managed auth tables if they're missing.
-// Idempotent: safe to call on every dispatcher boot. Both tables use
+// Idempotent: safe to call on every dispatcher boot. The tables use
 // the `_mar_` prefix (reserved by the manifest checker) so they don't
 // collide with user-defined entities.
+//
+// locked_at in _mar_auth_codes is not written: a code whose attempts
+// reached MaxCodeAttempts takes no more guesses (see CheckCode).
 func Migrate(db *sql.DB) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS _mar_auth_codes (
@@ -42,11 +45,12 @@ func Migrate(db *sql.DB) error {
 			return fmt.Errorf("auth.Migrate: %w", err)
 		}
 	}
-	return nil
+	return MigrateCodeSends(db)
 }
 
 // SweepExpired deletes auth codes that expired more than a day ago,
-// and sessions that expired at all. The 24h code grace lets us inspect
+// sessions that expired at all, and code sends older than a day (the
+// longest window ChargeCode counts). The 24h code grace lets us inspect
 // recent activity if a user reports an issue. Sessions don't get the
 // same grace: once expired they can't be honored anyway, so keeping
 // them around just bloats the table.
@@ -61,6 +65,9 @@ func SweepExpired(db *sql.DB, nowUnix int64) error {
 	}
 	if _, err := db.Exec(`DELETE FROM _mar_auth_sessions WHERE expires_at < ?`, nowUnix); err != nil {
 		return fmt.Errorf("auth.SweepExpired (sessions): %w", err)
+	}
+	if _, err := db.Exec(`DELETE FROM _mar_code_sends WHERE sent_at <= ?`, cutoff); err != nil {
+		return fmt.Errorf("auth.SweepExpired (code sends): %w", err)
 	}
 	return nil
 }

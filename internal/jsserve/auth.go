@@ -25,14 +25,13 @@ import (
 // the user-supplied registration (entity, signup hook, etc.) lives in
 // runtime.CurrentAuth().
 var (
-	authMu       sync.RWMutex
-	authSecret   string
-	authSMTPCfg  auth.SMTPConfig
-	authCodeTTL  = 10 * time.Minute
-	authSessTTL  = 30 * 24 * time.Hour // overridden by Auth.config sessionDuration
-	emailLimiter = newEmailLimiter()   // per email address
-	ipLimiter    = newNetworkLimiter() // per client network (clientNetwork)
-	cookieName   = "mar_session"
+	authMu      sync.RWMutex
+	authSecret  string
+	authSMTPCfg auth.SMTPConfig
+	authCodeTTL = 10 * time.Minute
+	authSessTTL = 30 * 24 * time.Hour // overridden by Auth.config sessionDuration
+	ipLimiter   = newNetworkLimiter() // per client network (clientNetwork)
+	cookieName  = "mar_session"
 
 	// sweeperOnce ensures the background expired-sessions/codes sweeper
 	// is started at most once per process, even if mountAuthHandlers
@@ -42,20 +41,16 @@ var (
 )
 
 // signInKeys caps how many keys each sign-in limiter remembers, so their
-// memory has a ceiling however many addresses or networks a flood brings,
-// and however long they are: at 150 to 300 bytes a key, key included, 2 to
-// 3 MB each (ratelimit.Window). Past the cap the key used least recently is
-// forgotten and starts over.
+// memory has a ceiling however many networks a flood brings: at 150 to 300
+// bytes a key, key included, about 3 MB each (ratelimit.Window). Past the cap
+// the key used least recently is forgotten and starts over.
 const signInKeys = 10_000
-
-// newEmailLimiter is the per-address sign-in limit: 3 codes per hour.
-func newEmailLimiter() *ratelimit.Window {
-	return ratelimit.NewWindow(3, time.Hour, signInKeys)
-}
 
 // newNetworkLimiter is the per-client sign-in limit: 20 code requests per
 // hour from one client network (clientNetwork). User sign-in and admin
-// sign-in each have one.
+// sign-in each have one. It brakes traffic; it does not protect an account.
+// What bounds the guesses at one address's codes is that address's budget,
+// kept in the database (auth.ChargeCode).
 func newNetworkLimiter() *ratelimit.Window {
 	return ratelimit.NewWindow(20, time.Hour, signInKeys)
 }
@@ -208,11 +203,11 @@ func maybeVerifySMTP() error {
 func mountAuthHandlers(mux *http.ServeMux) {
 	// All /_auth/* endpoints sit behind the gateway rate limiter
 	// (per client network, configured via mar.json["rateLimit"]).
-	// request-code also has tighter limiters inside the handler
-	// (emailLimiter, ipLimiter): the gateway one is the cheap, broad first
-	// cut; the inner ones are the strict, auth-specific second cut. Both
-	// layers apply. Every one also refuses a POST that does not say it is
-	// JSON (jsonWrites): no other site can submit one.
+	// request-code also has tighter limits inside the handler (ipLimiter,
+	// and the address's budget in the database): the gateway one is the
+	// cheap, broad first cut; the inner ones are the strict, auth-specific
+	// second cut. All of them apply. Every one also refuses a POST that does
+	// not say it is JSON (jsonWrites): no other site can submit one.
 	mux.HandleFunc("/_auth/request-code", rateLimit(jsonWrites(handleRequestCode)))
 	mux.HandleFunc("/_auth/verify-code", rateLimit(jsonWrites(handleVerifyCode)))
 	mux.HandleFunc("/_auth/logout", rateLimit(jsonWrites(handleLogout)))
@@ -426,20 +421,30 @@ func handleRequestCode(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusBadRequest, "invalid_email")
 		return
 	}
-	// Rate limit before any DB / email work. The client's network pays for
-	// every request that gets this far, refused or not: it is the one
+	// Rate limit before any user / email work. The client's network pays
+	// for every request that gets this far, refused or not: it is the one
 	// asking. The address pays only for a code that is actually sent to it,
-	// so the network limit comes first, and the address's event is given
+	// so the network limit comes first, and the address's place is given
 	// back on every refusal below. Charged the other way round, a client
-	// over its own limit would still spend the victim's three codes an hour
-	// while no mail went out, and keep that person from signing in.
+	// over its own limit would still spend the victim's codes while no mail
+	// went out, and keep that person from signing in.
 	if ok, retry := ipLimiter.Allow(clientNetwork(r)); !ok {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"error": "rate_limited", "retryAfterSeconds": int(retry.Seconds()),
 		})
 		return
 	}
-	charge, ok, retry := emailLimiter.Reserve(email)
+	db, err := dbHandle()
+	if err != nil {
+		writeAuthError(w, http.StatusServiceUnavailable, "no_database")
+		return
+	}
+	charge, ok, retry, err := auth.ChargeCode(db, auth.UserDoor, email, time.Now())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[mar auth] code budget failed for %s: %v\n", email, err)
+		writeAuthError(w, http.StatusInternalServerError, "store_failed")
+		return
+	}
 	if !ok {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"error": "rate_limited", "retryAfterSeconds": int(retry.Seconds()),
@@ -449,14 +454,9 @@ func handleRequestCode(w http.ResponseWriter, r *http.Request) {
 	sent := false
 	defer func() {
 		if !sent {
-			charge.Cancel()
+			_ = charge.Refund()
 		}
 	}()
-	db, err := dbHandle()
-	if err != nil {
-		writeAuthError(w, http.StatusServiceUnavailable, "no_database")
-		return
-	}
 	// Ensure user exists, if not, run the signup hook to create one.
 	// Log the underlying error server-side so operators can diagnose
 	// it; the client only ever sees the stable code. Without this
@@ -467,25 +467,11 @@ func handleRequestCode(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusInternalServerError, "signup_failed")
 		return
 	}
-	// Generate code, store hash, email it.
+	// Generate the code and email it; its hash is stored only once the mail
+	// has gone out (auth.StoreCode).
 	code, err := auth.Code(6)
 	if err != nil {
 		writeAuthError(w, http.StatusInternalServerError, "code_generation_failed")
-		return
-	}
-	now := time.Now().Unix()
-	exp := now + int64(authCodeTTL.Seconds())
-	stored, err := db.Exec(
-		`INSERT INTO _mar_auth_codes (email, code_hash, expires_at, created_at) VALUES (?, ?, ?, ?)`,
-		email, auth.Hash(secret, code), exp, now,
-	)
-	if err != nil {
-		writeAuthError(w, http.StatusInternalServerError, "store_failed")
-		return
-	}
-	codeID, err := stored.LastInsertId()
-	if err != nil {
-		writeAuthError(w, http.StatusInternalServerError, "store_failed")
 		return
 	}
 	ttlMin := int(authCodeTTL.Minutes())
@@ -523,14 +509,17 @@ func handleRequestCode(w http.ResponseWriter, r *http.Request) {
 		// user's UI doesn't end up showing "EOF" or "535 auth
 		// failed" or whatever the upstream returned.
 		fmt.Fprintf(os.Stderr, "[mar auth] send failed for %s: %v\n", email, err)
-		// A code nobody received is not left behind to be guessed at: the
-		// address was not charged for it, so it must not count as one of
-		// the address's live codes either.
-		_, _ = db.Exec(`DELETE FROM _mar_auth_codes WHERE id = ?`, codeID)
 		writeAuthError(w, http.StatusInternalServerError, "send_failed")
 		return
 	}
+	// The mail is out: the address keeps the charge even if storing the
+	// code fails below.
 	sent = true
+	if err := auth.StoreCode(db, auth.UserCodes, secret, email, code, time.Now(), authCodeTTL); err != nil {
+		fmt.Fprintf(os.Stderr, "[mar auth] storing the code failed for %s: %v\n", email, err)
+		writeAuthError(w, http.StatusInternalServerError, "store_failed")
+		return
+	}
 	// Constant-ish minimum delay to mask whether the email existed.
 	time.Sleep(150 * time.Millisecond)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -569,62 +558,24 @@ func handleVerifyCode(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusServiceUnavailable, "no_database")
 		return
 	}
-	now := time.Now().Unix()
-	// Find the most recent unlocked, unexpired code for this email.
-	var (
-		id         int64
-		storedHash string
-		attempts   int
-		expiresAt  int64
-		lockedAt   sql.NullInt64
-	)
-	row := db.QueryRow(
-		`SELECT id, code_hash, attempts, expires_at, locked_at
-		 FROM _mar_auth_codes
-		 WHERE email = ? AND locked_at IS NULL AND expires_at >= ?
-		 ORDER BY id DESC LIMIT 1`,
-		email, now,
-	)
-	if err := row.Scan(&id, &storedHash, &attempts, &expiresAt, &lockedAt); err != nil {
-		writeAuthError(w, http.StatusUnauthorized, "invalid_code")
-		return
-	}
-	candidate := auth.Hash(secret, codeStr)
-	if !auth.Equal(candidate, storedHash) {
-		// Atomic increment: SQLite serializes writes, so concurrent wrong
-		// guesses each advance the counter in the DB instead of all reading
-		// attempts=0 and getting "5 tries per concurrency round". Lock the
-		// row the moment it crosses the threshold.
-		// See docs/security-audit-2026-07-15.md #4.
-		var newAttempts int
-		if err := db.QueryRow(
-			`UPDATE _mar_auth_codes SET attempts = attempts + 1 WHERE id = ? RETURNING attempts`,
-			id,
-		).Scan(&newAttempts); err != nil {
-			writeAuthError(w, http.StatusUnauthorized, "invalid_code")
-			return
-		}
-		if newAttempts >= 5 {
-			_, _ = db.Exec(`UPDATE _mar_auth_codes SET locked_at = ? WHERE id = ?`, now, id)
-			writeAuthError(w, http.StatusUnauthorized, "too_many_attempts")
-			return
-		}
-		writeAuthError(w, http.StatusUnauthorized, "invalid_code")
-		return
-	}
-	// Code matched: consume it atomically. If a concurrent request with the
-	// same valid code already deleted this row, RowsAffected == 0 and we
-	// reject here, so one code can never mint two sessions.
-	// See docs/security-audit-2026-07-15.md #4.
-	consumed, err := db.Exec(`DELETE FROM _mar_auth_codes WHERE id = ?`, id)
+	// One guess at the address's newest live code, taken before it is
+	// compared (auth.CheckCode). A right guess uses the code up, so one code
+	// never mints two sessions.
+	check, err := auth.CheckCode(db, auth.UserCodes, secret, email, codeStr, time.Now())
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "[mar auth] code check failed for %s: %v\n", email, err)
 		writeAuthError(w, http.StatusInternalServerError, "code_consume")
 		return
 	}
-	if n, _ := consumed.RowsAffected(); n == 0 {
+	switch check {
+	case auth.CodeSpent:
+		writeAuthError(w, http.StatusUnauthorized, "too_many_attempts")
+		return
+	case auth.CodeWrong:
 		writeAuthError(w, http.StatusUnauthorized, "invalid_code")
 		return
 	}
+	now := time.Now().Unix()
 	// Resolve user.
 	userID, err := runtime.LookupUserID(*cfg, email)
 	if err != nil {
