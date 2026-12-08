@@ -3,6 +3,7 @@ package runtime
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -437,6 +438,12 @@ func EnsureUser(cfg VAuth, email string) (int64, error) {
 	if err == nil {
 		return id, nil
 	}
+	// Only a missing row is a signup. Any other failure (a database error,
+	// an address more than one row holds) is passed on, not answered by
+	// adding yet another row for the address.
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
 	// Run the user-supplied signup hook.
 	v, err := Apply(cfg.Signup, VString{V: email})
 	if err != nil {
@@ -514,22 +521,17 @@ func fillTimestampsForSignup(entity VEntity, rec VRecord) (VRecord, error) {
 	return out, nil
 }
 
-// FoldEmail is the one rule for when two spellings of an address are the same
-// person signing in: surrounding space is ignored and letters are compared
-// without case. The sign-in endpoints fold what was typed, and LookupUserID
-// folds what is stored by the same function, so `Dana@Corp.com` saved by an
-// invite and `dana@corp.com` typed at sign-in reach one account.
-func FoldEmail(s string) string {
-	return strings.ToLower(strings.TrimSpace(s))
-}
-
 // LookupUserID returns the id of the user whose `identify` column holds the
-// given email, compared by FoldEmail on both sides, or an error if no such row.
+// given email, compared by FoldEmail (see identity.go), sql.ErrNoRows if no row
+// does, and errSharedIdentity if more than one does.
 //
-// The app writes that column itself (an invite, an admin form), as it was
-// typed, so a stored address can differ from the folded one in case. When two
-// stored addresses fold to the same one, the oldest row is the account, so the
-// answer does not change from one sign-in to the next.
+// The app writes that column itself (an invite, a profile form), as it was
+// typed, so a stored address can differ from the folded one in case or in the
+// spaces around it. The unique index the migrator keeps on the folded column
+// allows one row per address, and this query is an equality on the index's
+// own expression, so SQLite answers it from the index. A second row can only
+// exist in a database that lacks the index, and then no row is more entitled
+// to the address than another: sign-in refuses instead of choosing one.
 func LookupUserID(cfg VAuth, email string) (int64, error) {
 	// The same door every Repo.* call goes through: a cache hit once the
 	// boot pass has run, the real migrator otherwise. This used to issue its
@@ -543,18 +545,32 @@ func LookupUserID(cfg VAuth, email string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	idCol := idColumnName(cfg.Entity)
-	row := db.QueryRow(
-		"SELECT "+quoteIdent(idCol)+" FROM "+quoteIdent(cfg.Entity.Table)+
-			" WHERE "+foldEmailSQL+"("+quoteIdent(emailCol)+") = ?"+
-			" ORDER BY "+quoteIdent(idCol)+" LIMIT 1",
+	rows, err := db.Query(
+		lookupIdentitySQL(cfg.Entity.Table, idColumnName(cfg.Entity), emailCol),
 		FoldEmail(email),
 	)
-	var id int64
-	if err := row.Scan(&id); err != nil {
+	if err != nil {
 		return 0, err
 	}
-	return id, nil
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	switch len(ids) {
+	case 0:
+		return 0, sql.ErrNoRows
+	case 1:
+		return ids[0], nil
+	}
+	return 0, fmt.Errorf("%w in `%s.%s`", errSharedIdentity, cfg.Entity.Table, emailCol)
 }
 
 // LoadUserJSON returns the user record for `id` in the wire format, as

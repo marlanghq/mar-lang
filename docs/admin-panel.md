@@ -760,6 +760,8 @@ Backups live alongside `mar.db` on the same Fly volume:
     ...
 ```
 
+All of it is private to the user the app runs as. `mar.db`, `mar.db-wal` and `mar.db-shm` are 0600: the database is created that way before SQLite opens it (SQLite gives `-wal` and `-shm` the database's mode), and files left with a wider mode are narrowed each time the app opens the database. `backups/` is 0700 and each tarball 0600. On Windows these modes do not apply.
+
 Each tarball is the same shape (whether automatic or ad-hoc):
 
 ```

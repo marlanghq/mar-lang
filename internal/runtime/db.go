@@ -2,32 +2,11 @@ package runtime
 
 import (
 	"database/sql"
-	"database/sql/driver"
 	"fmt"
 	"sync"
 
-	sqlite "modernc.org/sqlite"
+	_ "modernc.org/sqlite"
 )
-
-// foldEmailSQL is FoldEmail, callable from a query. The sign-in lookup folds
-// each stored address with it, so the stored side and the typed side are
-// compared by one rule. SQLite's own lower() and NOCASE fold ASCII letters
-// only: `ÉLODIE@exemple.fr` stored and `élodie@exemple.fr` typed would not
-// meet.
-const foldEmailSQL = "mar_fold_email"
-
-func init() {
-	sqlite.MustRegisterDeterministicScalarFunction(foldEmailSQL, 1,
-		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
-			switch v := args[0].(type) {
-			case string:
-				return FoldEmail(v), nil
-			case []byte:
-				return FoldEmail(string(v)), nil
-			}
-			return args[0], nil
-		})
-}
 
 // SQLite is a runtime-managed resource: user code interacts with the
 // database only through `Entity` / `Repo`, never with raw connections.
@@ -105,7 +84,8 @@ func SetDBPath(path string) {
 }
 
 // getDB returns the lazy-opened SQLite handle. First call opens the file
-// (creating it if absent); subsequent calls return the cached handle.
+// (creating it if absent, readable by its owner only: see ownerOnlyDBFiles);
+// subsequent calls return the cached handle.
 func getDB() (*sql.DB, error) {
 	dbMu.Lock()
 	defer dbMu.Unlock()
@@ -118,6 +98,10 @@ func getDB() (*sql.DB, error) {
 	if dbPath == "" {
 		dbOpenErr = fmt.Errorf("no database configured: set `database.path` in mar.json")
 		return nil, dbOpenErr
+	}
+	if err := ownerOnlyDBFiles(dbPath); err != nil {
+		dbOpenErr = err
+		return nil, err
 	}
 	conn, err := sql.Open("sqlite", appDSN(dbPath))
 	if err != nil {
@@ -183,6 +167,9 @@ func appDSN(path string) string {
 func OpenSnapshotDB(path string) (*sql.DB, error) {
 	if path == "" {
 		return nil, fmt.Errorf("OpenSnapshotDB: empty database path")
+	}
+	if err := ownerOnlyDBFiles(path); err != nil {
+		return nil, err
 	}
 	conn, err := sql.Open("sqlite",
 		path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(wal)")

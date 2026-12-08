@@ -102,16 +102,29 @@ func TestNoAuthAndNoIdentifyAreNotRefused(t *testing.T) {
 func TestTheUniqueIndexFollowsTheDeclaredColumn(t *testing.T) {
 	// The guess did not only decide what sign-in queries: it decided which
 	// column the migrator makes UNIQUE, so two users could not share a name.
+	db := openTempDB(t)
+	ResetAuth()
 	t.Cleanup(ResetAuth)
 	ent := userEntity("name", "login")
 	RegisterAuth(VAuth{Entity: ent, Identify: projects("login")})
 
-	out := ensureAuthIdentityUnique([]VEntity{ent})
-	var got []string
-	for _, idx := range out[0].UniqueIndexes {
-		got = append(got, strings.Join(idx, "+"))
+	if _, err := NewMigrator(db, []VEntity{ent}).Run(); err != nil {
+		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0] != "login" {
+	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'users' AND sql IS NOT NULL`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, name)
+	}
+	if len(got) != 1 || got[0] != "users_identity_login" {
 		t.Fatalf("UNIQUE belongs on the identity column, got %v", got)
 	}
 }

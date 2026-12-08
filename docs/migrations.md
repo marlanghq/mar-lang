@@ -401,19 +401,33 @@ This is the same trade-off Rails / Phoenix make.
 
 ### Index migrations
 
-Today the framework creates one unique index automatically (the auth
-email lookup, see `internal/auth/schema.go`). The new migrator
-generalizes this:
+Each group in `Entity.define`'s `uniques` list is one unique index:
 
-- Entity field marked `Entity.unique` → unique index named
-  `idx_<table>_<field>_unique`.
-- Entity-level `Entity.uniqueOn ["a", "b"]` for composite uniques
-  (mirrors the lispy `(unique ((handle)))` form).
+- `uniques = [["handle"]]` → `<table>_uq_handle`.
+- `uniques = [["commentId", "userId"]]` → the composite
+  `<table>_uq_commentId_userId`.
 - Indexes are created idempotently (CREATE UNIQUE INDEX IF NOT
   EXISTS) and recorded in the audit table.
 
-Adding a unique index that would violate existing data → migrator
-catches the SQLite error, blocks, and points at the duplicate rows.
+Adding a unique index that existing rows violate stops the boot with
+SQLite's `UNIQUE constraint failed` error.
+
+The framework adds one index of its own, on the column sign-in reads
+(next section).
+
+### The sign-in identity index
+
+The column `Auth.config`'s `identify` names gets
+`<table>_identity_<column>`, a unique index on
+`trim(<column>) COLLATE NOCASE`: the rule sign-in folds an address by
+(see auth.md §5.3). It uses only SQLite built-ins, so the `sqlite3`
+shell and the backup connection can still write the table. Rows that
+already share an address block the boot, listed by id, with the
+`UPDATE` and `DELETE` to choose from. The step is planned only when the
+index is missing or differs from what the migrator writes: one that the
+printed rebuild left on `<table>_old` is dropped and created again on
+the new table, and an empty table that is recreated gets it back in the
+same run.
 
 ### Foreign-key cascading
 
@@ -497,13 +511,9 @@ v0 to keep scope tight:
   encoded as `<rel>Id : Int`. The migrator can't see the FK so
   it never tries to add one. Once `Entity.belongsTo` lands, the
   block-with-manual-SQL path activates for FK changes.
-- **`Entity.unique` / `Entity.uniqueOn`**: only the auth-email
-  unique index exists today (created by `auth.Migrate`). Once
-  unique declarations land, the migrator generalizes the same
-  pattern to user entities.
 
-All three are isolated extensions; adding any of them later is
-backward compatible and doesn't reshape the migrator's API.
+Both are isolated extensions; adding either later is backward
+compatible and doesn't reshape the migrator's API.
 
 ---
 

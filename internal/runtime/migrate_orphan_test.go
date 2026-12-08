@@ -140,3 +140,128 @@ func TestOrphanRequiredColumnInAnIndexIsDroppable(t *testing.T) {
 		t.Fatalf("still blocked after following the hint: %v", err)
 	}
 }
+
+// The indexes the script drops are the ones SQLite's DROP COLUMN refuses
+// over, which includes an index keyed on an expression of the column (the
+// sign-in identity index is one) and a partial index whose WHERE names it.
+// PRAGMA index_info names neither, so each statement here is checked against
+// SQLite itself: listed exactly when DROP COLUMN fails with the index there.
+func TestTheIndexesOnAColumnAreTheOnesDropColumnRefusesOver(t *testing.T) {
+	for _, c := range []struct{ column, create string }{
+		{"legacy", `CREATE INDEX i ON notes (legacy)`},
+		{"legacy", `CREATE INDEX i ON notes (other, legacy DESC)`},
+		{"legacy", `CREATE INDEX i ON notes (lower(legacy))`},
+		{"legacy", `CREATE INDEX i ON notes (lower("legacy"))`},
+		{"legacy", `CREATE INDEX i ON notes (lower([LEGACY]))`},
+		{"legacy", "CREATE INDEX i ON notes (lower(`Legacy`))"},
+		{"legacy", `CREATE UNIQUE INDEX i ON notes (trim("legacy") COLLATE NOCASE)`},
+		{"legacy", `CREATE INDEX i ON notes (substr(legacy, 1, 3), body)`},
+		{"legacy", `CREATE INDEX i ON notes (CASE WHEN legacy IS NULL THEN 0 ELSE 1 END)`},
+		{"legacy", `CREATE INDEX i ON notes (lower(other), legacy)`},
+		{"legacy", `CREATE INDEX i ON notes (body) WHERE legacy IS NOT NULL`},
+		{"legacy", `CREATE INDEX i ON notes (lower(body)) WHERE "legacy" <> ''`},
+		{"legacy", `CREATE INDEX i ON notes (body) WHERE notes.legacy <> ''`},
+		{"legacy", `CREATE INDEX i ON notes (body) WHERE other = 'legacy'`},
+		{"legacy", `CREATE INDEX i ON notes (other) WHERE other <> 'it''s legacy'`},
+		{"legacy", `CREATE INDEX i ON notes (lower(body), 'legacy' || other)`},
+		{"legacy", `CREATE INDEX i ON notes (lower(body) /* legacy */)`},
+		{"legacy", "CREATE INDEX i ON notes (lower(body) -- legacy\n)"},
+		{"legacy", `CREATE INDEX "legacy" ON notes (lower(body))`},
+		{"legacy", `CREATE INDEX "(legacy" ON "notes" (lower(other))`},
+		{"legacy", `CREATE INDEX [( legacy] ON notes (lower(body))`},
+		{"legacy", `CREATE INDEX i ON notes (lower(body)) WHERE body <> x'6c6567616379'`},
+		{"legacy", `CREATE INDEX i ON notes (lower(legacyx), legacy_)`},
+		{"trim", `CREATE INDEX i ON notes (trim(body))`},
+		{"trim", `CREATE INDEX i ON notes (trim("trim"))`},
+		{"nocase", `CREATE INDEX i ON notes (body COLLATE nocase, lower(other))`},
+		{"nocase", `CREATE INDEX i ON notes (lower(nocase) COLLATE nocase)`},
+		{"notes", `CREATE INDEX i ON notes (body) WHERE notes.other IS NOT NULL`},
+		{"notes", `CREATE INDEX i ON notes (body) WHERE notes.notes IS NOT NULL`},
+	} {
+		t.Run(c.column+": "+c.create, func(t *testing.T) {
+			db := openTempDB(t)
+			if _, err := db.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, legacy TEXT, other TEXT,
+				legacyx TEXT, legacy_ TEXT, "trim" TEXT, "nocase" TEXT, "notes" TEXT)`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(c.create); err != nil {
+				t.Fatal(err)
+			}
+			listed, err := NewMigrator(db, nil).indexesOnColumn("notes", c.column)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, dropErr := tx.Exec(`ALTER TABLE notes DROP COLUMN ` + quoteIdent(c.column))
+			_ = tx.Rollback()
+			if refused := dropErr != nil; refused != (len(listed) == 1) {
+				t.Fatalf("DROP COLUMN refused: %v (%v), listed: %q", refused, dropErr, listed)
+			}
+		})
+	}
+}
+
+// Where the leftover column is in such an index, the printed script drops it
+// first, runs as written and unblocks the boot, and leaves the other indexes.
+func TestALeftoverColumnInAnExpressionIndexIsDroppable(t *testing.T) {
+	db := openTempDB(t)
+	if _, err := db.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, legacy TEXT NOT NULL);
+		INSERT INTO notes (body, legacy) VALUES ('keep me', 'Old');
+		CREATE UNIQUE INDEX notes_legacy_folded ON notes (trim("legacy") COLLATE NOCASE);
+		CREATE INDEX notes_body_when_legacy ON notes (body) WHERE legacy <> '';
+		CREATE INDEX notes_body_lower ON notes (lower(body));`); err != nil {
+		t.Fatal(err)
+	}
+	ent := VEntity{Table: "notes", Fields: []EntityField{
+		{Name: "id", SQLType: "INTEGER", Serial: true},
+		{Name: "body", SQLType: "TEXT", NotNull: true},
+	}}
+	_, err := NewMigrator(db, []VEntity{ent}).Run()
+	var be *BlockedMigrationError
+	if !errors.As(err, &be) {
+		t.Fatalf("expected a blocked migration, got %T (%v)", err, err)
+	}
+	script := indentedBlock(be.Hint)
+	if _, err := db.Exec(script); err != nil {
+		t.Fatalf("hint SQL does not run: %v\n\n%s", err, script)
+	}
+	if _, err := NewMigrator(db, []VEntity{ent}).Run(); err != nil {
+		t.Fatalf("still blocked after following the hint: %v", err)
+	}
+	assertRow(t, db, `SELECT legacy FROM notes_legacy_kept LIMIT 1`, "Old")
+	assertRow(t, db, `SELECT group_concat(name) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'notes'`, "notes_body_lower")
+}
+
+// A leftover column that can stay gets a note with the statement that drops
+// it, and that statement runs as written too.
+func TestTheDropInTheNoteForAKeptColumnRunsAsWritten(t *testing.T) {
+	db := openTempDB(t)
+	if _, err := db.Exec(`CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, legacy TEXT);
+		CREATE INDEX notes_legacy ON notes (legacy);
+		CREATE INDEX notes_legacy_lower ON notes (lower(legacy));`); err != nil {
+		t.Fatal(err)
+	}
+	ent := VEntity{Table: "notes", Fields: []EntityField{
+		{Name: "id", SQLType: "INTEGER", Serial: true},
+		{Name: "body", SQLType: "TEXT", NotNull: true},
+	}}
+	summary, err := NewMigrator(db, []VEntity{ent}).Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var drop string
+	for _, note := range summary.Notes {
+		if _, after, ok := strings.Cut(note, "drop with: "); ok && strings.Contains(note, "legacy") {
+			drop = after
+		}
+	}
+	if drop == "" {
+		t.Fatalf("no note with a drop for legacy: %q", summary.Notes)
+	}
+	if _, err := db.Exec(drop); err != nil {
+		t.Fatalf("the drop in the note does not run: %v\n%s", err, drop)
+	}
+}

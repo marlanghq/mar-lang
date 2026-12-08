@@ -82,6 +82,11 @@ const (
 	// changed in the CHECK where the table is defined. The rows are not
 	// touched. See migrate_enum.go.
 	StepChangeEnumSet
+	// StepCreateIdentityIndex: the unique index on the Auth entity's
+	// identity column, folded the way sign-in folds an address. Emitted
+	// only when the index is missing or not as the migrator writes it.
+	// See identity.go.
+	StepCreateIdentityIndex
 )
 
 // MigrationStep is one item in the diff plan.
@@ -151,6 +156,8 @@ func (s MigrationStep) migrationKind() string {
 		return "create_unique_index_" + s.Column
 	case StepChangeEnumSet:
 		return "change_enum_set_" + s.Column
+	case StepCreateIdentityIndex:
+		return "create_identity_index_" + s.Column
 	}
 	return "unknown"
 }
@@ -162,44 +169,22 @@ func (s MigrationStep) migrationKind() string {
 type Migrator struct {
 	db       *sql.DB
 	entities []VEntity
+
+	// identity is the Auth entity's sign-in column, which gets a UNIQUE
+	// index on its folded form whether or not the app declares one
+	// (planIdentityIndex). Two request-code calls for a new address would
+	// otherwise both miss in EnsureUser and both insert; with the index the
+	// second insert fails. See docs/security-audit-2026-07-15.md #11. The
+	// index folds the address the way sign-in does, so a write that gives a
+	// row an address that already signs in to another row fails too.
+	identity authIdentity
 }
 
 // NewMigrator builds a migrator over the given entities. Order matters
 // only for deterministic output: actual execution is independent
 // per-table.
 func NewMigrator(db *sql.DB, entities []VEntity) *Migrator {
-	return &Migrator{db: db, entities: ensureAuthIdentityUnique(entities)}
-}
-
-// ensureAuthIdentityUnique makes the login identity column (e.g. `email`)
-// on the Auth entity UNIQUE at the database level, even if the app didn't
-// declare `Entity.unique [...]` on it. Two concurrent request-code calls
-// for a new email would otherwise create two user rows (EnsureUser does a
-// non-atomic lookup-then-insert). The unique index closes that race in the
-// DB: the second insert fails instead of duplicating.
-// See docs/security-audit-2026-07-15.md #11.
-func ensureAuthIdentityUnique(entities []VEntity) []VEntity {
-	a := CurrentAuth()
-	if a == nil {
-		return entities
-	}
-	col, err := identifyColumn(*a)
-	if err != nil {
-		return entities // can't determine the column; leave the schema as-is
-	}
-	for i := range entities {
-		if entities[i].Table != a.Entity.Table {
-			continue
-		}
-		for _, idx := range entities[i].UniqueIndexes {
-			if len(idx) == 1 && idx[0] == col {
-				return entities // already covered by an explicit Entity.unique
-			}
-		}
-		entities[i].UniqueIndexes = append(entities[i].UniqueIndexes, []string{col})
-		return entities
-	}
-	return entities
+	return &Migrator{db: db, entities: entities, identity: currentAuthIdentity()}
 }
 
 // RunBootMigrations is the top-level entry point invoked by `mar dev`
@@ -633,7 +618,11 @@ func (m *Migrator) planEntity(ent VEntity) ([]MigrationStep, error) {
 		// Indexes follow the CREATE TABLE so the column references
 		// resolve. SQLite would error otherwise.
 		steps = append(steps, planUniqueIndexes(ent)...)
-		return steps, nil
+		identitySteps, err := m.planIdentityIndex(ent, false, false)
+		if err != nil {
+			return nil, err
+		}
+		return append(steps, identitySteps...), nil
 	}
 
 	// Existing table: read live schema and diff column-by-column.
@@ -717,7 +706,15 @@ func (m *Migrator) planEntity(ent VEntity) ([]MigrationStep, error) {
 	// DB (orphan): documented as a v1 limitation; we'd add an
 	// "index drift" step later if it becomes a real problem.
 	steps = append(steps, planUniqueIndexes(ent)...)
-	return steps, nil
+
+	// The sign-in identity index, after any recreate above (which drops
+	// it with the table). A column this run adds holds no address yet.
+	_, identityLive := liveByName[m.identity.column]
+	identitySteps, err := m.planIdentityIndex(ent, recreating, hasRows && !recreating && identityLive)
+	if err != nil {
+		return nil, err
+	}
+	return append(steps, identitySteps...), nil
 }
 
 // planOrphanColumns decides what to do about columns the live table has and
@@ -747,19 +744,23 @@ func (m *Migrator) planOrphanColumns(ent VEntity, live []tableInfoRow) ([]Migrat
 		if declared[row.Name] {
 			continue
 		}
+		indexes, err := m.indexesOnColumn(ent.Table, row.Name)
+		if err != nil {
+			return nil, err
+		}
 		if row.NotNull == 0 || row.Default != nil {
+			drop := ""
+			for _, idx := range indexes {
+				drop += "DROP INDEX " + quoteIdent(idx) + "; "
+			}
 			steps = append(steps, MigrationStep{
 				Kind:  StepNoteOrphanTable,
 				Table: ent.Table,
 				Description: fmt.Sprintf(
-					"column %s.%s has no field declaring it; keeping the data. If no longer needed, drop with: ALTER TABLE %s DROP COLUMN %s;",
-					ent.Table, row.Name, quoteIdent(ent.Table), quoteIdent(row.Name)),
+					"column %s.%s has no field declaring it; keeping the data. If no longer needed, drop with: %sALTER TABLE %s DROP COLUMN %s;",
+					ent.Table, row.Name, drop, quoteIdent(ent.Table), quoteIdent(row.Name)),
 			})
 			continue
-		}
-		indexes, err := m.indexesOnColumn(ent.Table, row.Name)
-		if err != nil {
-			return nil, err
 		}
 		steps = append(steps, MigrationStep{
 			Kind:  StepBlocked,
@@ -772,8 +773,9 @@ func (m *Migrator) planOrphanColumns(ent VEntity, live []tableInfoRow) ([]Migrat
 }
 
 // orphanRequiredColumnError explains a column that no longer has a field and
-// cannot be left alone. The script copies the data to a side table before it
-// drops anything, so following it verbatim never loses the column's contents.
+// cannot be left alone. The script copies the column to a side table before
+// it drops the column, so following it verbatim never loses the column's
+// contents. The indexes it drops first hold nothing the table does not.
 func orphanRequiredColumnError(table, column string, indexes []string) error {
 	keep := table + "_" + column + "_kept"
 	nl := "\n"
@@ -792,51 +794,244 @@ func orphanRequiredColumnError(table, column string, indexes []string) error {
 		Hint: "Every `Repo.create` names only the declared columns, so the database has to " +
 			"supply a value for `" + column + "` and it has none." + nl + nl +
 			script.String() + nl +
-			"Run that and restart. The first line keeps the old values in `" + keep +
+			"Run that and restart. The CREATE TABLE line keeps the old values in `" + keep +
 			"`, which you can drop once the app is up and the data looks right.",
 	}
 }
 
 // indexesOnColumn lists the indexes that mention a column, because DROP
-// COLUMN refuses while one still does.
+// COLUMN refuses while one still does. An index mentions it as a key column,
+// inside a key expression (the sign-in identity index keys on
+// trim("email") COLLATE NOCASE), or in the WHERE clause of a partial index.
+//
+// PRAGMA index_info names only the plain key columns: an expression key comes
+// back with cid -2 and no name, and a WHERE clause does not come back at all.
+// For an index with either, the names are read from the CREATE INDEX statement
+// SQLite keeps in sqlite_master (indexSQLNamesColumn).
+//
+// Only indexes made by CREATE INDEX are listed: the ones SQLite makes for a
+// UNIQUE or PRIMARY KEY constraint cannot be dropped on their own.
 func (m *Migrator) indexesOnColumn(table, column string) ([]string, error) {
-	rows, err := m.db.Query(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND name NOT LIKE 'sqlite_%'`, table)
+	rows, err := m.db.Query(
+		`SELECT s.name, coalesce(s.sql, ''), l.partial
+		   FROM sqlite_master AS s JOIN pragma_index_list(?) AS l ON l.name = s.name
+		  WHERE s.type = 'index' AND l.origin = 'c'
+		  ORDER BY s.rowid`, table)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var names []string
+	type liveIndex struct {
+		name, sql string
+		partial   bool
+	}
+	var indexes []liveIndex
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
+		var idx liveIndex
+		if err := rows.Scan(&idx.name, &idx.sql, &idx.partial); err != nil {
 			return nil, err
 		}
-		names = append(names, name)
+		indexes = append(indexes, idx)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	rows.Close()
+
 	var hits []string
-	for _, name := range names {
-		info, err := m.db.Query(`PRAGMA index_info(` + quoteIdent(name) + `)`)
+	for _, idx := range indexes {
+		key, expr, err := m.indexKeyNamesColumn(idx.name, column)
 		if err != nil {
 			return nil, err
 		}
-		for info.Next() {
-			var seqno, cid int
-			var col any
-			if err := info.Scan(&seqno, &cid, &col); err != nil {
-				info.Close()
-				return nil, err
-			}
-			if got, ok := col.(string); ok && got == column {
-				hits = append(hits, name)
-				break
-			}
+		if key || ((expr || idx.partial) && indexSQLNamesColumn(idx.sql, column)) {
+			hits = append(hits, idx.name)
 		}
-		info.Close()
 	}
 	return hits, nil
+}
+
+// indexKeyNamesColumn reads an index's key columns: key says one of them is
+// the column, expr that at least one key is an expression.
+func (m *Migrator) indexKeyNamesColumn(index, column string) (key, expr bool, err error) {
+	rows, err := m.db.Query(`SELECT cid, name FROM pragma_index_info(?)`, index)
+	if err != nil {
+		return false, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name sql.NullString
+		if err := rows.Scan(&cid, &name); err != nil {
+			return false, false, err
+		}
+		key = key || (name.Valid && name.String == column)
+		expr = expr || cid == -2
+	}
+	return key, expr, rows.Err()
+}
+
+// indexSQLNamesColumn reports whether a CREATE INDEX statement names a column
+// in its key list or its WHERE clause.
+//
+// It reads the statement as SQLite's tokenizer does: a name inside a string
+// literal or a comment does not count, a quoted one ("email", `email`,
+// [email]) does, and names match ignoring the case of A to Z, as SQLite's do.
+// Only what follows the first "(" is read, because before it come the index
+// and table names. A name followed by "(" is a function, one followed by "."
+// is a table, and one after COLLATE is a collation, so none of those is the
+// column. A bare SQL keyword spelled like the column still counts: that can
+// list an index DROP COLUMN would not have refused over, never miss one it
+// refuses over.
+func indexSQLNamesColumn(createSQL, column string) bool {
+	toks := sqlTokens(createSQL)
+	open := -1
+	for i, t := range toks {
+		if t.punct == '(' {
+			open = i
+			break
+		}
+	}
+	if open < 0 {
+		return false
+	}
+	for i := open + 1; i < len(toks); i++ {
+		t := toks[i]
+		if !t.name || !sqlNameEqual(t.text, column) {
+			continue
+		}
+		if next := i + 1; next < len(toks) && (toks[next].punct == '(' || toks[next].punct == '.') {
+			continue
+		}
+		if prev := toks[i-1]; prev.name && !prev.quoted && sqlNameEqual(prev.text, "COLLATE") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// sqlToken is one token of a SQL statement, as far as indexSQLNamesColumn
+// needs to tell them apart: a name (bare or quoted, text without its quotes),
+// a punctuation character, or anything else (literals, numbers, parameters).
+type sqlToken struct {
+	text   string
+	name   bool
+	quoted bool
+	punct  byte
+}
+
+// sqlTokens splits a statement the way SQLite's tokenizer does for the parts
+// a schema statement can hold: whitespace and comments are dropped, string
+// and blob literals are single tokens, and a name may be quoted with double
+// quotes, backticks or square brackets. Operators come out one character at a
+// time.
+func sqlTokens(s string) []sqlToken {
+	var out []sqlToken
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f':
+			i++
+		case c == '-' && strings.HasPrefix(s[i:], "--"):
+			if end := strings.IndexByte(s[i:], '\n'); end >= 0 {
+				i += end + 1
+			} else {
+				i = len(s)
+			}
+		case c == '/' && strings.HasPrefix(s[i:], "/*"):
+			if end := strings.Index(s[i+2:], "*/"); end >= 0 {
+				i += 2 + end + 2
+			} else {
+				i = len(s)
+			}
+		case c == '\'' || ((c == 'x' || c == 'X') && strings.HasPrefix(s[i+1:], "'")):
+			if c != '\'' {
+				i++
+			}
+			_, i = sqlQuoted(s, i, '\'')
+			out = append(out, sqlToken{})
+		case c == '"' || c == '`':
+			text, next := sqlQuoted(s, i, c)
+			out = append(out, sqlToken{text: text, name: true, quoted: true})
+			i = next
+		case c == '[':
+			end := strings.IndexByte(s[i+1:], ']')
+			if end < 0 {
+				end = len(s) - i - 1
+			}
+			out = append(out, sqlToken{text: s[i+1 : i+1+end], name: true, quoted: true})
+			i += end + 2
+		case sqlNameStart(c):
+			j := i + 1
+			for j < len(s) && sqlNamePart(s[j]) {
+				j++
+			}
+			out = append(out, sqlToken{text: s[i:j], name: true})
+			i = j
+		case '0' <= c && c <= '9', c == '.' && i+1 < len(s) && '0' <= s[i+1] && s[i+1] <= '9',
+			c == '?', c == ':', c == '@', c == '$':
+			j := i + 1
+			for j < len(s) && (sqlNamePart(s[j]) || s[j] == '.') {
+				j++
+			}
+			out = append(out, sqlToken{})
+			i = j
+		default:
+			out = append(out, sqlToken{punct: c})
+			i++
+		}
+	}
+	return out
+}
+
+// sqlQuoted reads a quoted token starting at s[i] == q, where a doubled quote
+// stands for one. It returns the text inside and the index after the closing
+// quote (the end of s when there is none).
+func sqlQuoted(s string, i int, q byte) (string, int) {
+	var b strings.Builder
+	for j := i + 1; j < len(s); j++ {
+		if s[j] != q {
+			b.WriteByte(s[j])
+			continue
+		}
+		if j+1 < len(s) && s[j+1] == q {
+			b.WriteByte(q)
+			j++
+			continue
+		}
+		return b.String(), j + 1
+	}
+	return b.String(), len(s)
+}
+
+// sqlNameEqual compares two SQL names the way SQLite does: the letters A to Z
+// match their lowercase forms, every other byte only itself.
+func sqlNameEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		x, y := a[i], b[i]
+		if isASCIIUpper(x) {
+			x += 'a' - 'A'
+		}
+		if isASCIIUpper(y) {
+			y += 'a' - 'A'
+		}
+		if x != y {
+			return false
+		}
+	}
+	return true
+}
+
+func sqlNameStart(c byte) bool {
+	return c == '_' || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c >= 0x80
+}
+
+func sqlNamePart(c byte) bool {
+	return sqlNameStart(c) || ('0' <= c && c <= '9') || c == '$'
 }
 
 // planUniqueIndexes turns the entity's UniqueIndexes slice into a

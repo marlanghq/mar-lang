@@ -127,7 +127,8 @@ Field by field:
 
 - **`entity`**: the user table. Row type must contain at least `{ id : a.id, email : String }` (Mar's row polymorphism enforces this).
 - **`identify`**: projects the email out of the user record. Always `user -> String`.
-  Addresses are compared without case, on both sides: a row your app saved as `Dana@Corp.com` (an invite, say) is the account someone typing `dana@corp.com` signs in to. If two rows hold the same address in different case, the oldest one is the account.
+  Addresses are compared without the case of the letters A to Z and without the spaces around them, on both sides: a row your app saved as `Dana@Corp.com` (an invite, say) is the account someone typing `dana@corp.com` signs in to. Other characters are compared as they are (`É` is not `é`); an address typed at sign-in has to be ASCII anyway. Tabs and line breaks do not count as spaces here: an address typed with one around it gets `Auth.InvalidEmail`.
+  The database holds one row per address under that same rule (see §5.3). Writing an address another row already signs in with, in any case (`Dana@corp.com` next to `dana@corp.com`), fails the same way an identical address does, so no row can take over another row's sign-in.
 - **`email`**: sender address and subject line of the code email. The body is fixed by the framework (see §4.2).
 - **`signup`**: called when `request-code` arrives for an email not in the table. Returns the user record minus `id` (which the entity assigns). The framework persists it via `Repo.create` and proceeds with the code flow. To refuse signups today, raise an error from inside this function (a dedicated `invitationOnly` policy may come back if the pattern is common).
 - **`role`** (optional): `user -> role`, where the user's role lives, usually a field holding an `Entity.enum` (`\u -> u.role`). Only `Auth.requireRole` reads it (section 6.3), and the app refuses to start when a service requires a role and this field is missing.
@@ -211,7 +212,36 @@ The `_mar_` prefix is reserved, user `Entity.define` calls with table names star
 
 ### 5.3 The user entity
 
-The user's `users : Entity User` is what it always was; the framework does not touch its schema. The `User.id` field becomes the foreign key for `auth_sessions.user_id`, but the FK is logical (not enforced by SQLite) so that user-side deletes don't have to coordinate with framework tables.
+The user's `users : Entity User` is what it always was; the framework adds one index to its table and nothing else. The `User.id` field becomes the foreign key for `auth_sessions.user_id`, but the FK is logical (not enforced by SQLite) so that user-side deletes don't have to coordinate with framework tables.
+
+The index makes the column `identify` names unique the way sign-in compares it:
+
+```sql
+CREATE UNIQUE INDEX "users_identity_email" ON "users" (trim("email") COLLATE NOCASE)
+```
+
+`trim` drops the spaces around the address and `NOCASE` ignores the case of A to Z, which is exactly how sign-in folds what the person types. So there is never more than one row for an address, whoever writes it (`Repo`, a migration, the `sqlite3` shell), and sign-in finds that row through the index instead of reading the whole table. The index uses only SQLite built-ins, so the database stays writable from any SQLite connection.
+
+A database that already holds two rows for one address cannot get the index. The boot stops and lists them:
+
+```
+Error: migration blocked for entity users: rows hold the same sign-in address in email
+
+Hint: Sign-in reads email without case and without the spaces around it, so each group
+below is one address, and only one row of a group can be the account that signs in:
+
+    id 1: "Bob@x.com"
+    id 3: "bob@x.com"
+
+Keep one row for each address. Give the others another address, or delete them:
+
+    UPDATE "users" SET "email" = '<address>' WHERE "id" = <id>;
+    DELETE FROM "users" WHERE "id" = <id>;
+
+Then restart.
+```
+
+Sign-in never picks between rows: if it finds more than one for an address (in a database the index is missing from), it refuses that address.
 
 When the `signup` callback runs (because the email wasn't in the table), the framework's INSERT happens through normal `Repo.create users { ... }`, same code path as user code, so all `Entity` constraints (NOT NULL, etc.) apply.
 
